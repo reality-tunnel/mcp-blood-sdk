@@ -776,10 +776,16 @@ priv fn resume_calls(options: Options, p: Parking)
         if task is .Some(id) {
             let over = conclude_task(options, p, call, move cx, id, .Some(key))
             if over { leave(p, key) }
-        } else if conclude(call, options, p, move cx, .Some(key)) is .None {
+            continue
+        }
+        let out = std.sync.Sink.share(cx.out)
+        let end = conclude(call, options, p, move cx, .Some(key))
+        if !(end is .Held(_)) {
+            if move end is .Answered(a) { let _ = out.send(.Final(a)) }
             leave(p, key)
             let _ = p.settled.send(key)
             ring(p.bell)
         }
+        std.sync.Sink.release(move out)
     }
 }

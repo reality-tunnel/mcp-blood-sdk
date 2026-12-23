@@ -162,7 +162,7 @@ priv struct Listeners {
 
 priv fn Listener.finish(move l: Listener) {
     let _ = l.out.try_send(.Notify(encode_notification("notifications/cancelled", "{\"requestId\":${l.id}}")))
-    let _ = l.out.try_send(.Final { status: 200, body: encode_goodbye(l.id) })
+    let _ = l.out.try_send(.Final(Answer { status: 200, body: encode_goodbye(l.id) }))
     Listener.close(move l)
 }
 

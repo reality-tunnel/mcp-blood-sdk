@@ -50,18 +50,21 @@ priv fn ask_sample(method: str, params: str, meta: str = "", headers: Option<Hea
     let text = "{$lead\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",$caps$meta}}"
     let call = Call { id: "7", method: method.clone(), params: std.json.Value.parse(text) ?? .Null, headers: headers.clone(), principal: principal.clone() }
     let ch: std.sync.Channel<Frame> = std.sync.Channel.unbounded<Frame>()
+    // `answer` lets go of its sink, and the last one closes the channel.
+    let spare = ch.sink()
     provide { Sample } {
         let options = Options { page_size: 2, state_key: b"secret" }
         let parking = Parking.new()
-        let _ = answer(call, options, parking, ch.sink(), std.sync.Shared.new_atomic<bool>(false))
+        let end = answer(call, options, parking, ch.sink(), std.sync.Shared.new_atomic<bool>(false))
+        if end is .Answered(a) { let _ = ch.send(.Final(a)) }
         Parking.close(move parking)
     }
+    std.sync.Sink.release(move spare)
     let seen: Vec<str> = []
     while (ch.try_recv()).ok() is .Some(f) {
         match f {
             .Notify(t) => seen.push("- $t"),
-            .Final { status, body } => seen.push("$status $body"),
-            .Open(_) => (),
+            .Final(a) => seen.push("${a.status} ${a.body}"),
         }
     }
     std.sync.Channel.release(move ch)

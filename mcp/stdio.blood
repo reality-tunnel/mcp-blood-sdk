@@ -84,8 +84,7 @@ priv fn write_frames(out: std.sync.Channel<mcp.Frame>) needs { std.sys.Stdio } {
     while (try out.recv()).ok() is .Some(frame) {
         let line: str = match frame {
             .Notify(text) => text.clone(),
-            .Final { body, .. } => body.clone(),
-            .Open(_) => continue,
+            .Final(a) => a.body.clone(),
         }
         line.push("\n")
         std.sys.Stdio.write_out(line) catch {
@@ -103,23 +102,31 @@ priv fn work(jobs: std.sync.Channel<Job>, table: std.sync.Mutex<Table>, out: std
 {
     while (try jobs.recv()).ok() is .Some(job) {
         let Job { call, gone } = move job
-        let key = mcp.answer(call, options, parking, out.sink(), std.sync.Shared.share(gone))
-        if key is .Some(k) {
-            let cancelled = table.with { mut t =>
-                for i in 0..t.all.len_linear() {
-                    if t.all[i].id == call.id { t.all[i].held = .Some(k) }
-                }
-                std.sync.Shared.with(gone, { g => g.load(.Acquire) })
+        match move mcp.answer(call, options, parking, out.sink(), std.sync.Shared.share(gone)) {
+            .Held(k) => hold(table, call.id, k, gone, parking),
+            .Dropped => forget(table, call.id),
+            .Answered(a) => {
+                // In this order, because the client may use the id again as soon as it has the answer.
+                forget(table, call.id)
+                let _ = out.send(.Final(a))
             }
-            if cancelled { k.release(parking) }
-            // It may have been answered before it got here.
-            let over = if k is .Waiting(n) { !parking.holds(n) } else { false }
-            if cancelled || over { forget(table, call.id) }
-        } else {
-            forget(table, call.id)
         }
         std.sync.Shared.release_atomic(move gone)
     }
+}
+
+/// Notes what the request `id` holds open, unless it has ended in the meantime.
+priv fn hold(table: std.sync.Mutex<Table>, id: str, k: mcp.Held, gone: std.sync.Shared<std.sync.Atomic<bool>>, parking: mcp.Parking) needs { mcp.Hub, mcp.Events } {
+    let cancelled = table.with { mut t =>
+        for i in 0..t.all.len_linear() {
+            if t.all[i].id == id { t.all[i].held = .Some(k) }
+        }
+        std.sync.Shared.with(gone, { g => g.load(.Acquire) })
+    }
+    if cancelled { k.release(parking) }
+    // It may have been answered before it got here.
+    let over = if k is .Waiting(n) { !parking.holds(n) } else { false }
+    if cancelled || over { let _ = forget(table, id) }
 }
 
 /// Drops the request `id` from the table, and returns what it holds open.
@@ -205,7 +212,7 @@ priv fn is_blank(line: [u8]) -> bool {
 }
 
 priv fn refuse(out: std.sync.Channel<mcp.Frame>, id: Option<str>, error: mcp.RpcError) {
-    let _ = out.send(.Final { status: 400, body: mcp.encode_error(id, error) })
+    let _ = out.send(.Final(mcp.Answer { status: 400, body: mcp.encode_error(id, error) }))
 }
 
 priv fn take_message(line: [u8], out: std.sync.Channel<mcp.Frame>, jobs: std.sync.Channel<Job>, table: std.sync.Mutex<Table>, parking: mcp.Parking) needs { mcp.Hub, mcp.Events } {

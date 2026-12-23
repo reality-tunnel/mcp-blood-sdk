@@ -370,7 +370,7 @@ priv fn close_stream_entry(move s: Stream) {
 /// Sends the closing result, after `error` if there is one.
 priv fn end_stream(move s: Stream, error: Option<str>) {
     if error is .Some(e) { let _ = s.out.try_send(stream_note(s.id, "terminated", "{\"error\":$e}")) }
-    let _ = s.out.try_send(.Final { status: 200, body: encode_goodbye(s.id) })
+    let _ = s.out.try_send(.Final(Answer { status: 200, body: encode_goodbye(s.id) }))
     close_stream_entry(move s)
 }
 

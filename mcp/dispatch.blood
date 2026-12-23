@@ -57,7 +57,18 @@ pub struct Call {
     pub headers: Option<Headers> = .None,
 }
 
-priv enum Answer {
+/// What became of a call.
+pub enum Outcome {
+    /// It is over. Whatever its handler sent before goes out first.
+    Answered(Answer),
+    /// It stays open, and its frames go on arriving. Let go of it with `Held.release`.
+    Held(Held),
+    /// The client gave up on it, so nothing is to be sent.
+    Dropped,
+}
+
+/// How far a method got.
+priv enum Progress {
     /// A complete raw JSON result.
     Result(str),
     /// The request stays open.
@@ -66,50 +77,41 @@ priv enum Answer {
     Wait(Wait),
 }
 
-/// Runs `call` and sends its answer to `out`. Returns a handle when the request stays open.
-pub fn answer(call: Call, options: Options, parking: Parking, move out: std.sync.Sink<Frame>, move gone: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<Held>
+/// Runs `call`. What its handler reports on the way goes to `out`, and so does everything that comes
+/// after `answer` has returned `.Held`. Set `gone` once the client has given up.
+pub fn answer(call: Call, options: Options, parking: Parking, move out: std.sync.Sink<Frame>, move gone: std.sync.Shared<std.sync.Atomic<bool>>) -> Outcome
     needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Random, std.sys.Clock }
 {
     defer std.sync.Sink.release(move out)
     defer std.sync.Shared.release_atomic(move gone)
     match move open_context(call, options, out, gone) {
         .Ok(cx) => conclude(call, options, parking, move cx, .None),
-        .Err(e) => {
-            // A cancelled request gets no answer.
-            if !std.sync.Shared.with(gone, { g => g.load(.Acquire) }) { let _ = out.send(error_frame(call.id, e)) }
-            .None
-        }
+        .Err(e) => if std.sync.Shared.with(gone, { g => g.load(.Acquire) }) { .Dropped } else { .Answered(refusal(call.id, e)) },
     }
 }
 
-priv fn error_frame(id: str, e: RpcError) -> Frame { .Final { status: http_status_of(e), body: encode_error(.Some(id.clone()), e) } }
+priv fn refusal(id: str, e: RpcError) -> Answer { Answer { status: http_status_of(e), body: encode_error(.Some(id.clone()), e) } }
 
-/// Runs the handler and sends the answer, or parks the call. `key` is the call's, if it was parked
-/// before.
-priv fn conclude(call: Call, options: Options, parking: Parking, move cx: Context, key: Option<u64>) -> Option<Held>
+/// Runs the handler, and parks the call if it asks to wait. `key` is the call's, if it was parked before.
+priv fn conclude(call: Call, options: Options, parking: Parking, move cx: Context, key: Option<u64>) -> Outcome
     needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Random, std.sys.Clock }
 {
-    let held: Option<Held> = .None
-    let frame: Option<Frame> = match move (try attempt(call, options, cx)) {
-        .Ok(.Result(json)) => .Some(.Final { status: 200, body: encode_result(call.id, json) }),
-        .Ok(.Open(h)) => {
-            held = .Some(h)
-            .None
-        }
+    let end: Outcome = match move (try attempt(call, options, cx)) {
+        .Ok(.Result(json)) => .Answered(Answer { status: 200, body: encode_result(call.id, json) }),
+        .Ok(.Open(h)) => .Held(h),
         .Ok(.Wait(w)) => {
             if reserve(parking, key) is .Some(k) {
                 park(parking, k, call, move cx, move w, .None)
-                return .Some(.Waiting(k))
+                return .Held(.Waiting(k))
             }
-            .Some(error_frame(call.id, too_many()))
+            .Answered(refusal(call.id, too_many()))
         }
-        .Err(e) => .Some(error_frame(call.id, e)),
+        .Err(e) => .Answered(refusal(call.id, e)),
     }
-    if move frame is .Some(f) {
-        if !cx.cancelled() { let _ = cx.out.send(move f) }
-    }
+    // A cancelled request gets no answer.
+    if end is .Answered(_) && cx.cancelled() { end = .Dropped }
     close_context(move cx)
-    held
+    end
 }
 
 /// The request's `_meta`, checked: every request must carry a version and capabilities.
@@ -182,7 +184,7 @@ priv fn binding_of(call: Call) -> str {
 
 priv fn now_s() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000_000).to_u64() }
 
-priv fn attempt(call: Call, options: Options, cx: Context) -> Answer
+priv fn attempt(call: Call, options: Options, cx: Context) -> Progress
     needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, std.sys.Random, std.sys.Clock }
     fails { RpcError }
 {
@@ -225,19 +227,19 @@ priv fn admit(call: Call, options: Options) -> (Meta, std.json.Value, Option<str
 priv fn open_context(call: Call, options: Options, out: std.sync.Sink<Frame>, gone: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<Context, RpcError>
     needs { Handler, std.sys.Clock }
 {
-    match (try admit(call, options)) {
+    match move (try admit(call, options)) {
         // The request itself is malformed, whatever the method would have made of it.
         .Err(e) => .Err(RpcError { code: e.code, message: e.message.clone(), data: e.data.clone(), status: if e.code == INVALID_PARAMS { 400 } else { e.status } }),
         .Ok((meta, inputs, state)) => .Ok(Context {
             id: call.id.clone(),
-            client_name: meta.client_name.clone(),
-            client_version: meta.client_version.clone(),
-            client_capabilities: meta.capabilities.clone(),
-            state: state.clone(),
+            client_name: meta.client_name,
+            client_version: meta.client_version,
+            client_capabilities: meta.capabilities,
+            state,
             principal: call.principal.clone(),
-            inputs: inputs.clone(),
+            inputs,
             woken: .None,
-            progress_token: meta.progress_token.clone(),
+            progress_token: meta.progress_token,
             log_level: meta.log_level,
             task_message: .None,
             out: std.sync.Sink.share(out),
@@ -306,7 +308,7 @@ priv fn arguments_of(params: std.json.Value) -> std.json.Value fails { RpcError 
     a.to_owned()
 }
 
-priv fn run(call: Call, options: Options, cx: Context) -> Answer needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, std.sys.Random, std.sys.Clock } fails { RpcError, std.json.Bad } {
+priv fn run(call: Call, options: Options, cx: Context) -> Progress needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, std.sys.Random, std.sys.Clock } fails { RpcError, std.json.Bad } {
     let p: view std.json.Value = call.params
     match call.method {
         "server/discover" => {
@@ -437,9 +439,11 @@ priv fn find_tool(cx: Context, name: str) -> Tool needs { Handler } fails { RpcE
     fail RpcError.invalid_params("Unknown tool: $name")
 }
 
-priv fn run_tool(call: Call, options: Options, cx: Context) -> Answer needs { Handler, TaskStore, std.sys.Clock } fails { RpcError, std.json.Bad } {
+priv fn run_tool(call: Call, options: Options, cx: Context) -> Progress needs { Handler, TaskStore, std.sys.Clock } fails { RpcError, std.json.Bad } {
     let name = need_text(call.params, "name")?
-    let args = arguments_of(call.params)?
+    let none = std.json.Value.parse("{}") ?? .Null
+    let args: view std.json.Value = if call.params.get_view("arguments") is .Some(a) { a } else { none }
+    if !args.is_object() { fail RpcError.invalid_params("arguments must be an object") }
     let tool = find_tool(cx, name)?
     let schema = std.json.Value.parse(tool.input_schema) catch {
         std.json.Bad { .. } => fail RpcError.internal("Tool $name has an invalid input schema"),
@@ -577,7 +581,7 @@ priv fn check_output(name: str, output_schema: str, structured: str) fails { Rpc
     if why is .Some(w) { fail RpcError.internal("Tool $name returned a result that breaks its output schema: $w") }
 }
 
-priv fn run_prompt(call: Call, options: Options, cx: Context) -> Answer needs { Handler, std.sys.Clock } fails { RpcError, std.json.Bad } {
+priv fn run_prompt(call: Call, options: Options, cx: Context) -> Progress needs { Handler, std.sys.Clock } fails { RpcError, std.json.Bad } {
     let name = need_text(call.params, "name")?
     let args = arguments_of(call.params)?
     let all = Handler.prompts(cx)
@@ -596,7 +600,7 @@ priv fn run_prompt(call: Call, options: Options, cx: Context) -> Answer needs { 
     }
 }
 
-priv fn run_read(call: Call, options: Options, cx: Context) -> Answer needs { Handler, std.sys.Clock } fails { RpcError, std.json.Bad } {
+priv fn run_read(call: Call, options: Options, cx: Context) -> Progress needs { Handler, std.sys.Clock } fails { RpcError, std.json.Bad } {
     let uri = need_text(call.params, "uri")?
     match move Handler.read_resource(cx, uri)? {
         .NeedInput(need) => .Result(ask(call, options, cx, need)?),

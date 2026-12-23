@@ -1,14 +1,15 @@
 /// What a handler knows about the request it is answering, and how it reports back while it works.
 namespace mcp
 
+/// A complete JSON-RPC response, with the HTTP status it deserves.
+pub struct Answer { pub status: u16, pub body: str }
+
 /// One message on its way to the client.
 pub enum Frame {
     /// A complete JSON-RPC notification.
     Notify(str),
-    /// A complete JSON-RPC response, with the HTTP status it deserves.
-    Final { status: u16, body: str },
-    /// The request stays open. Transports use this between their own tasks.
-    Open(Held),
+    /// The last message of its request.
+    Final(Answer),
 }
 
 pub linear struct Context {

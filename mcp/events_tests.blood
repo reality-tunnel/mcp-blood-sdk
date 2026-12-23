@@ -49,9 +49,19 @@ priv fn open_feed(ch: std.sync.Channel<Frame>, method: str, params: str, princip
     let text = "{$lead\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":$caps}}"
     let call = Call { id: "7", method: method.clone(), params: std.json.Value.parse(text) ?? .Null, principal: principal.clone() }
     let parking = Parking.new()
-    let held = answer(call, Options { state_key: b"secret" }, parking, ch.sink(), std.sync.Shared.new_atomic<bool>(false))
+    // `answer` lets go of its sink, and the last one closes the channel.
+    let spare = ch.sink()
+    defer std.sync.Sink.release(move spare)
+    let end = answer(call, Options { state_key: b"secret" }, parking, ch.sink(), std.sync.Shared.new_atomic<bool>(false))
     Parking.close(move parking)
-    held
+    match end {
+        .Held(h) => .Some(h),
+        .Answered(a) => {
+            let _ = ch.send(.Final(a))
+            .None
+        }
+        .Dropped => .None,
+    }
 }
 
 priv fn drain(ch: std.sync.Channel<Frame>) -> Vec<str> {
@@ -59,8 +69,7 @@ priv fn drain(ch: std.sync.Channel<Frame>) -> Vec<str> {
     while ch.try_recv() is .Ok(f) {
         match f {
             .Notify(t) => seen.push(t.clone()),
-            .Final { body, .. } => seen.push(body.clone()),
-            .Open(_) => (),
+            .Final(a) => seen.push(a.body.clone()),
         }
     }
     seen

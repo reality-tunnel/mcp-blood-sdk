@@ -67,8 +67,12 @@ pub fn Stop.release(move s: Stop) {
 priv const SLICE_NS: u64 = 100_000_000
 priv const MS: u64 = 1_000_000
 priv const READ_CHUNK: u64 = 65_536
+/// Room for nearly every request without a large body. Reading makes that much room beforehand, for each connection.
+priv const FIRST_READ: u64 = 4_096
 priv const MAX_HEAD: u64 = 32_768
-priv const QUEUE: u64 = 256
+/// Messages a handler may be ahead of its client. Not a power of two, because for those a channel makes
+/// room for every message at once: 20 KB for each request, which nearly all of them never use.
+priv const QUEUE: u64 = 255
 
 /// A bound server that is not serving yet. Consume it with `run` or `close`.
 pub linear struct Server {
@@ -404,10 +408,12 @@ priv linear struct Conn {
     /// When the current wait began.
     since_ns: u64,
     ended: bool,
+    /// The last read took all there was, so another would be for nothing until the poller has news.
+    drained: bool,
 }
 
 priv fn new_conn(move fd: std.os.Fd, now: u64) -> Conn {
-    Conn { fd: move fd, rx: std.bytes.Bytes.new(), scan: 0, partial: .None, chunks: http.ChunkedDecoder.new(), wire: 0, since_ns: now, ended: false }
+    Conn { fd: move fd, rx: std.bytes.Bytes.new(), scan: 0, partial: .None, chunks: http.ChunkedDecoder.new(), wire: 0, since_ns: now, ended: false, drained: false }
 }
 
 priv fn close_conn(move c: Conn, open: std.sync.Atomic<u64>) needs { std.sys.Net } {
@@ -486,6 +492,7 @@ priv fn serve_conn(shop: Shop, config: Config, stop: Stop, mut poll: std.sys.Pol
 {
     let watched = false
     let turns: u64 = 0
+    c.drained = false
     let result: Option<Kept> = loop {
         match advance(mut c, config) catch { std.sys.IoError { .. } => Step.Gone } {
             .Gone => {
@@ -502,7 +509,10 @@ priv fn serve_conn(shop: Shop, config: Config, stop: Stop, mut poll: std.sys.Pol
                     if !watched {
                         watched = (try std.sys.Poll.register_fd(mut poll, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok()
                     }
-                    if watched && (std.sys.Poll.wait(mut poll, mut events, .Some(LINGER_NS)) ?? 0) > 0 { continue }
+                    if watched && (std.sys.Poll.wait(mut poll, mut events, .Some(LINGER_NS)) ?? 0) > 0 {
+                        c.drained = false
+                        continue
+                    }
                 }
                 if watched { let _ = try std.sys.Poll.deregister_fd(mut poll, c.fd.borrow()) }
                 // It may wait for a long time, so it gives up its buffer.
@@ -547,10 +557,13 @@ priv enum Step {
 
 /// Reads whatever has arrived. False means nothing has.
 priv fn pull(mut c: Conn) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
-    let n = std.sys.Net.recv_upto(c.fd, mut c.rx, READ_CHUNK) catch {
+    if c.drained { return false }
+    let most = if c.partial is .Some(_) || c.rx.len() >= FIRST_READ { READ_CHUNK } else { FIRST_READ }
+    let n = std.sys.Net.recv_upto(c.fd, mut c.rx, most) catch {
         std.sys.IoError { kind, .. } => if kind is .WouldBlock { return false } else { fail lost() },
     }
-    if n == 0 { c.ended = true }
+    c.ended = n == 0
+    c.drained = n < most
     true
 }
 
@@ -879,7 +892,8 @@ priv fn run_call(shop: Shop, mut c: Conn, call: mcp.Call, chunked: bool, keep: b
 {
     let frames: std.sync.Channel<mcp.Frame> = std.sync.Channel.new<mcp.Frame>(QUEUE)
     let sink = frames.sink()
-    // Releasing the last sink closes the channel, so one is held until the handler is done.
+    // Releasing the last sink closes the channel, which tells the keeper that the answer is complete. So
+    // one is held until the keeper has let go: the last message is not in the channel.
     let spare = frames.sink()
     let gone = std.sync.Shared.new_atomic<bool>(false)
     let now = std.sys.Clock.now()
@@ -890,22 +904,24 @@ priv fn run_call(shop: Shop, mut c: Conn, call: mcp.Call, chunked: bool, keep: b
     let key = shop.next_key.fetch_add(1, .Relaxed)
     let raw = c.fd.borrow().raw_fd()
     shop.running.with { mut all => all.push_linear(Running { key, since_ns: now, fd: raw, x: std.sync.Shared.share(x), gone: std.sync.Shared.share(gone) }) }
-    let held = mcp.answer(call, config.options, shop.parking, move sink, move gone)
-    std.sync.Sink.release(move spare)
+    let end = mcp.answer(call, config.options, shop.parking, move sink, move gone)
     let flag = drop_running(shop, key)
     let e = own_exchange(move x)
+    std.sync.Sink.release(move spare)
     if e.early.len() > 0 {
         c.rx.push_bytes(e.early)
         e.early.clear()
     }
     if move flag is .Some(g) {
-        if held is .Some(h) {
+        if end is .Held(h) {
             if !e.lost { return .Leave { x: move e, held: h, gone: move g } }
             h.release(shop.parking)
         }
         std.sync.Shared.release_atomic(move g)
     }
-    let ok: Result<(), std.sys.IoError> = if e.lost { .Err(lost()) } else { try finish(c.fd, mut e, config) }
+    let ok: Result<(), std.sys.IoError> = if e.lost { .Err(lost()) } else {
+        try finish(c.fd, mut e, if move end is .Answered(a) { .Some(move a) } else { .None }, config)
+    }
     let again = can_go_on(e)
     close_exchange(move e)
     match ok {
@@ -928,17 +944,33 @@ priv fn own_exchange(move x: std.sync.Shared<std.sync.Mutex<Exchange>>) -> Excha
     }
 }
 
-/// Writes what is left of an answer.
-priv fn finish(fd: std.os.Fd, mut x: Exchange, config: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+/// Writes whatever the handler has sent and not been rid of yet, and then `answer`.
+priv fn finish(fd: std.os.Fd, mut x: Exchange, move answer: Option<mcp.Answer>, config: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     loop {
         push(fd, x.out, x.sent, config)?
         x.sent = x.out.len()
-        if x.last || !take_frame(mut x) { return }
+        if x.last { return }
+        if x.frames.len() > 0 || answer is .None { if !take_frame(mut x) { return } } else if move std.mem.take(mut answer) is .Some(a) {
+            x.out.clear()
+            x.sent = 0
+            put_answer(mut x, move a)
+        }
     }
 }
 
 priv fn push_chunk(mut out: std.bytes.Bytes, text: str, chunked: bool) {
     if chunked { http.encode_chunk(mut out, text) } else { out.push_str(text) }
+}
+
+/// Puts the last message into an `out` that has been sent.
+priv fn put_answer(mut x: Exchange, move a: mcp.Answer) needs { std.sys.Clock } {
+    x.last = true
+    if x.streaming {
+        push_chunk(mut x.out, "event: message\ndata: ${a.body}\n\n", x.chunked)
+        if x.chunked { http.encode_final_chunk(mut x.out) }
+    } else {
+        push_reply(mut x.out, Reply { status: a.status, body: a.body }, x.keep)
+    }
 }
 
 /// Puts the next frame into an `out` that has been sent. False if there is none.
@@ -956,16 +988,7 @@ priv fn take_frame(mut x: Exchange) -> bool needs { std.sys.Clock } {
             }
             push_chunk(mut x.out, "event: message\ndata: $text\n\n", x.chunked)
         }
-        .Ok(.Final { status, body }) => {
-            x.last = true
-            if x.streaming {
-                push_chunk(mut x.out, "event: message\ndata: $body\n\n", x.chunked)
-                if x.chunked { http.encode_final_chunk(mut x.out) }
-            } else {
-                push_reply(mut x.out, Reply { status, body }, x.keep)
-            }
-        }
-        .Ok(.Open(_)) => (),
+        .Ok(.Final(a)) => put_answer(mut x, move a),
         .Err(.Empty) => return false,
         .Err(.Closed) => {
             x.last = true
