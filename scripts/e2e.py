@@ -385,14 +385,22 @@ def test_waits(port):
     check("a signal can come first", text(w.ask(wait_for(2, signal="s2"))[1]) == "signal early")
 
     # The first call has its signal and still sleeps when the second begins to wait for the next one.
+    # A machine that stalls can let the second go first. Then nothing is lost either, but it proves
+    # nothing, so there is another try.
     other = Http(port)
-    w.send(wait_for(20, signal="s3", ms=300))
-    time.sleep(0.1)
-    signal_tool(21, "s3", "one")
-    other.send(wait_for(22, signal="s3", timeout=3000))
-    w.response()
-    signal_tool(23, "s3", "two")
-    check("a call that ends leaves the next one's signal alone", text(json.loads(other.response()[2])) == "signal two")
+    ends = []
+    for n in range(10):
+        name = f"next-{n}"
+        w.send(wait_for(20, signal=name, ms=300, timeout=3000))
+        time.sleep(0.1)
+        signal_tool(21, name, "one")
+        other.send(wait_for(22, signal=name, timeout=3000))
+        time.sleep(0.5)
+        signal_tool(23, name, "two")
+        ends.append((text(json.loads(w.response()[2])).split("\n")[-1], text(json.loads(other.response()[2]))))
+        if ends[-1] == ("signal one", "signal two"):
+            break
+    check("a call that ends leaves the next one's signal alone", all(sorted(e) == ["signal one", "signal two"] for e in ends) and ends[-1][1] == "signal two", ends)
     other.close()
 
     before = up.hangups

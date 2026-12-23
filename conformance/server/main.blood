@@ -154,10 +154,11 @@ layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Wai
         match name {
             "greet" => say("Hello, ${mcp.text_field(args, "name") ?? ""}!"),
             "slow_compute" => {
-                let turns = number(args, "seconds") * 20
-                for i in 0..turns {
-                    if cx.cancelled() { break }
-                    cx.progress(i.to_f64(), .Some(turns.to_f64()))
+                // By the clock, because on some machines a short sleep takes three times as long as it should.
+                let since = std.time.Timer.start()
+                let whole = number(args, "seconds") * 1_000
+                while since.elapsed_ms() < whole && !cx.cancelled() {
+                    cx.progress((since.elapsed_ms() / 50).to_f64(), .Some((whole / 50).to_f64()))
                     pause()
                 }
                 say("Computed ${mcp.text_field(args, "label") ?? ""}")
