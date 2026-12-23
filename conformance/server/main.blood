@@ -396,17 +396,31 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let first: str = if args.len() > 0 { args[0].clone() } else { "3000" }
         provide { mcp.Waits.With(LOCAL_FETCHES), SuiteCallbacks } { provide { Everything } {
-            let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
-            // Some tests hurry it.
-            let every = std.num.parse_u64(std.os.env("MCP_TICK_MS") ?? "") ?? 1_500
-            scope {
-                let ticker = fork { make_events(over, every) }
-                let code = serve_as(first)
-                over.store(true, .Release)
-                ticker.join_ok()
-                code
-            }
+            if first == "--stdio" { return serve_beside_events(first) }
+            // Before the first thread, or on Linux SIGTERM would end that thread, and all of us with it.
+            let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return 1 }
+            let code = serve_beside_events(first)
+            let _ = try std.sys.Signals.close(move signals)
+            code
         } }
+    }
+}
+
+fn serve_beside_events(first: str) -> u8
+    needs {
+        mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, mcp.http.Auth, Fixture,
+        std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+    }
+{
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    // Some tests hurry it.
+    let every = std.num.parse_u64(std.os.env("MCP_TICK_MS") ?? "") ?? 1_500
+    scope {
+        let ticker = fork { make_events(over, every) }
+        let code = serve_as(first)
+        over.store(true, .Release)
+        ticker.join_ok()
+        code
     }
 }
 

@@ -19,7 +19,8 @@ one() {
   until grep -q listening "$results/$1.server.log" || [ "$i" -ge 50 ]; do i=$((i + 1)); sleep 0.1; done
   sleep 0.2
   node "$suite" server --url "http://127.0.0.1:$2/mcp" --scenario "$1" --timeout 60000 -o "$results" >"$results/$1.log" 2>&1 || :
-  kill "$pid" 2>/dev/null && wait "$pid" || :
+  kill "$pid" 2>/dev/null || :
+  wait "$pid" || :
 }
 
 n=0

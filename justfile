@@ -2,11 +2,19 @@ server := "build/conformance-server"
 client := "build/conformance-client"
 events_commit := "1279d831cf49abb3cf25ab68ae0591aa94dd7e29"
 
-# Everything CI runs
+# Everything, at once
 test: build suites
 
 [parallel]
 suites: lint security stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-client-streams e2e-client-auth tear-server tear-tasks tear-webhooks tear-client hostile properties conformance conformance-client events
+
+# The same in two halves for small machines. What measures time runs alone
+ci-scripts: build steady hostile stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-client-streams
+
+ci-models: build tear-server tear-tasks tear-webhooks tear-client
+
+[parallel]
+steady: lint security properties conformance conformance-client events e2e-client-auth
 
 # What `package.lock` pins. Quick once it is there
 packages:
@@ -97,7 +105,7 @@ security: build
 
 # A client that stops reading for a while is told what it missed
 stalled: build
-    python3 scripts/stalled_stream.py {{server}} 47401 12
+    python3 scripts/stalled_stream.py {{server}} 47401 25
 
 conformance-client: build
     scripts/client.sh {{client}}

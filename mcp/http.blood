@@ -101,6 +101,10 @@ pub fn Server.close(move s: Server) needs { std.sys.Net } {
 }
 
 /// Serves until SIGINT or SIGTERM.
+///
+/// On Linux, call this before you start threads of your own. A signal that reaches a thread older than the
+/// watcher ends the process at once. If you need such threads, call `std.sys.Signals.open([.Int, .Term])`
+/// before the first of them, and close that watcher after `serve`.
 pub fn serve(move config: Config)
     needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }

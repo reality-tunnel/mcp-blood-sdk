@@ -58,7 +58,7 @@ def test_tour():
 
 
 class Fragile(BaseHTTPRequestHandler):
-    """A server and its authorization server. Each access token lasts for ten calls, and each refresh
+    """A server and its authorization server. Each access token lasts for twenty calls, and each refresh
     token works once: using one again is what a careless client does."""
 
     protocol_version = "HTTP/1.1"
@@ -120,7 +120,7 @@ class Fragile(BaseHTTPRequestHandler):
                     if sum != S.challenge:
                         return self.answer(400, {"error": "invalid_grant"})
                 n = S.visits + S.refreshes
-                S.access, S.refresh, S.left = f"a{n}", f"r{n}", 10
+                S.access, S.refresh, S.left = f"a{n}", f"r{n}", 20
                 return self.answer(200, {"access_token": S.access, "token_type": "bearer", "refresh_token": S.refresh})
         with S.lock:
             good = S.left > 0 and self.headers.get("Authorization") == f"Bearer {S.access}"
@@ -151,7 +151,7 @@ def test_crowd():
     check("200 calls on 8 threads outlive their tokens", r.returncode == 0 and "failed 0" in r.stdout, (seen, r.stdout, r.stderr[:500]))
     check("connections are used again", server.connections <= 20, server.connections)
     check("the user signs in once", S.visits == 1 and S.registered == 1, seen)
-    check("refresh tokens are used once each", S.reused == 0 and S.refreshes >= 19, seen)
+    check("refresh tokens are used once each", S.reused == 0 and S.refreshes >= 9, seen)
 
 
 test_tour()

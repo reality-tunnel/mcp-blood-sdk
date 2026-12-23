@@ -87,7 +87,9 @@ priv fn post_with(url: str, headers: Vec<(str, str)>, body: str) -> Posted needs
                 .Connect { detail } => if detail.contains("private address") { .Blocked } else { .Failed("connection_refused") },
                 _ => .Failed("connection_refused"),
             },
-            // The endpoint answered, with more than anyone needs to read.
+            // It answered, but not in HTTP that can be read. That is no refusal, so it does not count as one.
+            .Response { status: 0, .. } => .Failed("connection_refused"),
+            // It answered, with more than anyone needs to read.
             .Response { status, .. } => .Answer { status, body: "" },
         },
     }

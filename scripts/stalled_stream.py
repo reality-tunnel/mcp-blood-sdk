@@ -4,7 +4,7 @@
 usage: stalled_stream.py path/to/conformance-server PORT SECONDS
 
 The server is made to emit fast enough to fill the stream's queue and to push its place out of the
-log (8192 events) within SECONDS: 12 are enough. Fails if a hole in what was read was not announced
+log (8192 events) within SECONDS: 25 are enough everywhere. Fails if a hole in what was read was not announced
 with `truncated`.
 """
 import json, os, socket, subprocess, sys, time

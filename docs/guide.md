@@ -200,6 +200,8 @@ layer OurCallbacks: mcp.Webhooks needs { mcp.Webhooks } {
 
 Subscriptions live in memory for at most `Options.webhook_max_ttl`, and clients renew them. The first renewal after a restart brings a subscription back.
 
+An endpoint accepts a delivery with any 2xx status. If it answers `204`, it must not send `Content-Length` or `Transfer-Encoding` with it, not even a length of 0: Blood's HTTP client cannot read that, so the event would be sent again. `200` always works.
+
 Not implemented, and optional in the extension: subscriptions that never expire, `v1a` signatures, and the well-known receiver document.
 
 ## Telling clients about changes
@@ -221,7 +223,7 @@ If some callers cannot read every resource, implement `authorize_resource` too. 
 
 ## HTTP
 
-`mcp.http.serve(config)` runs until SIGINT or SIGTERM, then ends subscriptions and waits for running requests. Calls that have returned `.Wait` get `Options.drain`. To control it yourself, use `Server.bind`, `Server.run` and `Stop`.
+`mcp.http.serve(config)` runs until SIGINT or SIGTERM, then ends subscriptions and waits for running requests. If your program starts a thread before that, for example to emit events, open `std.sys.Signals.open([.Int, .Term])` before the first `fork` and close it at the end. Without it, those signals end the program at once on Linux. Calls that have returned `.Wait` get `Options.drain`. To control it yourself, use `Server.bind`, `Server.run` and `Stop`.
 
 The server listens on `127.0.0.1` and accepts only local `Host` and `Origin` values, which stops web pages from reaching it through DNS rebinding. To serve others, set `address`, and list your public names in `allowed_hosts` and any web clients in `allowed_origins`.
 

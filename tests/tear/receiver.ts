@@ -25,7 +25,7 @@ export async function receiver(got: (d: Delivery) => void, challenged: (path: st
       },
       async answer(mode) {
         if (mode === "slow") await pause(60);
-        if (mode === "ok" || mode === "slow") reply(204);
+        if (mode === "ok" || mode === "slow") reply(200);
         if (mode === "fail") reply(503);
         if (mode === "gone") reply(410);
         if (mode === "cut") q.socket.destroy();

@@ -431,10 +431,6 @@ def test_waits(port):
     for k in crowd:
         k.close()
 
-    # Left for the shutdown test: one that ends in time, and one that does not.
-    soon, never = Http(port), Http(port)
-    return c, soon, never
-
 
 def test_crowd(port):
     crowd = [Http(port) for _ in range(1500)]
@@ -481,8 +477,9 @@ def test_load(port):
     check("3200 calls over 16 connections", not errors, errors[:1])
 
 
-def test_shutdown(server, streams, beats, waits):
-    _, soon, never = waits
+def test_shutdown(server, port, streams, beats):
+    # New ones, because the server closes a connection that has been idle for a minute.
+    soon, never = Http(port), Http(port)
     soon.send(wait_for(1, ms=700))
     never.send(wait_for(2, ms=60_000, timeout=90_000))
     time.sleep(0.2)
@@ -599,10 +596,10 @@ def run_http():
         beats = test_events(port)
         test_tasks(port)
         test_cancel(port)
-        waits = test_waits(port)
+        test_waits(port)
         test_load(port)
         test_crowd(port)
-        test_shutdown(server, streams, beats, waits)
+        test_shutdown(server, port, streams, beats)
     finally:
         server.kill()
 
