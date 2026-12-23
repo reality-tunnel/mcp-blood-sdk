@@ -9,7 +9,6 @@
 namespace mcp
 
 pub const DIALECT_2020_12: str = "https://json-schema.org/draft/2020-12/schema"
-
 priv const MAX_SCHEMA_DEPTH: u64 = 64
 priv const MAX_SCHEMA_STEPS: u64 = 200_000
 
@@ -49,127 +48,6 @@ priv fn miss(mut w: Walk, at: str, reason: str) -> bool {
     false
 }
 
-priv fn number_of(schema: std.json.Value, key: str) -> Option<f64> {
-    if schema.get_view(key) is .Some(v) { v.as_f64() } else { .None }
-}
-
-/// A limit as the schema spells it.
-priv fn limit_text(schema: std.json.Value, key: str) -> str {
-    if schema.get_view(key) is .Some(v) { v.encode() } else { "" }
-}
-
-priv fn count_of(schema: std.json.Value, key: str) -> Option<u64> {
-    if number_of(schema, key) is .Some(f) {
-        if f >= 0.0 { return .Some(f.to_u64()) }
-    }
-    .None
-}
-
-priv fn is_integer(v: std.json.Value) -> bool {
-    if v.as_i64() is .Some(_) { return true }
-    if v.as_f64() is .Some(f) { f.floor() == f } else { false }
-}
-
-priv fn has_type(v: std.json.Value, name: str) -> bool {
-    match name {
-        "null" => v.is_null(),
-        "boolean" => v.is_bool(),
-        "string" => v.is_str(),
-        "array" => v.is_array(),
-        "object" => v.is_object(),
-        "number" => v.is_number(),
-        "integer" => v.is_number() && is_integer(v),
-        _ => false,
-    }
-}
-
-/// Equality of JSON data: numbers by value, objects regardless of member order.
-pub fn same_json(a: std.json.Value, b: std.json.Value) -> bool {
-    if a.is_number() && b.is_number() {
-        if a.as_i64() is .Some(x) {
-            if b.as_i64() is .Some(y) { return x == y }
-        }
-        return a.as_f64() == b.as_f64()
-    }
-    if a.is_array() && b.is_array() {
-        if a.len() != b.len() { return false }
-        for i in 0..a.len() {
-            let .Some(x) = a.at_view(i) else { return false }
-            let .Some(y) = b.at_view(i) else { return false }
-            if !same_json(x, y) { return false }
-        }
-        return true
-    }
-    if a is .Object { keys, values } {
-        if !b.is_object() || a.len() != b.len() { return false }
-        for i in 0..keys.len() {
-            let .Some(y) = b.get_view(keys[i]) else { return false }
-            if !same_json(values[i], y) { return false }
-        }
-        return true
-    }
-    a == b
-}
-
-priv fn unescape_pointer(part: str) -> str {
-    let raw: str = ""
-    std.url.decode_component(part, mut raw) catch { std.Malformed { .. } => raw = part.clone() }
-    raw.replace("~1", "/").replace("~0", "~")
-}
-
-/// The subschema carrying `$anchor: name`.
-priv fn find_anchor(node: std.json.Value, name: str, depth: u64) -> Option<view std.json.Value> from { node } {
-    if depth > MAX_SCHEMA_DEPTH { return .None }
-    if node is .Object { keys: _, values } {
-        if text_field(node, "$$anchor") is .Some(a) {
-            if a == name { return .Some(node) }
-        }
-        if text_field(node, "$$dynamicAnchor") is .Some(a) {
-            if a == name { return .Some(node) }
-        }
-        for i in 0..values.len() {
-            if find_anchor(values[i], name, depth + 1) is .Some(hit) { return .Some(hit) }
-        }
-    }
-    if node is .List { items } {
-        for i in 0..items.len() {
-            if find_anchor(items[i], name, depth + 1) is .Some(hit) { return .Some(hit) }
-        }
-    }
-    .None
-}
-
-priv fn follow_pointer(node: std.json.Value, parts: Vec<str>, at: u64) -> Option<view std.json.Value> from { node } {
-    if at == parts.len() { return .Some(node) }
-    let key = unescape_pointer(parts[at])
-    if node.is_array() {
-        let i = std.num.parse_u64(key) ?? std.u64.MAX
-        if node.at_view(i) is .Some(next) { return follow_pointer(next, parts, at + 1) }
-        return .None
-    }
-    if node.get_view(key) is .Some(next) { return follow_pointer(next, parts, at + 1) }
-    .None
-}
-
-priv fn resolve(root: std.json.Value, target: str) -> view std.json.Value from { root } fails { SchemaError } {
-    if target == "#" { return root }
-    if target.starts_with("#/") {
-        let parts = target.split("/")
-        if follow_pointer(root, parts, 1) is .Some(hit) { return hit }
-    } else if target.starts_with("#") {
-        if find_anchor(root, target[1..], 0) is .Some(hit) { return hit }
-    }
-    fail SchemaError { reason: "cannot resolve $$ref: $target" }
-}
-
-priv fn matches_pattern(pattern: str, text: str) -> bool fails { SchemaError } {
-    let options = regex.CompileOptions { budget: .Runtime }
-    let m = regex.Matcher.compile(pattern, options) catch {
-        _ => fail SchemaError { reason: "unsupported pattern: $pattern" },
-    }
-    regex.is_match(m, text)
-}
-
 /// Applies a subschema to the same value. It must not see what the schemas beside it looked at, or its
 /// own `unevaluated*` would let too much through.
 priv fn apply(root: std.json.Value, schema: std.json.Value, value: std.json.Value, at: str, depth: u64, mut w: Walk, mut seen: Seen) -> bool
@@ -179,59 +57,6 @@ priv fn apply(root: std.json.Value, schema: std.json.Value, value: std.json.Valu
     if !check_schema(root, schema, value, at, depth + 1, mut w, mut saw)? { return false }
     merge(mut seen, saw)
     true
-}
-
-priv fn is_type(v: std.json.Value) -> bool {
-    match v.as_str() ?? "" { "null" | "boolean" | "string" | "array" | "object" | "number" | "integer" => true, _ => false }
-}
-
-priv fn all_text(v: std.json.Value) -> bool {
-    let .List { items } = v else { return false }
-    for i in 0..items.len() { if !items[i].is_str() { return false } }
-    true
-}
-
-/// Refuses keywords whose value makes no sense. Ignoring them would accept too much.
-priv fn check_shape(schema: std.json.Value) fails { SchemaError } {
-    let .Object { keys, values } = schema else { return }
-    for i in 0..keys.len() {
-        let v = values[i]
-        let good = match keys[i] {
-            "type" => is_type(v) || (v.len() > 0 && type_list(v)),
-            "required" => all_text(v),
-            "enum" | "allOf" | "anyOf" | "oneOf" | "prefixItems" => v.is_array(),
-            "properties" | "patternProperties" | "dependentSchemas" | "dependentRequired" | "$$defs" => v.is_object(),
-            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => v.is_number(),
-            "multipleOf" => v.is_number() && (v.as_f64() ?? 0.0) > 0.0,
-            "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties" | "minContains" | "maxContains" =>
-                v.is_number() && is_integer(v) && (v.as_f64() ?? -1.0) >= 0.0,
-            "pattern" | "$$ref" | "$$dynamicRef" => v.is_str(),
-            "uniqueItems" => v.is_bool(),
-            _ => true,
-        }
-        if !good { fail SchemaError { reason: "${keys[i]} cannot be ${v.encode()}" } }
-    }
-}
-
-priv fn type_list(v: std.json.Value) -> bool {
-    let .List { items } = v else { return false }
-    for i in 0..items.len() { if !is_type(items[i]) { return false } }
-    true
-}
-
-/// Fractions such as 0.1 are not exact in binary, so those are compared with some tolerance.
-priv fn is_multiple(v: std.json.Value, by: std.json.Value) -> bool {
-    if v.as_i64() is .Some(a) {
-        if by.as_i64() is .Some(b) { return b <= 0 || a % b == 0 }
-    }
-    let n = v.as_f64() ?? 0.0
-    let m = by.as_f64() ?? 0.0
-    if m <= 0.0 { return true }
-    if m.floor() == m && n.floor() != n { return false }
-    let q = n / m
-    let near = q.round()
-    if near == 0.0 && n != 0.0 { return false }
-    (q - near).abs() <= 0.000000000001 * std.num.max(q.abs(), 1.0)
 }
 
 /// Runs a subschema whose mismatch is not itself an error, keeping what it saw only on success.
@@ -274,67 +99,6 @@ priv fn check_schema(root: std.json.Value, schema: std.json.Value, value: std.js
     if !check_combinators(root, schema, value, at, depth, mut w, mut seen)? { return false }
     if value.is_object() && !check_object(root, schema, value, at, depth, mut w, mut seen)? { return false }
     if value.is_array() && !check_array(root, schema, value, at, depth, mut w, mut seen)? { return false }
-    true
-}
-
-/// The keywords that need no subschema.
-priv fn check_basics(schema: std.json.Value, value: std.json.Value, at: str, mut w: Walk) -> bool fails { SchemaError } {
-    if schema.get_view("type") is .Some(t) {
-        if t.as_str() is .Some(name) {
-            if !has_type(value, name) { return miss(mut w, at, "expected $name") }
-        } else {
-            let any = false
-            for i in 0..t.len() {
-                if t.at_view(i) is .Some(n) {
-                    if has_type(value, n.as_str() ?? "") { any = true }
-                }
-            }
-            if !any { return miss(mut w, at, "expected one of ${t.encode()}") }
-        }
-    }
-    if schema.get_view("enum") is .Some(options) {
-        let any = false
-        for i in 0..options.len() {
-            if options.at_view(i) is .Some(o) {
-                if same_json(o, value) { any = true }
-            }
-        }
-        if !any { return miss(mut w, at, "expected one of ${options.encode()}") }
-    }
-    if schema.get_view("const") is .Some(want) {
-        if !same_json(want, value) { return miss(mut w, at, "expected ${want.encode()}") }
-    }
-    if value.is_number() {
-        let n = value.as_f64() ?? 0.0
-        if number_of(schema, "minimum") is .Some(m) {
-            if n < m { return miss(mut w, at, "must be at least ${limit_text(schema, "minimum")}") }
-        }
-        if number_of(schema, "maximum") is .Some(m) {
-            if n > m { return miss(mut w, at, "must be at most ${limit_text(schema, "maximum")}") }
-        }
-        if number_of(schema, "exclusiveMinimum") is .Some(m) {
-            if n <= m { return miss(mut w, at, "must be greater than ${limit_text(schema, "exclusiveMinimum")}") }
-        }
-        if number_of(schema, "exclusiveMaximum") is .Some(m) {
-            if n >= m { return miss(mut w, at, "must be less than ${limit_text(schema, "exclusiveMaximum")}") }
-        }
-        if schema.get_view("multipleOf") is .Some(m) {
-            if !is_multiple(value, m) { return miss(mut w, at, "must be a multiple of ${limit_text(schema, "multipleOf")}") }
-        }
-    }
-    if value.as_str() is .Some(s) {
-        let n: u64 = 0
-        for _c in s.chars() { n += 1 }
-        if count_of(schema, "minLength") is .Some(m) {
-            if n < m { return miss(mut w, at, "must have at least $m characters") }
-        }
-        if count_of(schema, "maxLength") is .Some(m) {
-            if n > m { return miss(mut w, at, "must have at most $m characters") }
-        }
-        if text_field(schema, "pattern") is .Some(p) {
-            if !matches_pattern(p, s)? { return miss(mut w, at, "must match $p") }
-        }
-    }
     true
 }
 

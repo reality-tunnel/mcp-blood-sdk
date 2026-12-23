@@ -1,0 +1,190 @@
+/// The threads that serve requests: how many there are, and what each one does.
+namespace mcp.http
+
+/// Threads for requests: what the process has, less what the SDK itself needs.
+priv fn worker_limit(config: Config) -> u64 needs { std.tasks.Tasks } {
+    let own = config.options.task_workers + config.options.webhook_workers + config.options.wait_workers + 9
+    let limit = std.tasks.Tasks.carrier_limit()
+    let room = if limit > own + 4 { limit - own } else { 4 }
+    if config.max_requests == 0 { room } else { std.num.min(config.max_requests, room) }
+}
+
+/// Waits for handlers to finish. Those still running after `ms` are told that they are cancelled.
+priv fn see_off(shop: Shop, ms: u64) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + std.num.min(ms, 86_400_000) * MS
+    while shop.workers.load(.Acquire) > 0 {
+        if std.sys.Clock.now() >= until {
+            shop.running.with { mut all =>
+                for i in 0..all.len_linear() { std.sync.Shared.with(all[i].gone, { g => g.store(true, .Release) }) }
+            }
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+}
+
+priv linear struct Worker { id: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+priv fn join_worker(move w: Worker) needs { std.tasks.Tasks } {
+    let Worker { task, .. } = move w
+    task.join_ok()
+}
+
+/// Decides how many workers there should be. Threads that are not needed cost memory and slow the
+/// others down, so a queue alone is no reason for more: it has to be a slow one, which means that
+/// handlers are blocking.
+priv struct Staff {
+    /// Whether anything was queueing at the last look.
+    queued: bool = false,
+    looked_ns: u64,
+    taken: u64 = 0,
+    /// The fewest idle workers since `since_ns`.
+    least_idle: u64 = 0,
+    since_ns: u64 = 0,
+}
+
+/// Workers to start before looking at how fast the queue moves.
+priv const FIRST_WORKERS: u64 = 8
+/// Workers that may sit idle.
+priv const SPARE_WORKERS: u64 = 8
+/// A queue that would take longer than this to clear needs more workers.
+priv const PATIENT_QUEUE_NS: u64 = 20_000_000
+
+/// How many workers to start now. Tells idle ones to end if there have been too many for a while.
+priv fn workers_wanted(mut s: Staff, shop: Shop, most: u64, now: u64) -> u64 {
+    let queued = shop.ready.len()
+    let free = shop.idle_workers.load(.Acquire)
+    let all = shop.workers.load(.Acquire)
+    s.least_idle = std.num.min(s.least_idle, free)
+    if now >= s.since_ns + 2_000 * MS {
+        let spare = if s.least_idle > SPARE_WORKERS { s.least_idle - SPARE_WORKERS } else { 0 }
+        shop.surplus.store(spare, .Release)
+        s.least_idle = free
+        s.since_ns = now
+    }
+    if queued <= free {
+        s.queued = false
+        return 0
+    }
+    shop.surplus.store(0, .Release)
+    let room = if most > all { most - all } else { 0 }
+    if room == 0 {
+        s.queued = false
+        return 0
+    }
+    if all < FIRST_WORKERS { return std.num.min(std.num.min(queued - free, FIRST_WORKERS - all), room) }
+    let taken = shop.taken.load(.Acquire)
+    if !s.queued {
+        s.queued = true
+        s.looked_ns = now
+        s.taken = taken
+        return 0
+    }
+    let spent = now - s.looked_ns
+    if spent < MS { return 0 }
+    let moved = taken - s.taken
+    s.looked_ns = now
+    s.taken = taken
+    if queued * spent <= moved * PATIENT_QUEUE_NS { 0 } else { std.num.min(std.num.min(queued - free, 16), room) }
+}
+
+/// Whether the calling worker should end. Each surplus is taken once.
+priv fn is_surplus(shop: Shop) -> bool {
+    let n = shop.surplus.load(.Acquire)
+    n > 0 && shop.surplus.compare_exchange(n, n - 1, .AcqRel, .Acquire).1
+}
+
+/// How long a worker waits for a connection's next request before it hands the connection back.
+/// Busy clients answer within this, and are spared two thread switches per request.
+priv const LINGER_NS: u64 = 2_000_000
+
+priv fn sign_off(shop: Shop, id: u64) {
+    let _ = shop.workers.fetch_sub(1, .AcqRel)
+    let _ = shop.left.send(id)
+}
+
+/// Requests a worker takes from one connection while others wait.
+priv const TURNS: u64 = 16
+
+priv fn work(shop: Shop, config: Config, id: u64, move stop: Stop)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    defer Stop.release(move stop)
+    defer sign_off(shop, id)
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return }
+    defer close_poll(mut poll)
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let _ = shop.idle_workers.fetch_add(1, .AcqRel)
+        let next = shop.ready.recv_timeout(SLICE_NS * 5)
+        let free = shop.idle_workers.fetch_sub(1, .AcqRel) - 1
+        if free == 0 && shop.ready.len() > 0 { ring_bell(shop) }
+        match move next {
+            .Ok(c) => {
+                let _ = shop.taken.fetch_add(1, .AcqRel)
+                if move serve_conn(shop, config, stop, mut poll, mut events, move c) is .Some(k) { keep_for(shop, move k) }
+            }
+            .Err(e) => if e is .Closed || is_surplus(shop) { return },
+        }
+    }
+}
+
+/// Serves a connection for as long as it keeps asking. Returns it if it has to wait.
+priv fn serve_conn(shop: Shop, config: Config, stop: Stop, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, move c: Conn) -> Option<Kept>
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let watched = false
+    let turns: u64 = 0
+    c.drained = false
+    let result: Option<Kept> = loop {
+        match advance(mut c, config) catch { std.sys.IoError { .. } => Step.Gone } {
+            .Gone => {
+                close_conn(move c, shop.open)
+                break .None
+            }
+            .Wait => {
+                if stop.requested() {
+                    close_conn(move c, shop.open)
+                    break .None
+                }
+                // With others queueing, or nothing to be had soon, this thread has better to do.
+                if shop.ready.len() == 0 {
+                    if !watched {
+                        watched = (try std.sys.Poll.register_fd(mut poll, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok()
+                    }
+                    if watched && (std.sys.Poll.wait(mut poll, mut events, .Some(LINGER_NS)) ?? 0) > 0 {
+                        c.drained = false
+                        continue
+                    }
+                }
+                if watched { let _ = try std.sys.Poll.deregister_fd(mut poll, c.fd.borrow()) }
+                // It may wait for a long time, so it gives up its buffer.
+                if c.rx.is_empty() { c.rx = std.bytes.Bytes.new() }
+                break .Some(.Waiting(move c))
+            }
+            .Whole(req) => {
+                let what = respond(shop, mut c, req, config) catch { std.sys.IoError { .. } => After.Close }
+                match move what {
+                    .Next => {
+                        c.since_ns = std.sys.Clock.now()
+                        turns += 1
+                        // A client that never pauses goes to the back of the line now and then.
+                        if stop.requested() || (turns >= TURNS && shop.ready.len() > 0) {
+                            if watched { let _ = try std.sys.Poll.deregister_fd(mut poll, c.fd.borrow()) }
+                            offer(shop, move c)
+                            break .None
+                        }
+                    }
+                    .Close => {
+                        close_conn(move c, shop.open)
+                        break .None
+                    }
+                    .Leave { x, held, gone } => {
+                        if watched { let _ = try std.sys.Poll.deregister_fd(mut poll, c.fd.borrow()) }
+                        break .Some(.Streaming(Stream { conn: move c, x: move x, held, gone: move gone }))
+                    }
+                }
+            }
+        }
+    }
+    result
+}

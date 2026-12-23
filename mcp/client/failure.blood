@@ -1,0 +1,70 @@
+/// What can go wrong with a request, in words that are safe to show.
+namespace mcp.client
+
+/// Why a request failed.
+pub enum Failure {
+    /// The server answered with an error.
+    Rpc(mcp.RpcError),
+    /// The server could not be reached, or the connection broke.
+    Network(str),
+    /// The server answered with something that is not MCP.
+    Protocol(str),
+    /// The user or the authorization server said no, or the server's authorization setup is not safe
+    /// to use.
+    SignIn(str),
+    /// The server asked something `App.answer` did not answer.
+    Unanswered(str),
+    /// The request itself is wrong and was not sent.
+    Invalid(str),
+    /// The task has no result, or none yet. Some servers let anyone who knows its id use the task, so
+    /// keep `task` out of logs.
+    NoResult { task: str, why: NoResult },
+}
+
+/// Fit to show in a terminal or a log: what servers write goes into it with its control characters
+/// replaced.
+pub fn Failure.message(f: Failure) -> str {
+    printable(match f {
+        .Rpc(e) => "the server answered with error ${e.code}: ${e.message}",
+        .Network(why) => why.clone(),
+        .Protocol(why) => "the server does not speak MCP properly: $why",
+        .SignIn(why) => "could not sign in: $why",
+        .Unanswered(key) => "the server asked for input that this program cannot give: $key",
+        .Invalid(why) => why.clone(),
+        .NoResult { why, .. } => why.message(),
+    })
+}
+
+/// `text` without control characters, which could move the cursor, change colors or hide something in a
+/// terminal, and without those that turn the direction of writing, which can make text read as something
+/// else. Use it before printing what a server sent. Line breaks and tabs stay.
+pub fn printable(text: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        // The second range is encoded in two bytes, the first of which is 0xC2.
+        let old = (b < ' ' && b != '\n' && b != '\t') || b == 0x7f
+        let new = b == 0xc2 && i + 1 < text.len() && text.byte(i + 1) < 0xa0
+        let turn = turns_text(text, i)
+        if old || new || turn > 0 {
+            out.push(text[from..i])
+            out.push("?")
+            from = i + if turn > 0 { turn } else if new { 2 } else { 1 }
+        }
+    }
+    out.push(text[from..])
+    out
+}
+
+/// The length of the direction mark, or line or paragraph separator, at `i`. 0 if there is none.
+priv fn turns_text(text: str, i: u64) -> u64 {
+    // U+061C.
+    if text.byte(i) == 0xd8 && i + 1 < text.len() && text.byte(i + 1) == 0x9c { return 2 }
+    if text.byte(i) != 0xe2 || i + 2 >= text.len() { return 0 }
+    let c = text.byte(i + 2)
+    // U+200E, U+200F and U+2028 to U+202E, and U+2066 to U+2069.
+    let one = text.byte(i + 1) == 0x80 && (c == 0x8e || c == 0x8f || (c >= 0xa8 && c <= 0xae))
+    let two = text.byte(i + 1) == 0x81 && c >= 0xa6 && c <= 0xa9
+    if one || two { 3 } else { 0 }
+}

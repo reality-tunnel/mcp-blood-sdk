@@ -1,0 +1,259 @@
+/// The keeper: one thread that holds every connection nobody is working on.
+namespace mcp.http
+
+/// An answer that goes on after its worker has let go of it.
+priv linear struct Stream {
+    conn: Conn,
+    x: Exchange,
+    held: mcp.Held,
+    gone: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+/// Ends a stream whose client is gone, or that the server is ending.
+priv fn close_stream(move s: Stream, open: std.sync.Atomic<u64>, parking: mcp.Parking) needs { mcp.Hub, mcp.Events, std.sys.Net } {
+    let Stream { conn, x, held, gone } = move s
+    std.sync.Shared.with(gone, { g => g.store(true, .Release) })
+    std.sync.Shared.release_atomic(move gone)
+    held.release(parking)
+    close_exchange(move x)
+    close_conn(move conn, open)
+}
+
+/// Requests younger than this are left to their worker. Also how often streams are looked at.
+priv const PATIENCE_NS: u64 = 20_000_000
+/// Tokens of streams have this bit. The rest is a place in `streams`, or in `waiting`, plus one.
+priv const STREAM_BIT: u64 = 1 << 62
+
+/// What the keeper holds.
+priv struct Nest {
+    poll: std.sys.Poller,
+    waiting: Vec<Option<Conn>>,
+    free: Vec<u64>,
+    streams: Vec<Option<Stream>>,
+    holes: Vec<u64>,
+    /// How many of `streams` are taken.
+    live: u64,
+    /// The place in `streams` of each call that waits.
+    places: Map<u64, u64>,
+    scratch: std.bytes.Bytes,
+}
+
+/// The keeper. See the top of `serve_until`.
+priv fn keep(shop: Shop, config: Config, hatch: std.sync.Channel<std.sys.Waker>)
+    needs { mcp.Hub, mcp.Events, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let poll = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            hatch.close()
+            return
+        }
+    }
+    let nest = Nest {
+        poll: move poll, waiting: Vec.new_linear<Option<Conn>>(), free: [], streams: Vec.new_linear<Option<Stream>>(), holes: [],
+        live: 0, places: Map.new(), scratch: std.bytes.Bytes.new(),
+    }
+    match move (try nest.poll.waker(std.sys.Token { raw: 0 })) {
+        .Err(_) => hatch.close(),
+        .Ok(waker) => {
+            set_waker(shop.nudge, waker.share())
+            shop.parking.set_bell(waker.share())
+            match move hatch.send(move waker) {
+                .Ok(_) => (),
+                .Err(.Closed { item }) => item.release(),
+                .Err(.Full { item }) => item.release(),
+            }
+            tend(shop, config, mut nest)
+        }
+    }
+    close_nest(move nest, shop)
+}
+
+priv fn close_nest(move n: Nest, shop: Shop) needs { mcp.Hub, mcp.Events, std.sys.Net, std.sys.Poll } {
+    let Nest { poll, waiting, streams, .. } = move n
+    for w in move waiting {
+        if move w is .Some(c) { close_conn(move c, shop.open) }
+    }
+    for s in move streams {
+        if move s is .Some(it) { close_stream(move it, shop.open, shop.parking) }
+    }
+    let last = move poll
+    close_poll(mut last)
+}
+
+priv fn tend(shop: Shop, config: Config, mut nest: Nest) needs { mcp.Hub, mcp.Events, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let events: Vec<std.sys.PollEvent> = []
+    let swept: u64 = std.sys.Clock.now()
+    let looked: u64 = 0
+    let closing_ns: u64 = 0
+    loop {
+        let busy = nest.live > 0 || shop.running.with { mut all => !all.is_empty_linear() }
+        let _ = std.sys.Poll.wait(mut nest.poll, mut events, .Some(if busy { PATIENCE_NS } else { SLICE_NS })) ?? 0
+        let now = std.sys.Clock.now()
+        for e in events {
+            let t = e.token.raw
+            if t & STREAM_BIT != 0 {
+                hear(shop, mut nest, t ^ STREAM_BIT)
+            } else if t > 0 && t <= nest.waiting.len_linear() {
+                if move unwatch(mut nest, t - 1) is .Some(c) { offer(shop, move c) }
+            }
+        }
+        while shop.parking.settled() is .Some(key) {
+            if nest.places.lookup(key) is .Some(at) { serve_stream(shop, config, mut nest, at, now) }
+        }
+        while move shop.kept.try_recv() is .Ok(k) {
+            match move k {
+                .Waiting(c) => watch(shop, mut nest, move c),
+                .Streaming(s) => take_in(shop, config, mut nest, move s, now),
+            }
+        }
+        if now >= looked + PATIENCE_NS {
+            looked = now
+            for at in 0..nest.streams.len_linear() { serve_stream(shop, config, mut nest, at, now) }
+            if busy { look_after(shop, now, config, mut nest.scratch) }
+        }
+        if now >= swept + 500 * MS {
+            swept = now
+            for at in 0..nest.waiting.len_linear() {
+                let late = if nest.waiting[at] is .Some(c) { now > c.since_ns + config.idle_ms * MS } else { false }
+                if late {
+                    if move unwatch(mut nest, at) is .Some(c) { close_conn(move c, shop.open) }
+                }
+            }
+        }
+        if shop.closing.load(.Acquire) {
+            // Clients get a moment to take the closing messages.
+            if closing_ns == 0 { closing_ns = now }
+            if nest.live == 0 || now >= closing_ns + 2_000 * MS { return }
+        }
+    }
+}
+
+/// Watches a connection until it has something to read.
+priv fn watch(shop: Shop, mut nest: Nest, move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let at = (try nest.free.pop()).ok() ?? nest.waiting.len_linear()
+    let token = std.sys.Token { raw: at + 1 }
+    if (try std.sys.Poll.register_fd(mut nest.poll, c.fd.borrow(), token, std.sys.Interest.of(.Readable))).is_err() {
+        if at < nest.waiting.len_linear() { nest.free.push(at) }
+        close_conn(move c, shop.open)
+    } else if at < nest.waiting.len_linear() {
+        if move std.mem.replace(mut nest.waiting[at], .Some(move c)) is .Some(o) { close_conn(move o, shop.open) }
+    } else {
+        nest.waiting.push_linear(.Some(move c))
+    }
+}
+
+priv fn unwatch(mut nest: Nest, at: u64) -> Option<Conn> needs { std.sys.Poll } {
+    match move std.mem.replace(mut nest.waiting[at], .None) {
+        .None => .None,
+        .Some(c) => {
+            let _ = try std.sys.Poll.deregister_fd(mut nest.poll, c.fd.borrow())
+            nest.free.push(at)
+            .Some(move c)
+        }
+    }
+}
+
+priv fn take_in(shop: Shop, config: Config, mut nest: Nest, move s: Stream, now: u64) needs { mcp.Hub, mcp.Events, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let at = (try nest.holes.pop()).ok() ?? nest.streams.len_linear()
+    let token = std.sys.Token { raw: STREAM_BIT | at }
+    if (try std.sys.Poll.register_fd(mut nest.poll, s.conn.fd.borrow(), token, std.sys.Interest.of(.Readable))).is_err() {
+        if at < nest.streams.len_linear() { nest.holes.push(at) }
+        return close_stream(move s, shop.open, shop.parking)
+    }
+    if s.held is .Waiting(key) { let _ = nest.places.insert(key, at) }
+    nest.live += 1
+    if at == nest.streams.len_linear() { nest.streams.push_linear(.Some(move s)) } else {
+        if move std.mem.replace(mut nest.streams[at], .Some(move s)) is .Some(o) { close_stream(move o, shop.open, shop.parking) }
+    }
+    // It may have been answered on the way here.
+    serve_stream(shop, config, mut nest, at, now)
+}
+
+priv fn let_out(mut nest: Nest, at: u64) -> Option<Stream> needs { std.sys.Poll } {
+    match move std.mem.replace(mut nest.streams[at], .None) {
+        .None => .None,
+        .Some(s) => {
+            let _ = try std.sys.Poll.deregister_fd(mut nest.poll, s.conn.fd.borrow())
+            if s.held is .Waiting(key) { let _ = nest.places.remove(key) }
+            nest.holes.push(at)
+            nest.live -= 1
+            .Some(move s)
+        }
+    }
+}
+
+priv fn put_back(shop: Shop, mut nest: Nest, at: u64, move s: Stream) needs { mcp.Hub, mcp.Events, std.sys.Net } {
+    if move std.mem.replace(mut nest.streams[at], .Some(move s)) is .Some(o) { close_stream(move o, shop.open, shop.parking) }
+}
+
+/// Reads from a client whose answer is under way: it left, or it sent its next request early. Closing
+/// only its sending side looks the same as leaving, which is how clients cancel over HTTP.
+priv fn hear(shop: Shop, mut nest: Nest, at: u64) needs { mcp.Hub, mcp.Events, std.sys.Net, std.sys.Poll } {
+    if at >= nest.streams.len_linear() { return }
+    let .Some(s) = move std.mem.replace(mut nest.streams[at], .None) else { return }
+    if s.x.early.len() >= READ_CHUNK {
+        // The rest is read after this answer. Until then the socket would only keep waking us.
+        let _ = try std.sys.Poll.deregister_fd(mut nest.poll, s.conn.fd.borrow())
+        return put_back(shop, mut nest, at, move s)
+    }
+    let there = still_there(s.conn.fd, mut nest.scratch)
+    if there { s.x.early.push_bytes(nest.scratch) }
+    put_back(shop, mut nest, at, move s)
+    if !there {
+        if move let_out(mut nest, at) is .Some(gone) { close_stream(move gone, shop.open, shop.parking) }
+    }
+}
+
+/// Sends what a stream has to say, and ends it when that was all.
+priv fn serve_stream(shop: Shop, config: Config, mut nest: Nest, at: u64, now: u64) needs { mcp.Hub, mcp.Events, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Most calls that wait have nothing to say yet.
+    let quiet = if nest.streams[at] is .Some(s) { !s.x.streaming && s.x.out.is_empty() && s.x.frames.len() == 0 && !s.x.frames.is_closed() } else { true }
+    if quiet { return }
+    let .Some(it) = move std.mem.replace(mut nest.streams[at], .None) else { return }
+    let going = move_along(it.conn.fd, mut it.x, now, config)
+    put_back(shop, mut nest, at, move it)
+    if going { return }
+    let .Some(s) = move let_out(mut nest, at) else { return }
+    if !(s.x.last && s.x.sent == s.x.out.len()) || !can_go_on(s.x) { return close_stream(move s, shop.open, shop.parking) }
+    let Stream { conn, x, held, gone } = move s
+    std.sync.Shared.release_atomic(move gone)
+    if !(held is .Waiting(_)) { held.release(shop.parking) }
+    if x.early.len() > 0 { conn.rx.push_bytes(x.early) }
+    close_exchange(move x)
+    conn.since_ns = now
+    if conn.rx.is_empty() { watch(shop, mut nest, move conn) } else { offer(shop, move conn) }
+}
+
+/// Helps the requests that have been running for a while: sends what they have emitted, and tells
+/// them when their client has left.
+priv fn look_after(shop: Shop, now: u64, config: Config, mut scratch: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
+    let old = shop.running.with { mut all =>
+        let some = Vec.new_linear<Running>()
+        for i in 0..all.len_linear() {
+            if now > all[i].since_ns + PATIENCE_NS {
+                some.push_linear(Running { key: all[i].key, since_ns: 0, fd: all[i].fd, x: std.sync.Shared.share(all[i].x), gone: std.sync.Shared.share(all[i].gone) })
+            }
+        }
+        some
+    }
+    for r in move old {
+        // The worker cannot close the descriptor while this holds a share of the exchange.
+        let fd = std.os.from_raw(r.fd)
+        let left = std.sync.Shared.with_mutex(r.x) { mut x =>
+            if x.lost { false } else {
+                let there = if x.early.len() < READ_CHUNK { still_there(fd, mut scratch) } else { true }
+                if there && scratch.len() > 0 && x.early.len() < READ_CHUNK { x.early.push_bytes(scratch) }
+                scratch.clear()
+                let fine = there && (move_along(fd, mut x, now, config) || x.last)
+                if !fine {
+                    x.lost = true
+                    x.frames.close()
+                }
+                !fine
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if left { std.sync.Shared.with(r.gone, { g => g.store(true, .Release) }) }
+        close_running(move r)
+    }
+}

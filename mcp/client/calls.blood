@@ -1,0 +1,279 @@
+/// Everything a client can ask a server for.
+namespace mcp.client
+
+/// What a server says about itself.
+pub struct Discovery {
+    pub info: mcp.Implementation,
+    /// How to use the server, for the model. Written by the server, so do not trust it blindly.
+    pub instructions: str,
+    /// Raw JSON.
+    pub capabilities: std.json.Value,
+}
+
+pub fn Client.discover(c: Client) -> Discovery
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let r = c.request("server/discover", "{}")?
+    let info = mcp.Implementation { name: "", version: "" }
+    let named: Option<view std.json.Value> = if r.get_view("serverInfo") is .Some(i) { .Some(i) } else if r.get_view("_meta") is .Some(m) { m.get_view("io.modelcontextprotocol/serverInfo") } else { .None }
+    if named is .Some(i) {
+        info.name = mcp.text_field(i, "name") ?? ""
+        info.version = mcp.text_field(i, "version") ?? ""
+        info.title = mcp.text_field(i, "title") ?? ""
+    }
+    let capabilities: std.json.Value = if r.get_view("capabilities") is .Some(m) { m.to_owned() } else { .Null }
+    Discovery { info, instructions: mcp.text_field(r, "instructions") ?? "", capabilities }
+}
+
+/// Every tool. Over HTTP, those that break its rules for headers are left out, with a warning.
+pub fn Client.list_tools(c: Client) -> Vec<mcp.Tool>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let out: Vec<mcp.Tool> = []
+    let seen: Map<str, Vec<mcp.Mirror>> = Map.new()
+    for v in c.list("tools/list", "tools")? {
+        let .Some(t) = mcp.read_tool(v) else {
+            App.warn("ignored a tool without a name or an input schema")
+            continue
+        }
+        if c.local {
+            out.push(t)
+            continue
+        }
+        let schema = std.json.Value.parse(t.input_schema) ?? .Null
+        let mirrors = mcp.mirrors_of(schema) catch {
+            mcp.BadMirror { reason } => {
+                App.warn(printable("ignored the tool ${t.name}: $reason"))
+                continue
+            }
+        }
+        let _ = seen.insert(t.name.clone(), mirrors)
+        out.push(t)
+    }
+    c.mirrors.with { mut m => m = seen.clone() }
+    out
+}
+
+/// Calls a tool. `args` is a JSON object.
+///
+/// Call `list_tools` first: that is how the client learns which arguments the server wants repeated
+/// as headers. It also finds out by itself, at the cost of a failed request.
+pub fn Client.call_tool(c: Client, name: str, args: std.json.Value) -> mcp.ToolResult
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let r = call_raw(c, name, args)?
+    if is_task(r) { return finish_task(c, r)? }
+    mcp.read_tool_result(r)
+}
+
+/// The result of a tool call, or the task that will have it.
+priv fn call_raw(c: Client, name: str, args: std.json.Value) -> std.json.Value
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    if !args.is_object() { fail .Invalid("a tool's arguments must be an object") }
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("name", name)
+        o.field_raw("arguments", args.encode()) ?? ()
+    }
+    let params = w.finish()
+    match (try c.ask("tools/call", params, c.headers_for(name, args)?)) {
+        .Ok(v) => v,
+        .Err(.Rpc(e)) => {
+            if e.code != mcp.HEADER_MISMATCH { fail .Rpc(e.clone()) }
+            // The tool may have changed since it was listed.
+            c.list_tools()?
+            c.ask("tools/call", params, c.headers_for(name, args)?)?
+        }
+        .Err(e) => fail e,
+    }
+}
+
+priv fn Client.headers_for(c: Client, tool: str, args: std.json.Value) -> Vec<(str, str)> fails { Failure } {
+    let all = c.mirrors.with { mut m => m.lookup(tool) } ?? []
+    mcp.mirror_headers(all, args) catch { mcp.BadMirror { reason } => fail .Invalid(reason) }
+}
+
+pub fn Client.list_resources(c: Client) -> Vec<mcp.Resource>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let out: Vec<mcp.Resource> = []
+    for v in c.list("resources/list", "resources")? {
+        if mcp.read_resource(v) is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+pub fn Client.list_templates(c: Client) -> Vec<mcp.ResourceTemplate>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let out: Vec<mcp.ResourceTemplate> = []
+    for v in c.list("resources/templates/list", "resourceTemplates")? {
+        if mcp.read_template(v) is .Some(t) { out.push(t) }
+    }
+    out
+}
+
+pub fn Client.read(c: Client, uri: str) -> mcp.ReadResult
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let w = std.json.Writer.new()
+    w.object { mut o => o.field_str("uri", uri) }
+    mcp.read_read_result(c.ask("resources/read", w.finish(), [])?)
+}
+
+pub fn Client.list_prompts(c: Client) -> Vec<mcp.Prompt>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let out: Vec<mcp.Prompt> = []
+    for v in c.list("prompts/list", "prompts")? {
+        if mcp.read_prompt(v) is .Some(p) { out.push(p) }
+    }
+    out
+}
+
+pub fn Client.get_prompt(c: Client, name: str, args: Vec<(str, str)> = []) -> mcp.PromptResult
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("name", name)
+        o.field_object("arguments") { mut a => for p in args { a.field_str(p.0, p.1) } }
+    }
+    mcp.read_prompt_result(c.ask("prompts/get", w.finish(), [])?)
+}
+
+/// Suggestions for a prompt argument or a template variable.
+pub fn Client.complete(c: Client, target: mcp.CompletionRef, argument: str, value: str, known: Vec<(str, str)> = []) -> mcp.Completion
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_object("ref") { mut r =>
+            match target {
+                .Prompt(name) => {
+                    r.field_str("type", "ref/prompt")
+                    r.field_str("name", name)
+                }
+                .Resource(uri) => {
+                    r.field_str("type", "ref/resource")
+                    r.field_str("uri", uri)
+                }
+            }
+        }
+        o.field_object("argument") { mut a =>
+            a.field_str("name", argument)
+            a.field_str("value", value)
+        }
+        if !known.is_empty() {
+            o.field_object("context") { mut x => x.field_object("arguments") { mut a => for p in known { a.field_str(p.0, p.1) } } }
+        }
+    }
+    let r = c.request("completion/complete", w.finish())?
+    let out = mcp.Completion {}
+    if r.get_view("completion") is .Some(m) {
+        if m.get_view("values") is .Some(all) {
+            for i in 0..all.len() {
+                if all.at_view(i) is .Some(v) { if v.as_str() is .Some(s) { out.values.push(s) } }
+            }
+        }
+        if m.get_view("total") is .Some(t) { out.total = t.as_u64() }
+        if m.get_view("hasMore") is .Some(b) { out.has_more = b.as_bool() ?? false }
+    }
+    out
+}
+
+/// `Client.list` for the other files.
+priv fn list_all(c: Client, method: str, member: str) -> Vec<std.json.Value>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    c.list(method, member)?
+}
+
+/// Every entry of a list, across its pages.
+priv fn Client.list(c: Client, method: str, member: str) -> Vec<std.json.Value>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let out: Vec<std.json.Value> = []
+    let params: str = "{}"
+    let last: str = ""
+    let size: u64 = 0
+    for _page in 0..MAX_PAGES {
+        let r = c.request(method, params)?
+        size += r.encode().len()
+        if size > c.config.max_message.saturating_mul(MAX_LIST) { fail .Protocol("$method is too long a list") }
+        let .Some(all) = r.get_view(member) else { fail .Protocol("the answer to $method has no $member") }
+        for i in 0..all.len() {
+            if all.at_view(i) is .Some(v) { out.push(v.to_owned()) }
+        }
+        let .Some(next) = mcp.text_field(r, "nextCursor") else { return out }
+        if next == last { fail .Protocol("$method repeats a page forever") }
+        let w = std.json.Writer.new()
+        w.object { mut o => o.field_str("cursor", next) }
+        params = w.finish()
+        last = next
+    }
+    fail .Protocol("$method has too many pages")
+}
+
+priv const MAX_PAGES: u64 = 1_000
+/// The most a whole list may hold, in messages of the largest size.
+priv const MAX_LIST: u64 = 4
+/// How often a server may ask for more input before it gets an error.
+priv const MAX_ROUNDS: u64 = 16
+
+/// A request that may come back with questions. Answers them and asks again.
+priv fn Client.ask(c: Client, method: str, params: str, headers: Vec<(str, str)>) -> std.json.Value
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let extra: str = ""
+    for _round in 0..MAX_ROUNDS {
+        let r = send(c, method, "${params[..params.len() - 1]}$extra}", headers)?
+        // A result that does not say what it is, is complete.
+        let kind = mcp.text_field(r, "resultType") ?? "complete"
+        if kind == "complete" { return r }
+        if kind == "task" && method == "tools/call" && c.config.tasks { return r }
+        if kind != "input_required" { fail .Protocol("unexpected result type $kind") }
+        extra = answers_to(r)?
+    }
+    fail .Protocol("the server keeps asking for input")
+}
+
+/// The members to add to a request, given the server's questions. Only this request gets them.
+priv fn answers_to(r: std.json.Value) -> str needs { App } fails { Failure } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if r.get_view("inputRequests") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let .Some(q) = mcp.read_input_request(keys[i], values[i]) else { fail .Unanswered(keys[i].clone()) }
+            let .Some(a) = App.answer(q) else { fail .Unanswered(keys[i].clone()) }
+            w.field_raw(keys[i], a) catch { std.json.Bad { .. } => fail .Invalid("App.answer returned invalid JSON") }
+        }
+    }
+    w.end_object()
+    let out: str = ",\"inputResponses\":${w.finish()}"
+    // Returned exactly as it came, and only if it came.
+    if r.get_view("requestState") is .Some(s) { out.push(",\"requestState\":${s.encode()}") }
+    out
+}
+
+/// A request that has just one answer.
+priv fn Client.request(c: Client, method: str, params: str) -> std.json.Value
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    send(c, method, params, [])?
+}

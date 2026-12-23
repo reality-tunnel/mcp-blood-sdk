@@ -1,0 +1,82 @@
+/// Who the client is to an authorization server.
+namespace mcp.client
+
+/// A client's identity at one authorization server.
+priv struct Identity {
+    issuer: str,
+    id: str,
+    secret: str = "",
+    /// `client_secret_basic`, `client_secret_post`, `private_key_jwt` or `none`.
+    method: str = "none",
+    /// Never kept. With `private_key_jwt`, no key means that the program signs.
+    key: str = "",
+    key_id: str = "",
+}
+
+/// A registration is only good for the redirect URI it was made with.
+priv fn identity_key(issuer: str, redirect_uri: str) -> str { "mcp client $issuer $redirect_uri" }
+
+priv fn forget_identity(c: Client, issuer: str, redirect_uri: str) needs { Vault } {
+    Vault.save(identity_key(issuer, redirect_uri), "")
+    c.known.with { mut k => k = .None }
+}
+
+/// Who this program is to `a`: given beforehand, by its metadata document, or registered now.
+priv fn identify(c: Client, o: OAuth, a: Authority) -> Identity needs { http.Client, Vault } fails { Failure } {
+    if o.registered is .Some(r) { return known_as(a, r)? }
+    if a.takes_metadata_url && !o.metadata_url.is_empty() { return Identity { issuer: a.issuer.clone(), id: o.metadata_url.clone() } }
+    if read_identity(Vault.load(identity_key(a.issuer, o.redirect_uri)) ?? "", a.issuer) is .Some(known) { return known }
+    if c.known.with({ mut k => k.clone() }) is .Some(k) { if k.issuer == a.issuer { return k } }
+    if a.register.is_empty() { fail refuse("the authorization server has no way to register, so it needs credentials from its owner") }
+    let method: str = if a.auth_methods.is_empty() || a.auth_methods.contains("none") { "none" } else { pick_method(a, true)? }
+    let w = std.json.Writer.new()
+    w.object { mut m =>
+        m.field_str("client_name", if c.config.info.title.is_empty() { c.config.info.name } else { c.config.info.title })
+        m.field_array("redirect_uris") { mut u => u.str(o.redirect_uri) }
+        m.field_array("grant_types") { mut g =>
+            g.str("authorization_code")
+            g.str("refresh_token")
+        }
+        m.field_array("response_types") { mut t => t.str("code") }
+        m.field_str("token_endpoint_auth_method", method)
+        m.field_str("application_type", if o.redirect_uri.starts_with("https://") { "web" } else { "native" })
+    }
+    let (status, v) = exchange(http.ClientRequest.post(a.register).with_json_body(w.finish()))?
+    if status != 200 && status != 201 {
+        fail refuse("registration failed with status $status: ${mcp.text_field(v, "error_description") ?? mcp.text_field(v, "error") ?? "no reason given"}")
+    }
+    let .Some(id) = mcp.text_field(v, "client_id") else { fail refuse("registration returned no client id") }
+    let who = Identity { issuer: a.issuer.clone(), id, secret: mcp.text_field(v, "client_secret") ?? "", method: mcp.text_field(v, "token_endpoint_auth_method") ?? method }
+    // It has the last word, but only among what was on offer.
+    if !(who.method == "none" || who.method == "client_secret_basic" || who.method == "client_secret_post") { who.method = method }
+    if who.method != "none" && who.secret.is_empty() { who.method = "none" }
+    c.known.with { mut k => k = .Some(who.clone()) }
+    Vault.save(identity_key(a.issuer, o.redirect_uri), write_identity(who))
+    who
+}
+
+priv fn pick_method(a: Authority, secret: bool) -> str fails { Failure } {
+    if !secret { return "none" }
+    // The default when the metadata does not say, by RFC 8414.
+    if a.auth_methods.is_empty() || a.auth_methods.contains("client_secret_basic") { return "client_secret_basic" }
+    if a.auth_methods.contains("client_secret_post") { return "client_secret_post" }
+    fail refuse("the authorization server supports no way of authenticating that this client knows")
+}
+
+priv fn write_identity(i: Identity) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("issuer", i.issuer)
+        o.field_str("id", i.id)
+        o.field_str("secret", i.secret)
+        o.field_str("method", i.method)
+    }
+    w.finish()
+}
+
+priv fn read_identity(text: str, issuer: str) -> Option<Identity> {
+    let v = std.json.Value.parse(text) ?? .Null
+    if mcp.text_field(v, "issuer") != .Some(issuer.clone()) { return .None }
+    let .Some(id) = mcp.text_field(v, "id") else { return .None }
+    .Some(Identity { issuer: issuer.clone(), id, secret: mcp.text_field(v, "secret") ?? "", method: mcp.text_field(v, "method") ?? "none" })
+}

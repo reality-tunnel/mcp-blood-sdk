@@ -51,7 +51,6 @@ pub struct NoAssertion { pub reason: str }
 priv const JWT_BEARER: str = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 priv const TOKEN_EXCHANGE: str = "urn:ietf:params:oauth:grant-type:token-exchange"
 priv const ID_JAG: str = "urn:ietf:params:oauth:token-type:id-jag"
-
 /// How long a client assertion made here is good for. It is used at once, so this only has to
 /// cover clocks that differ.
 priv const ASSERTION_S: i64 = 120
@@ -123,7 +122,7 @@ priv fn Client.exchange_user(c: Client, r: Registered, a: Authority, resource: s
     if !scopes.is_empty() { put_param(mut form, "scope", std.text.join(scopes, " ")) }
     put_param(mut form, "subject_token", assertion_for(.User, provider.issuer, resource, r.client_id, [])?)
     put_param(mut form, "subject_token_type", "urn:ietf:params:oauth:token-type:id_token")
-    let (status, v) = c.ask_authority(provider, known_as(provider, r)?, resource, form, .None)?
+    let (status, v) = ask_authority(c, provider, known_as(provider, r)?, resource, form, .None)?
     if status != 200 { fail refuse("the identity provider refused: ${refusal(status, v)}") }
     if mcp.text_field(v, "issued_token_type") != .Some(ID_JAG) { fail refuse("the identity provider sent another kind of token than asked for") }
     let permit = mcp.text_field(v, "access_token") ?? ""
@@ -199,132 +198,4 @@ priv fn known_as(a: Authority, r: Registered) -> Identity fails { Failure } {
     if !a.auth_methods.is_empty() && !a.auth_methods.contains("private_key_jwt") { fail refuse("the authorization server does not let clients prove themselves with a key") }
     who.method = "private_key_jwt"
     who
-}
-
-/// Adds to `body` what proves that this is `who`. Returns the `Authorization` header, if it takes one.
-priv fn authenticate(a: Authority, who: Identity, resource: str, mut body: str) -> str needs { App, std.sys.Clock, std.sys.Random } fails { Failure } {
-    match who.method {
-        "client_secret_basic" => {
-            let pair: str = ""
-            std.url.encode_form(mut pair, who.id)
-            pair.push(":")
-            std.url.encode_form(mut pair, who.secret)
-            return "Basic ${std.enc.base64_str(pair, std.enc.Base64.Standard)}"
-        }
-        "private_key_jwt" => {
-            // Older authorization servers want their token endpoint's address as the audience.
-            let jwt = if who.key.is_empty() { assertion_for(.Client, a.issuer, resource, who.id, [a.issuer.clone(), a.token.clone()])? } else { client_assertion(a, who)? }
-            put_param(mut body, "client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
-            put_param(mut body, "client_assertion", jwt)
-        }
-        _ => {
-            if !who.id.is_empty() { put_param(mut body, "client_id", who.id) }
-            if who.method == "client_secret_post" { put_param(mut body, "client_secret", who.secret) }
-        }
-    }
-    ""
-}
-
-/// Says who this client is, signed with its own key, for one request.
-priv fn client_assertion(a: Authority, who: Identity) -> str needs { std.sys.Clock, std.sys.Random } fails { Failure } {
-    let now = unix_now()
-    let w = std.json.Writer.new()
-    w.object { mut o =>
-        o.field_str("iss", who.id)
-        o.field_str("sub", who.id)
-        o.field_str("aud", a.issuer)
-        o.field_str("jti", random_text()?)
-        o.field_raw("iat", "$now") ?? ()
-        o.field_raw("exp", "${now + ASSERTION_S}") ?? ()
-    }
-    // What is wrong with it is not said, because this is about a secret.
-    let key = tls.ServerKey.from_pem(who.key) catch { _ => fail .Invalid("Registered.key is not a private key this client can use") }
-    let out = try sign_as(a, who, w.finish(), key)
-    tls.ServerKey.wipe(move key)
-    match out {
-        .Ok(jwt) => jwt,
-        .Err(e) => fail e,
-    }
-}
-
-priv fn sign_as(a: Authority, who: Identity, claims: str, key: tls.ServerKey) -> str needs { std.sys.Random } fails { Failure } {
-    let alg = alg_of(key)
-    if !a.signing_algs.is_empty() && !a.signing_algs.contains(alg) { fail refuse("the authorization server does not take signatures made with $alg") }
-    let h = std.json.Writer.new()
-    h.object { mut o =>
-        o.field_str("alg", alg)
-        o.field_str("typ", "JWT")
-        if !who.key_id.is_empty() { o.field_str("kid", who.key_id) }
-    }
-    sign_jwt(h.finish(), claims, key)?
-}
-
-priv struct Issued { access: str, refresh: str }
-
-priv enum Answer {
-    Issued(Issued),
-    /// The authorization server said no, for this reason.
-    Refused(str),
-}
-
-/// Asks for a token, which must be bound to `key` if there is one.
-priv fn request_token(c: Client, a: Authority, who: Identity, resource: str, form: str, key: Option<ProofKey>) -> Answer
-    needs { http.Client, App, std.sys.Clock, std.sys.Random }
-    fails { Failure }
-{
-    let (status, v) = c.ask_authority(a, who, resource, form, key)?
-    if status != 200 { return .Refused(refusal(status, v)) }
-    let .Some(access) = mcp.text_field(v, "access_token") else { fail refuse("the authorization server sent no token") }
-    // Refused before it is kept. Otherwise every later call would fail, and nobody would think of signing in again.
-    if !is_sendable(access) { fail refuse("the authorization server sent a token that cannot be used") }
-    let kind = std.text.ascii_lower_str(mcp.text_field(v, "token_type") ?? "")
-    if key is .Some(_) && kind == "bearer" { fail refuse("the authorization server sent a token that anybody could use, and Config.dpop asks for one bound to a key") }
-    if kind != (if key is .Some(_) { "dpop" } else { "bearer" }) { fail refuse("the authorization server sent a token of an unknown type") }
-    .Issued(Issued { access, refresh: mcp.text_field(v, "refresh_token") ?? "" })
-}
-
-/// Whether `token` can go into a header: visible ASCII, as RFC 6749 has it, and no longer than servers take.
-priv fn is_sendable(token: str) -> bool {
-    if token.is_empty() || token.len() > 32_768 { return false }
-    for i in 0..token.len() { if token.byte(i) <= ' ' || token.byte(i) >= 0x7f { return false } }
-    true
-}
-
-/// Sends one form to a token endpoint. Sends it once more if all that was missing is a nonce.
-priv fn Client.ask_authority(c: Client, a: Authority, who: Identity, resource: str, form: str, key: Option<ProofKey>) -> (u16, std.json.Value)
-    needs { http.Client, App, std.sys.Clock, std.sys.Random }
-    fails { Failure }
-{
-    let nonce = nonce_for(c, a.token)
-    let again = false
-    loop {
-        // Made anew for each try, because an assertion may be good for one request only.
-        let body = form.clone()
-        let login = authenticate(a, who, resource, mut body)?
-        let req = http.ClientRequest.post(a.token).with_text_body(body)
-        req = add_header(move req, "Content-Type", "application/x-www-form-urlencoded")?
-        if !login.is_empty() { req = add_header(move req, "Authorization", login)? }
-        if key is .Some(k) { req = add_header(move req, "DPoP", prove(k, a.token, "", nonce)?)? }
-        let (status, heads, v) = exchange_with_headers(move req)?
-        if status >= 500 { fail .Network("the authorization server is failing") }
-        if key is .None { return (status, v) }
-        let next = nonce_in(heads)
-        if status == 200 || mcp.text_field(v, "error") != .Some("use_dpop_nonce") {
-            keep_nonce(c, a.token, if next.is_empty() { nonce } else { next })
-            return (status, v)
-        }
-        if again || next.is_empty() { fail refuse("the authorization server keeps asking for another nonce") }
-        nonce = next
-        again = true
-    }
-}
-
-/// Why the authorization server said no. Only words from the standards are repeated: its own could
-/// contain the very secret it was sent.
-priv fn refusal(status: u16, v: std.json.Value) -> str {
-    let said = mcp.text_field(v, "error") ?? ""
-    match said {
-        "invalid_request" | "invalid_client" | "invalid_grant" | "unauthorized_client" | "unsupported_grant_type" | "invalid_scope" | "invalid_target" | "invalid_dpop_proof" | "access_denied" | "interaction_required" | "slow_down" | "temporarily_unavailable" => said,
-        _ => "HTTP status $status without a known reason",
-    }
 }

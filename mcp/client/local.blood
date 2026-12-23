@@ -1,0 +1,212 @@
+/// The client's second transport: it starts a server program, and exchanges one JSON-RPC message per
+/// line over its standard input and output.
+///
+/// There is no reader thread. Whichever waiting request comes first leads: it writes what everyone
+/// wants sent, reads what arrives, and puts each message in the box of the request it belongs to. When
+/// it leaves, it wakes another to lead. So a request is always written and read by one thread at a time,
+/// lines never mix, and reading goes on while the server's input is full.
+///
+/// Which request a notification belongs to:
+/// - A subscription's carry `io.modelcontextprotocol/subscriptionId`, and progress carries `progressToken`.
+///   If that request is over, they are dropped.
+/// - Log messages carry nothing. The specification ties them to a request that asked for them, and
+///   never to a subscription, so the oldest other request gets each one, once.
+namespace mcp.client
+
+/// A server to run on this machine.
+pub struct Program {
+    /// The program and its arguments. No shell reads them. Without a slash, the program is looked up
+    /// in `PATH`.
+    pub argv: Vec<str>,
+    /// Where it runs. Empty is this program's own directory.
+    pub dir: str = "",
+    /// More environment variables. Of its own, this program passes on only `HOME`, `LANG`, `LC_ALL`,
+    /// `LOGNAME`, `PATH`, `SHELL`, `TERM`, `TMPDIR` and `USER`, so that secrets do not leak to servers.
+    pub env: Vec<(str, str)> = [],
+    /// Names of further variables to pass on.
+    pub inherit: Vec<str> = [],
+    /// Lets its standard error through to ours. Otherwise it is thrown away.
+    pub show_errors: bool = true,
+    /// How long it gets to exit once its input is closed, and again after `SIGTERM`. Then it is killed.
+    pub grace_ms: u64 = 2_000,
+}
+
+priv const INHERITED: [str; 9] = ["HOME", "LANG", "LC_ALL", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "USER"]
+
+/// What a client of a local server provides for `http.Client`, `Browser` and `Vault`: nothing.
+pub bundle Offline = { NoHttp, Browser.None, Vault.Forget }
+
+/// Refuses every request.
+pub layer NoHttp: http.Client {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { fail no_http(req.url) }
+    fn read_body(mut _handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { fail no_http("") }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { let _ = http.BodyHandle.unpack(http.next_client_issuer(), move handle) }
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { refuse_all(reqs) }
+}
+
+priv fn no_http(url: str) -> http.ClientError {
+    .Request { method: .Get, url: url.clone(), kind: .Connect { detail: "this program only talks to local servers" } }
+}
+
+priv fn refuse_all(reqs: [http.ClientRequest]) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+    let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+    for r in reqs { out.push(.Err(no_http(r.url))) }
+    out
+}
+
+/// Starts `program` and returns a client for it. `config.url` and `config.sign_in` do not count.
+///
+/// The program runs until `close`. If it ends before, requests fail until `restart`.
+pub fn Client.start(move config: Config, program: Program) -> Client needs { std.sys.Process, std.sys.Env } fails { Failure } {
+    if program.argv.is_empty() { fail .Invalid("there is no program to start") }
+    let cmd = std.sys.command(program.argv[0])
+    for a in program.argv[1..] { cmd.args.push(a.clone()) }
+    cmd.cwd = program.dir.clone()
+    cmd.stderr = if program.show_errors { .Inherit } else { .Null }
+    cmd.env = .Some(environment(program))
+    let child = spawn(cmd)?
+    let c = Client.new(move config)
+    c.local = true
+    c.pipe.io.with { mut io =>
+        io.command = cmd.clone()
+        io.grace_ms = program.grace_ms
+        io.child.push_linear(move child)
+    }
+    c
+}
+
+/// Starts the program again if it has ended or stopped making sense. Requests that were running have
+/// failed by then, and it is up to you to repeat them: the server may have acted on them. A program that
+/// is well is left alone.
+pub fn Client.restart(c: Client) needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    if !c.local { fail .Invalid("only a local server can be restarted") }
+    while !c.pipe.table.with({ mut t => take_lead(mut t) }) {
+        // Whoever leads would have noticed.
+        if c.pipe.table.with({ mut t => t.broken is .None }) { return }
+        std.time.sleep(std.time.millis(1))
+    }
+    let done = try revive_pipe(c.pipe)
+    stop_leading(c.pipe)
+    done?
+}
+
+priv fn spawn(cmd: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { Failure } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = cmd.stderr.clone()
+    std.sys.spawn_io(cmd, options) catch { std.sys.IoError { kind, .. } => fail .Network("could not start ${cmd.program}: ${kind.message()}") }
+}
+
+priv fn environment(p: Program) -> Vec<str> needs { std.sys.Env } {
+    let names: Vec<str> = []
+    for n in INHERITED { names.push(n.clone()) }
+    for n in p.inherit { if !names.contains(n) { names.push(n.clone()) } }
+    let out: Vec<str> = []
+    for n in names {
+        if p.env.any(|e| e.0 == n) { continue }
+        if std.sys.Env.var(n) is .Some(v) { out.push("$n=$v") }
+    }
+    for e in p.env { out.push("${e.0}=${e.1}") }
+    out
+}
+
+/// Ends the program the way the specification says, and whatever it left running in its process group.
+priv fn stop(move child: std.sys.IoChild, grace_ms: u64) needs { std.sys.Process } {
+    let k = move child
+    k.close_stdin()
+    if !ends_within(mut k, grace_ms) {
+        let pid = k.pid()
+        if pid != 0 { let _ = try std.sys.Process.kill(pid.to_u64(), SIGTERM) }
+        let _ = ends_within(mut k, grace_ms)
+    }
+    std.sys.IoChild.abort(move k)
+}
+
+priv const SIGTERM: i32 = 15
+
+/// Throws away what it still says, so that a full pipe does not keep it from leaving.
+priv fn ends_within(mut k: std.sys.IoChild, ms: u64) -> bool {
+    let rest = std.bytes.Bytes.new()
+    let never = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move never)
+    for _i in 0..ms / 20 + 1 {
+        // In a cancelled task `wait_within` returns at once, and the program would get no time at all.
+        if std.tasks.scope_cancelled() { let _ = never.recv_timeout(20 * MS) }
+        match (try k.wait_within(20 * MS)) {
+            .Ok(.Some(_)) => return true,
+            .Ok(.None) => (),
+            .Err(_) => return false,
+        }
+        let _ = try k.read_stdout_within(mut rest, 0)
+        rest.clear()
+    }
+    false
+}
+
+priv const MS: u64 = 1_000_000
+
+/// Milliseconds from settings as nanoseconds, kept small enough to add to a clock.
+priv fn span(ms: u64) -> u64 { std.num.min(ms, 1_000_000_000_000) * MS }
+
+/// The earlier of two times, where `0` is never.
+priv fn sooner(a: u64, b: u64) -> u64 { if a == 0 || (b != 0 && b < a) { b } else { a } }
+
+/// `Client.post`, for a local server.
+priv fn post_local(c: Client, method: str, params: str, patience: Patience, each: |str, str, std.json.Value| -> bool) -> Reply
+    needs { App, std.sys.Clock }
+    fails { Failure }
+{
+    let id = "${c.next_id.fetch_add(1, .Relaxed)}"
+    let text: str = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":${with_meta(c, id, method, params)}}"
+    // JSON strings have no line breaks in them, so outside them a space means the same.
+    if text.contains("\n") || text.contains("\r") { text = text.replace("\n", " ").replace("\r", " ") }
+    text.push("\n")
+    let bell = std.sync.Channel.new<bool>(1)
+    let refused = c.pipe.table.with { mut t => pipe_enter(mut t, id, text, method == "subscriptions/listen" || method == "events/stream", bell.sink()) }
+    if refused is .Some(why) {
+        std.sync.Channel.release(move bell)
+        fail why
+    }
+    let got = try c.converse(id, method, bell, patience, each)
+    leave_pipe(c.pipe, id, c.config.max_message, if got is .Err(_) { "The client gave up waiting" } else { "The client has what it needs" })
+    std.sync.Channel.release(move bell)
+    match move got {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn Client.converse(c: Client, id: str, method: str, bell: std.sync.Channel<bool>, patience: Patience, each: |str, str, std.json.Value| -> bool) -> Reply
+    needs { std.sys.Clock }
+    fails { Failure }
+{
+    let now = std.sys.Clock.now()
+    // The first message may have its own limit.
+    let quiet = if patience.first_ms > 0 { patience.first_ms } else { patience.quiet_ms }
+    let end: u64 = if patience.total_ms == 0 { 0 } else { now + span(patience.total_ms) }
+    let silent: u64 = if quiet == 0 { 0 } else { now + span(quiet) }
+    let listens = method == "subscriptions/listen"
+    let agreed = false
+    loop {
+        let mails = next_mails(c.pipe, id, bell, c.config.max_message, sooner(silent, end))
+        if mails.is_empty() {
+            if std.tasks.scope_cancelled() { fail .Network("the request was cancelled") }
+            if end != 0 && std.sys.Clock.now() >= end { fail .Network("the server took longer than ${patience.total_ms} ms for $method") }
+            fail .Network("the server said nothing about $method for $quiet ms")
+        }
+        for m in move mails {
+            match move m {
+                .Answer(r) => return r,
+                .Over(why) => fail why,
+                .Note { method: name, params } => {
+                    agreed = agreed || name == "notifications/subscriptions/acknowledged"
+                    if !each(id, name, params) { return .Stopped }
+                }
+            }
+        }
+        // Until it is acknowledged, other messages buy a subscription no more time.
+        if listens && !agreed { continue }
+        // Once it runs, it is quiet when nothing changes. If the server is gone, the pipe says so.
+        quiet = patience.quiet_ms
+        silent = if quiet == 0 || listens { 0 } else { std.sys.Clock.now() + span(quiet) }
+    }
+}

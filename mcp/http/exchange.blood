@@ -1,0 +1,234 @@
+/// Answers on their way out, as plain JSON or as an event stream.
+namespace mcp.http
+
+/// Messages a handler may be ahead of its client. Not a power of two, because for those a channel makes
+/// room for every message at once: 20 KB for each request, which nearly all of them never use.
+priv const QUEUE: u64 = 255
+
+/// What becomes of a connection after a request.
+priv linear enum After {
+    /// It can take another.
+    Next,
+    Close,
+    /// The answer comes later, or goes on as a stream.
+    Leave { x: Exchange, held: mcp.Held, gone: std.sync.Shared<std.sync.Atomic<bool>> },
+}
+
+priv fn after(keep: bool) -> After { if keep { .Next } else { .Close } }
+
+/// Answers `req`.
+priv fn respond(shop: Shop, mut c: Conn, req: Request, config: Config) -> After
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError }
+{
+    let keep = req.head.keep_alive
+    let who = verdict_on(req, config) catch { r => return after(send_reply(c.fd, r, keep, config)?) }
+    match (try mcp.parse_message(req.body)) {
+        .Err(bad) => {
+            let r = Reply { status: 400, body: mcp.encode_error(bad.id, bad.error) }
+            after(send_reply(c.fd, r, keep, config)?)
+        }
+        // This revision has no client notifications over HTTP, so there is nothing to act on.
+        .Ok(.Notification { .. }) => after(send_reply(c.fd, Reply { status: 202 }, keep, config)?),
+        .Ok(.Request { id, method, params }) => {
+            let call = mcp.Call { id, method, params, principal: who, headers: .Some(mcp_headers(req)) }
+            run_call(shop, mut c, call, req.head.minor >= 1, keep, config)?
+        }
+    }
+}
+
+/// A request's answer on its way out. Its worker and the keeper take turns with it.
+priv linear struct Exchange {
+    frames: std.sync.Channel<mcp.Frame>,
+    chunked: bool,
+    keep: bool,
+    /// Whether the head of an SSE response has been written.
+    streaming: bool,
+    out: std.bytes.Bytes,
+    sent: u64,
+    /// `out` ends the response.
+    last: bool,
+    /// When bytes last left.
+    moved_ns: u64,
+    /// What the client sent meanwhile: its next request.
+    early: std.bytes.Bytes,
+    lost: bool,
+}
+
+/// A request that a worker is busy with.
+priv linear struct Running {
+    key: u64,
+    since_ns: u64,
+    /// The worker's descriptor. It removes this entry before closing it.
+    fd: i32,
+    x: std.sync.Shared<std.sync.Mutex<Exchange>>,
+    gone: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv fn close_exchange(move x: Exchange) {
+    let Exchange { frames, .. } = move x
+    std.sync.Channel.release(move frames)
+}
+
+priv fn close_running(move r: Running) {
+    let Running { x, gone, .. } = move r
+    std.sync.Shared.release_mutex_with(move x) { move e => close_exchange(move e) }
+    std.sync.Shared.release_atomic(move gone)
+}
+
+/// Takes a request off the list, and returns its `gone` flag.
+priv fn drop_running(shop: Shop, key: u64) -> Option<std.sync.Shared<std.sync.Atomic<bool>>> {
+    let mine: Option<Running> = shop.running.with { mut all =>
+        let at = all.len_linear()
+        for i in 0..all.len_linear() {
+            if all[i].key == key { at = i }
+        }
+        if at < all.len_linear() { (try all.swap_remove(at)).ok() } else { Option<Running>.None }
+    }
+    let .Some(r) = move mine else { return .None }
+    let Running { x, gone, .. } = move r
+    std.sync.Shared.release_mutex_with(move x) { move e => close_exchange(move e) }
+    .Some(move gone)
+}
+
+priv fn run_call(shop: Shop, mut c: Conn, call: mcp.Call, chunked: bool, keep: bool, config: Config) -> After
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError }
+{
+    let frames: std.sync.Channel<mcp.Frame> = std.sync.Channel.new<mcp.Frame>(QUEUE)
+    let sink = frames.sink()
+    // Releasing the last sink closes the channel, which tells the keeper that the answer is complete. So
+    // one is held until the keeper has let go: the last message is not in the channel.
+    let spare = frames.sink()
+    let gone = std.sync.Shared.new_atomic<bool>(false)
+    let now = std.sys.Clock.now()
+    let x = std.sync.Shared.new_mutex(Exchange {
+        frames: move frames, chunked, keep, streaming: false, out: std.bytes.Bytes.new(), sent: 0, last: false,
+        moved_ns: now, early: std.bytes.Bytes.new(), lost: false,
+    })
+    let key = shop.next_key.fetch_add(1, .Relaxed)
+    let raw = c.fd.borrow().raw_fd()
+    shop.running.with { mut all => all.push_linear(Running { key, since_ns: now, fd: raw, x: std.sync.Shared.share(x), gone: std.sync.Shared.share(gone) }) }
+    let end = mcp.answer(call, config.options, shop.parking, move sink, move gone)
+    let flag = drop_running(shop, key)
+    let e = own_exchange(move x)
+    std.sync.Sink.release(move spare)
+    if e.early.len() > 0 {
+        c.rx.push_bytes(e.early)
+        e.early.clear()
+    }
+    if move flag is .Some(g) {
+        if end is .Held(h) {
+            if !e.lost { return .Leave { x: move e, held: h, gone: move g } }
+            h.release(shop.parking)
+        }
+        std.sync.Shared.release_atomic(move g)
+    }
+    let ok: Result<(), std.sys.IoError> = if e.lost { .Err(lost()) } else {
+        try finish(c.fd, mut e, if move end is .Answered(a) { .Some(move a) } else { .None }, config)
+    }
+    let again = can_go_on(e)
+    close_exchange(move e)
+    match ok {
+        .Ok(_) => after(again),
+        .Err(_) => .Close,
+    }
+}
+
+/// Waits for the keeper to let go of `x`, which takes it no longer than one write.
+priv fn own_exchange(move x: std.sync.Shared<std.sync.Mutex<Exchange>>) -> Exchange needs { std.sys.Clock } {
+    let mine = move x
+    loop {
+        match move std.sync.Shared.try_unwrap_mutex(move mine) {
+            .Ok(e) => return move e,
+            .Err(back) => {
+                mine = move back
+                std.time.sleep(std.time.nanos(50_000))
+            }
+        }
+    }
+}
+
+/// Writes whatever the handler has sent and not been rid of yet, and then `answer`.
+priv fn finish(fd: std.os.Fd, mut x: Exchange, move answer: Option<mcp.Answer>, config: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        push(fd, x.out, x.sent, config)?
+        x.sent = x.out.len()
+        if x.last { return }
+        if x.frames.len() > 0 || answer is .None { if !take_frame(mut x) { return } } else if move std.mem.take(mut answer) is .Some(a) {
+            x.out.clear()
+            x.sent = 0
+            put_answer(mut x, move a)
+        }
+    }
+}
+
+priv fn push_chunk(mut out: std.bytes.Bytes, text: str, chunked: bool) {
+    if chunked { http.encode_chunk(mut out, text) } else { out.push_str(text) }
+}
+
+/// Puts the last message into an `out` that has been sent.
+priv fn put_answer(mut x: Exchange, move a: mcp.Answer) needs { std.sys.Clock } {
+    x.last = true
+    if x.streaming {
+        push_chunk(mut x.out, "event: message\ndata: ${a.body}\n\n", x.chunked)
+        if x.chunked { http.encode_final_chunk(mut x.out) }
+    } else {
+        push_reply(mut x.out, Reply { status: a.status, body: a.body }, x.keep)
+    }
+}
+
+/// Puts the next frame into an `out` that has been sent. False if there is none.
+priv fn take_frame(mut x: Exchange) -> bool needs { std.sys.Clock } {
+    x.out.clear()
+    x.sent = 0
+    match x.frames.try_recv() {
+        .Ok(.Notify(text)) => {
+            if !x.streaming {
+                x.streaming = true
+                push_head(mut x.out, 200, "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n")
+                if x.chunked { x.out.push_str("Transfer-Encoding: chunked\r\n") }
+                if !x.keep || !x.chunked { x.out.push_str("Connection: close\r\n") }
+                x.out.push_str("\r\n")
+            }
+            push_chunk(mut x.out, "event: message\ndata: $text\n\n", x.chunked)
+        }
+        .Ok(.Final(a)) => put_answer(mut x, move a),
+        .Err(.Empty) => return false,
+        .Err(.Closed) => {
+            x.last = true
+            if x.streaming {
+                if x.chunked { http.encode_final_chunk(mut x.out) }
+            } else {
+                x.keep = false
+                push_reply(mut x.out, rpc_refusal(.None, 500, mcp.INTERNAL_ERROR, "No response"), false)
+            }
+        }
+    }
+    true
+}
+
+/// Sends what it can without waiting. `now` may be older than the times in `x`, so it is compared
+/// and never subtracted from. False once there is nothing more to do for the client.
+priv fn move_along(fd: std.os.Fd, mut x: Exchange, now: u64, config: Config) -> bool needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        if x.sent == x.out.len() {
+            if x.last { return false }
+            if !take_frame(mut x) {
+                if !x.streaming || now < x.moved_ns + config.keep_alive_ms * MS { return true }
+                push_chunk(mut x.out, ":\n\n", x.chunked)
+            }
+        }
+        if x.sent < x.out.len() {
+            let n = std.sys.Net.send_from(fd, x.out, x.sent) catch {
+                std.sys.IoError { kind, .. } => if kind is .WouldBlock { 0 } else { return false },
+            }
+            x.sent += n
+            if n > 0 { x.moved_ns = now }
+            if n == 0 { return now < x.moved_ns + config.write_ms * MS }
+        }
+    }
+}
+
+/// Whether the connection can take another request after this answer.
+priv fn can_go_on(x: Exchange) -> bool { x.keep && (!x.streaming || x.chunked) }

@@ -1,0 +1,109 @@
+/// What the threads of a server share, and how connections pass between them.
+namespace mcp.http
+
+// How it fits together. A handler blocks its thread, and a process can only have a few hundred, so
+// threads go to requests that are running and to nothing else:
+//
+//   main     accepts connections, and starts workers while requests are queueing
+//   workers  read a request, run its handler, write the answer
+//   keeper   holds every connection that is waiting for something: idle ones, half-received
+//            requests, open streams, and calls whose handler has returned `Wait`. It also looks
+//            after requests that take a while, sending what they emit and noticing clients that
+//            leave.
+//
+// `mcp.background` runs beside these, and does what the calls are waiting for.
+
+/// What the threads share.
+priv struct Shop {
+    /// Connections that may have a request to read.
+    ready: std.sync.Channel<Conn>,
+    /// Connections and streams for the keeper.
+    kept: std.sync.Channel<Kept>,
+    running: std.sync.Mutex<Vec<Running>>,
+    open: std.sync.Atomic<u64>,
+    idle_workers: std.sync.Atomic<u64>,
+    workers: std.sync.Atomic<u64>,
+    /// Connections that workers have picked up so far.
+    taken: std.sync.Atomic<u64>,
+    /// Workers that should end, and those that have.
+    surplus: std.sync.Atomic<u64>,
+    left: std.sync.Channel<u64>,
+    /// Wakes the main thread when a connection queues and no worker is free. `rung` until it looks.
+    bell: std.sync.Mutex<Option<std.sys.Waker>>,
+    rung: std.sync.Atomic<bool>,
+    next_key: std.sync.Atomic<u64>,
+    closing: std.sync.Atomic<bool>,
+    /// Wakes the keeper.
+    nudge: std.sync.Mutex<Option<std.sys.Waker>>,
+    parking: mcp.Parking,
+}
+
+priv linear enum Kept { Waiting(Conn), Streaming(Stream) }
+
+priv fn new_shop() -> Shop {
+    Shop {
+        ready: std.sync.Channel.unbounded<Conn>(),
+        kept: std.sync.Channel.unbounded<Kept>(),
+        running: std.sync.Mutex.new(Vec.new_linear<Running>()),
+        open: std.sync.Atomic.new<u64>(0),
+        idle_workers: std.sync.Atomic.new<u64>(0),
+        workers: std.sync.Atomic.new<u64>(0),
+        taken: std.sync.Atomic.new<u64>(0),
+        surplus: std.sync.Atomic.new<u64>(0),
+        left: std.sync.Channel.unbounded<u64>(),
+        bell: std.sync.Mutex.new(Option<std.sys.Waker>.None),
+        rung: std.sync.Atomic.new(false),
+        next_key: std.sync.Atomic.new<u64>(1),
+        closing: std.sync.Atomic.new(false),
+        nudge: std.sync.Mutex.new(Option<std.sys.Waker>.None),
+        parking: mcp.Parking.new(),
+    }
+}
+
+priv fn close_shop(move s: Shop) needs { mcp.Hub, mcp.Events, std.sys.Net } {
+    let Shop { ready, kept, running, open, nudge, bell, left, parking, .. } = move s
+    std.sync.Channel.release(move left)
+    if move std.sync.Mutex.into_inner(move bell) is .Some(w) { w.release() }
+    if move std.sync.Mutex.into_inner(move nudge) is .Some(w) { w.release() }
+    for c in move std.sync.Channel.into_vec(move ready) { close_conn(move c, open) }
+    for k in move std.sync.Channel.into_vec(move kept) { close_kept(move k, open, parking) }
+    for r in move std.sync.Mutex.into_inner(move running) { close_running(move r) }
+    mcp.Parking.close(move parking)
+}
+
+priv fn close_poll(mut p: std.sys.Poller) needs { std.sys.Poll } { let _ = try std.sys.Poll.close(mut p) }
+
+priv fn close_kept(move k: Kept, open: std.sync.Atomic<u64>, parking: mcp.Parking) needs { mcp.Hub, mcp.Events, std.sys.Net } {
+    match move k {
+        .Waiting(c) => close_conn(move c, open),
+        .Streaming(s) => close_stream(move s, open, parking),
+    }
+}
+
+/// Asks the main thread whether there should be more workers.
+priv fn ring_bell(shop: Shop) {
+    if !shop.rung.swap(true, .AcqRel) { shop.bell.with { mut b => if b is .Some(w) { w.wake() } } }
+}
+
+/// Queues a connection that may have something to read.
+priv fn offer(shop: Shop, move c: Conn) needs { std.sys.Net } {
+    match move shop.ready.send(move c) {
+        .Ok(_) => if shop.idle_workers.load(.Acquire) == 0 { ring_bell(shop) },
+        .Err(.Closed { item }) => close_conn(move item, shop.open),
+        .Err(.Full { item }) => close_conn(move item, shop.open),
+    }
+}
+
+priv fn keep_for(shop: Shop, move k: Kept) needs { mcp.Hub, mcp.Events, std.sys.Net } {
+    match move shop.kept.send(move k) {
+        .Ok(_) => shop.nudge.with { mut n => if n is .Some(w) { w.wake() } },
+        .Err(.Closed { item }) => close_kept(move item, shop.open, shop.parking),
+        .Err(.Full { item }) => close_kept(move item, shop.open, shop.parking),
+    }
+}
+
+priv fn set_waker(at: std.sync.Mutex<Option<std.sys.Waker>>, move w: std.sys.Waker) {
+    let old = at.with { mut n => std.mem.replace(mut n, .Some(w.share())) }
+    w.release()
+    if move old is .Some(o) { o.release() }
+}

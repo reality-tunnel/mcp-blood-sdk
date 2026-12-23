@@ -1,0 +1,126 @@
+/// Everything that is checked before a handler sees the request.
+namespace mcp
+
+/// The request's `_meta`, checked: every request must carry a version and capabilities.
+priv struct Meta {
+    version: str,
+    capabilities: std.json.Value,
+    client_name: str,
+    client_version: str,
+    progress_token: Option<str>,
+    log_level: Option<LogLevel>,
+}
+
+priv fn read_meta(params: std.json.Value) -> Meta fails { RpcError } {
+    let .Some(meta) = params.get_view("_meta") else { fail RpcError.invalid_params("Missing _meta") }
+    let .Some(version) = text_field(meta, "io.modelcontextprotocol/protocolVersion") else {
+        fail RpcError.invalid_params("Missing _meta field io.modelcontextprotocol/protocolVersion")
+    }
+    let .Some(caps) = meta.get_view("io.modelcontextprotocol/clientCapabilities") else {
+        fail RpcError.invalid_params("Missing _meta field io.modelcontextprotocol/clientCapabilities")
+    }
+    if !caps.is_object() { fail RpcError.invalid_params("clientCapabilities must be an object") }
+    let out = Meta {
+        version,
+        capabilities: caps.to_owned(),
+        client_name: "",
+        client_version: "",
+        progress_token: .None,
+        log_level: .None,
+    }
+    if meta.get_view("io.modelcontextprotocol/clientInfo") is .Some(info) {
+        out.client_name = text_field(info, "name") ?? ""
+        out.client_version = text_field(info, "version") ?? ""
+    }
+    if meta.get_view("progressToken") is .Some(t) {
+        out.progress_token = token_json(t)
+        if out.progress_token is .None { fail RpcError.invalid_params("progressToken must be a string or an integer") }
+    }
+    if meta.get_view("io.modelcontextprotocol/logLevel") is .Some(l) {
+        out.log_level = LogLevel.parse(l.as_str() ?? "")
+        if out.log_level is .None { fail RpcError.invalid_params("Unknown log level") }
+    }
+    out
+}
+
+priv fn is_served(method: str, c: Capabilities) -> bool {
+    match method {
+        "server/discover" => true,
+        "tools/list" | "tools/call" => c.tools,
+        "prompts/list" | "prompts/get" => c.prompts,
+        "resources/list" | "resources/templates/list" | "resources/read" => c.resources,
+        "completion/complete" => c.completions,
+        "subscriptions/listen" => c.tools_changed || c.prompts_changed || c.resources_changed || c.resources_subscribe || c.tasks || c.events_changed,
+        "tasks/get" | "tasks/update" | "tasks/cancel" => c.tasks,
+        "events/list" | "events/poll" | "events/stream" | "events/subscribe" | "events/unsubscribe" => c.events,
+        _ => false,
+    }
+}
+
+priv fn takes_input(method: str) -> bool {
+    method == "tools/call" || method == "prompts/get" || method == "resources/read"
+}
+
+/// Ties request state to the caller and to what they asked for.
+priv fn binding_of(call: Call) -> str {
+    let target = text_field(call.params, "name") ?? text_field(call.params, "uri") ?? ""
+    let args: str = if call.params.get_view("arguments") is .Some(a) { canonical_json(a) } else { "" }
+    let parts: Vec<str> = [call.principal.clone(), call.method.clone(), target, args]
+    digest(parts)
+}
+
+priv fn now_s() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000_000).to_u64() }
+
+/// Everything that is checked before a handler sees the request.
+priv fn admit(call: Call, options: Options) -> (Meta, std.json.Value, Option<str>) needs { Handler, std.sys.Clock } fails { RpcError } {
+    let meta = read_meta(call.params)?
+    if call.headers is .Some(h) { check_standard_headers(h, call.method, call.params, meta.version)? }
+    if meta.version != PROTOCOL_VERSION {
+        let w = std.json.Writer.new()
+        w.object { mut o =>
+            o.field_array("supported") { mut a => a.str(PROTOCOL_VERSION) }
+            o.field_str("requested", meta.version)
+        }
+        fail RpcError { code: UNSUPPORTED_VERSION, message: "Unsupported protocol version", data: w.finish() }
+    }
+    if !is_served(call.method, Handler.capabilities()) {
+        fail RpcError { code: METHOD_NOT_FOUND, message: "Method not found: ${call.method}" }
+    }
+    let inputs: std.json.Value = .Null
+    let state: Option<str> = .None
+    if takes_input(call.method) {
+        if call.params.get_view("inputResponses") is .Some(r) {
+            if !r.is_object() { fail RpcError.invalid_params("inputResponses must be an object") }
+            inputs = r.to_owned()
+        }
+        if call.params.get_view("requestState") is .Some(s) {
+            state = open_state(options.state_key, s.as_str() ?? "", binding_of(call), now_s())
+            if state is .None { fail RpcError.invalid_params("requestState is invalid or has expired") }
+        }
+    }
+    (meta, inputs, state)
+}
+
+priv fn open_context(call: Call, options: Options, out: std.sync.Sink<Frame>, gone: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<Context, RpcError>
+    needs { Handler, std.sys.Clock }
+{
+    match move (try admit(call, options)) {
+        // The request itself is malformed, whatever the method would have made of it.
+        .Err(e) => .Err(RpcError { code: e.code, message: e.message.clone(), data: e.data.clone(), status: if e.code == INVALID_PARAMS { 400 } else { e.status } }),
+        .Ok((meta, inputs, state)) => .Ok(Context {
+            id: call.id.clone(),
+            client_name: meta.client_name,
+            client_version: meta.client_version,
+            client_capabilities: meta.capabilities,
+            state,
+            principal: call.principal.clone(),
+            inputs,
+            woken: .None,
+            progress_token: meta.progress_token,
+            log_level: meta.log_level,
+            task_message: .None,
+            out: std.sync.Sink.share(out),
+            gone: std.sync.Shared.share(gone),
+        }),
+    }
+}

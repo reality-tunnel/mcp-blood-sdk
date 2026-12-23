@@ -1,0 +1,53 @@
+/// Following `$ref` inside a schema.
+namespace mcp
+
+priv fn unescape_pointer(part: str) -> str {
+    let raw: str = ""
+    std.url.decode_component(part, mut raw) catch { std.Malformed { .. } => raw = part.clone() }
+    raw.replace("~1", "/").replace("~0", "~")
+}
+
+/// The subschema carrying `$anchor: name`.
+priv fn find_anchor(node: std.json.Value, name: str, depth: u64) -> Option<view std.json.Value> from { node } {
+    if depth > MAX_SCHEMA_DEPTH { return .None }
+    if node is .Object { keys: _, values } {
+        if text_field(node, "$$anchor") is .Some(a) {
+            if a == name { return .Some(node) }
+        }
+        if text_field(node, "$$dynamicAnchor") is .Some(a) {
+            if a == name { return .Some(node) }
+        }
+        for i in 0..values.len() {
+            if find_anchor(values[i], name, depth + 1) is .Some(hit) { return .Some(hit) }
+        }
+    }
+    if node is .List { items } {
+        for i in 0..items.len() {
+            if find_anchor(items[i], name, depth + 1) is .Some(hit) { return .Some(hit) }
+        }
+    }
+    .None
+}
+
+priv fn follow_pointer(node: std.json.Value, parts: Vec<str>, at: u64) -> Option<view std.json.Value> from { node } {
+    if at == parts.len() { return .Some(node) }
+    let key = unescape_pointer(parts[at])
+    if node.is_array() {
+        let i = std.num.parse_u64(key) ?? std.u64.MAX
+        if node.at_view(i) is .Some(next) { return follow_pointer(next, parts, at + 1) }
+        return .None
+    }
+    if node.get_view(key) is .Some(next) { return follow_pointer(next, parts, at + 1) }
+    .None
+}
+
+priv fn resolve(root: std.json.Value, target: str) -> view std.json.Value from { root } fails { SchemaError } {
+    if target == "#" { return root }
+    if target.starts_with("#/") {
+        let parts = target.split("/")
+        if follow_pointer(root, parts, 1) is .Some(hit) { return hit }
+    } else if target.starts_with("#") {
+        if find_anchor(root, target[1..], 0) is .Some(hit) { return hit }
+    }
+    fail SchemaError { reason: "cannot resolve $$ref: $target" }
+}

@@ -1,0 +1,166 @@
+/// Signing in with OAuth 2.1, as the 2026-07-28 revision requires it.
+///
+/// Everything here starts from documents that a server chose. So: addresses must be `https` or, for
+/// a server on this machine, on this machine; the metadata must name the issuer and the server it
+/// was fetched for; and the browser's answer must carry the same `state` and issuer. Credentials
+/// are kept per issuer and never shown to another.
+namespace mcp.client
+
+priv fn refuse(why: str) -> Failure { .SignIn(why.clone()) }
+
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.split(" ") { if !w.is_empty() { out.push(w.clone()) } }
+    out
+}
+
+priv fn add_words(mut to: Vec<str>, more: Vec<str>) { for w in more { if !to.contains(w) { to.push(w.clone()) } } }
+
+/// Gets a token that should satisfy `ch`. `step_up` is for a token that works but may not do enough.
+/// `used` is the token that was refused: if another thread has replaced it since, there is nothing
+/// left to do. Nor is there if that thread was refused, except to pass the refusal on.
+/// Returns whether this call got the token itself.
+priv fn sign_in(c: Client, ch: Challenge, step_up: bool, used: str) -> bool
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let before = c.refused.with { mut r => r.0 }
+    let .Ok(_) = (try c.turn.recv()) else { fail refuse("the client is closed") }
+    let (count, why) = c.refused.with { mut r => r.clone() }
+    if c.config.sign_in is .OAuth(_) && pass_of(c).token == used { adopt_grant(c) }
+    let ours = pass_of(c).token == used
+    let done: Result<(), Failure> = if !ours { .Ok(()) } else if count != before { .Err(refuse(why)) } else {
+        match c.config.sign_in {
+            .OAuth(o) => {
+                let held = Vault.take_turn(grant_key(c.config.url))
+                // Another program may have done it meanwhile.
+                adopt_grant(c)
+                let got = if pass_of(c).token != used { .Ok(()) } else { try c.sign_in_now(o, ch, step_up) }
+                if held { Vault.yield_turn(grant_key(c.config.url)) }
+                got
+            }
+            _ => try sign_in_alone(c, ch),
+        }
+    }
+    if done is .Err(.SignIn(said)) { c.refused.with { mut r => if r.0 == before { r = (before + 1, said.clone()) } } }
+    let _ = c.turn.send(true)
+    match done {
+        .Ok(_) => ours,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn Client.sign_in_now(c: Client, o: OAuth, ch: Challenge, step_up: bool)
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let local = is_local_url(c.config.url)
+    // Looked up every time, because the server may have moved to another authorization server.
+    let guarded = find_guarded(c.config.url, ch.metadata, local)?
+    let issuer = pick_issuer(guarded, if o.registered is .Some(r) { named_issuer(r)? } else { "" })?
+    let authority = find_authority(issuer, local, true)?
+    check_proofs(c.config.dpop, guarded, authority)?
+    let prior = prior_grant(c, issuer)
+    let key = key_for(c, prior)?
+
+    let had: Vec<str> = if prior is .Some(g) { g.scopes.clone() } else { [] }
+    let more = words(ch.scope).any({ s => !had.contains(s) })
+    let scopes = wanted_scopes(prior, ch, guarded)
+    // A refresh token saves the user from signing in again. Alone it would ask for nothing else.
+    if !scopes.is_empty() && authority.scopes.contains("offline_access") { add_words(mut scopes, ["offline_access"]) }
+
+    let who = identify(c, o, authority)?
+    if prior is .Some(g) {
+        if !g.refresh.is_empty() && !step_up && !more {
+            let form: str = ""
+            put_param(mut form, "grant_type", "refresh_token")
+            put_param(mut form, "refresh_token", g.refresh)
+            put_param(mut form, "resource", guarded.resource)
+            if request_token(c, authority, who, guarded.resource, form, key)? is .Issued(t) {
+                keep_grant(c, Grant { issuer, access: t.access.clone(), refresh: if t.refresh.is_empty() { g.refresh.clone() } else { t.refresh.clone() }, scopes, key })
+                return
+            }
+            // It will not get better, and showing it again can look like theft. The user may still say no,
+            // so this cannot wait for what comes next.
+            keep_grant(c, Grant { issuer: issuer.clone(), access: g.access.clone(), scopes: g.scopes.clone(), key: g.key.clone() })
+        }
+    }
+
+    let verifier = random_text()?
+    let state = random_text()?
+    let landed = match (try visit(authority, who, o.redirect_uri, guarded.resource, scopes, verifier, state, key)) {
+        .Ok(at) => at,
+        .Err(e) => {
+            // An authorization server that does not know the client shows an error and never sends the
+            // user back. A registration that was kept would then fail forever.
+            forget_identity(c, issuer, o.redirect_uri)
+            fail e
+        }
+    }
+    let code = read_landing(authority, landed, state)?
+    let form: str = ""
+    put_param(mut form, "grant_type", "authorization_code")
+    put_param(mut form, "code", code)
+    put_param(mut form, "redirect_uri", o.redirect_uri)
+    put_param(mut form, "code_verifier", verifier)
+    put_param(mut form, "resource", guarded.resource)
+    let .Issued(t) = request_token(c, authority, who, guarded.resource, form, key)? else {
+        // Perhaps the authorization server has forgotten this client. The next try registers anew.
+        forget_identity(c, issuer, o.redirect_uri)
+        fail refuse("the authorization server did not accept the sign-in")
+    }
+    keep_grant(c, Grant { issuer, access: t.access.clone(), refresh: t.refresh.clone(), scopes, key })
+}
+
+/// Adds a parameter to a query or a form.
+priv fn put_param(mut to: str, key: str, value: str) {
+    if !to.is_empty() { to.push("&") }
+    std.url.push_query(mut to, key, value)
+}
+
+/// 256 random bits, safe in a URL.
+priv fn random_text() -> str needs { std.sys.Random } fails { Failure } {
+    let raw = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail refuse("no randomness") }
+    std.enc.base64_str(raw, std.enc.Base64.UrlNoPad)
+}
+
+/// Sends the user to sign in, and returns the address they came back to.
+priv fn visit(a: Authority, who: Identity, redirect_uri: str, resource: str, scopes: Vec<str>, verifier: str, state: str, key: Option<ProofKey>) -> str
+    needs { Browser }
+    fails { Failure }
+{
+    let query: str = ""
+    put_param(mut query, "response_type", "code")
+    put_param(mut query, "client_id", who.id)
+    put_param(mut query, "redirect_uri", redirect_uri)
+    let sum = std.crypto.sha256(verifier)
+    put_param(mut query, "code_challenge", std.enc.base64_str(sum, std.enc.Base64.UrlNoPad))
+    put_param(mut query, "code_challenge_method", "S256")
+    put_param(mut query, "state", state)
+    put_param(mut query, "resource", resource)
+    // Makes the code useless without the key, too.
+    if key is .Some(k) { put_param(mut query, "dpop_jkt", thumbprint(k.jwk)) }
+    if !scopes.is_empty() { put_param(mut query, "scope", std.text.join(scopes, " ")) }
+    let joint: str = if a.authorize.contains("?") { "&" } else { "?" }
+    Browser.visit("${a.authorize}$joint$query", redirect_uri) catch { NoVisit { reason } => fail refuse(reason) }
+}
+
+/// Checks the address the user came back to, and takes the code from it.
+priv fn read_landing(a: Authority, landed: str, state: str) -> str fails { Failure } {
+    let at = landed.find("?") ?? landed.len()
+    let end = landed.find("#") ?? landed.len()
+    let query: str = if at < end { landed[at + 1..end].clone() } else { "" }
+    let got = query_value(query, "state")
+    if !std.crypto.ct_eq(got ?? "", state) { fail refuse("the answer belongs to another sign-in") }
+    // Compared as text. The slightest difference may mean another authorization server.
+    let iss = query_value(query, "iss")
+    if iss is .Some(i) {
+        if i != a.issuer { fail refuse("the answer came from another authorization server") }
+    } else if a.sends_issuer { fail refuse("the answer does not say which authorization server it came from") }
+    // Only now is anything else in it worth believing.
+    if query_value(query, "error") is .Some(e) { fail refuse("the authorization server said: $e ${query_value(query, "error_description") ?? ""}") }
+    let .Some(code) = query_value(query, "code") else { fail refuse("the answer has no authorization code") }
+    code
+}
+
+priv fn query_value(query: str, key: str) -> Option<str> { (try std.url.query_param(query, key)).ok() }

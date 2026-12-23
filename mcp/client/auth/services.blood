@@ -1,0 +1,58 @@
+/// What a program provides so that its user can sign in, and what it gets.
+namespace mcp.client
+
+pub struct OAuth {
+    /// Where the authorization server sends the user back to: `https`, or `http` on this machine.
+    pub redirect_uri: str,
+    /// The `https` address of your client metadata document, if you host one. Authorization servers
+    /// that support it need no registration.
+    pub metadata_url: str = "",
+    /// Credentials you got from an authorization server beforehand.
+    pub registered: Option<Registered> = .None,
+}
+
+pub struct Registered {
+    /// The authorization server's issuer identifier. They are used with no other.
+    pub issuer: str,
+    pub client_id: str,
+    /// Empty for a public client, or one that proves itself with a key.
+    pub client_secret: str = "",
+    /// Your program's private key, to sign with instead of sending a secret: PEM, unencrypted, for P-256
+    /// (`ES256`), P-384 (`ES384`), Ed25519 (`EdDSA`) or RSA (`PS256`). It never leaves this process.
+    pub key: str = "",
+    /// What the authorization server calls the key, if it has several.
+    pub key_id: str = "",
+    /// `App.assertion` signs instead, for a key that this process cannot have.
+    pub asserts: bool = false,
+}
+
+/// Shows a page to the user, and catches where it leads. `Browser.System` does this with the user's
+/// own browser.
+pub shareable service Browser default Browser.None {
+    /// Opens `url`, waits until the user is sent to the redirect URI, and returns the whole address
+    /// they were sent to. Give up after a while. Fails with a reason.
+    fn visit(url: str, redirect_uri: str) -> str fails { NoVisit };
+}
+
+pub struct NoVisit { pub reason: str }
+
+pub layer Browser.None: Browser {
+    fn visit(_url: str, _redirect_uri: str) -> str fails { NoVisit } { fail NoVisit { reason: "this program has no browser" } }
+}
+
+/// Keeps tokens and client credentials between runs. They are secrets: use the system's keychain, or
+/// a file only the user can read, as `Vault.File` does. With `Config.dpop`, what is kept includes the
+/// private key of the token, since the token is useless without it: whoever reads the vault can use both.
+pub shareable service Vault default Vault.Forget {
+    fn load(_key: str) -> Option<str> { .None }
+    /// Replaces what `key` holds. An empty `secret` deletes it.
+    fn save(_key: str, _secret: str) {}
+    /// Waits until no other program that shares the vault is getting new tokens for `key`, and keeps them
+    /// waiting until `yield_turn`. A refresh token works only once, and the user should be asked only once.
+    /// False if there is nobody to wait for, or they take too long.
+    fn take_turn(_key: str) -> bool { false }
+    fn yield_turn(_key: str) {}
+}
+
+/// Keeps nothing, so the user signs in on every run.
+pub layer Vault.Forget: Vault {}

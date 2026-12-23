@@ -1,0 +1,40 @@
+/// Moves events from the log to those who subscribed.
+namespace mcp
+
+priv fn work_events(stop: std.sync.Atomic<bool>) needs { Handler, EventLog, Events } {
+    while !stop.load(.Acquire) {
+        Events.wait(100_000_000)
+        Events.tick()
+        for r in Events.behind(EventLog.head()) { feed(r) }
+    }
+}
+
+/// Moves one subscription forward by up to a page.
+priv fn feed(r: Reader) needs { Handler, EventLog, Events } {
+    let page = EventLog.read(r.cursor, 100)
+    if page.lost {
+        let _ = Events.deliver(r.key, .None, EventLog.read(r.cursor, 0).cursor, true)
+        return
+    }
+    let i = r.interest.clone()
+    let checked = false
+    for item in page.items {
+        if item.event.name == i.name {
+            if !checked {
+                // Access may have been taken away since the client subscribed.
+                Handler.authorize_event(i.principal, i.name, i.args) catch {
+                    e => {
+                        Events.end(Select { key: r.key }, e)
+                        return
+                    }
+                }
+                checked = true
+            }
+            if Handler.event_for(i.principal, i.args, item.event) is .Some(e) {
+                let kept = Logged { event: e, cursor: item.cursor.clone() }
+                if !Events.deliver(r.key, .Some(kept), item.cursor, false) { return }
+            }
+        }
+    }
+    let _ = Events.deliver(r.key, .None, page.cursor, false)
+}

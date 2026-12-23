@@ -1,0 +1,35 @@
+/// One spelling for equal JSON, to compare and to sign.
+namespace mcp
+
+/// Object members in a fixed order, so that equal arguments are equal text.
+pub fn canonical_json(v: std.json.Value) -> str {
+    if v is .Object { keys, values } {
+        // With their places, because looking each key up again would take time in the square of their number.
+        let order: Vec<(str, u64)> = []
+        for i in 0..keys.len() { order.push((keys[i].clone(), i)) }
+        order.sort()
+        let s: str = "{"
+        for i in 0..order.len() {
+            if i > 0 { s.push(",") }
+            s.push(std.json.Value.Str(order[i].0.clone()).encode())
+            s.push(":")
+            s.push(canonical_json(values[order[i].1]))
+        }
+        s.push("}")
+        return s
+    }
+    if v is .List { items } {
+        let s: str = "["
+        for i in 0..items.len() {
+            if i > 0 { s.push(",") }
+            s.push(canonical_json(items[i]))
+        }
+        s.push("]")
+        return s
+    }
+    // 1, 1.0 and 1e0 are the same number.
+    if v.as_i64() is .None {
+        if v.as_f64() is .Some(f) { return if f.floor() == f && f.abs() < 9007199254740992.0 { "${f.to_i64()}" } else { "$f" } }
+    }
+    v.encode()
+}

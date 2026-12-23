@@ -1,0 +1,82 @@
+/// Tool calls, whether they are answered at once or become tasks.
+namespace mcp
+
+priv fn has_extension(cx: Context, name: str) -> bool {
+    let .Some(all) = cx.client_capabilities.get_view("extensions") else { return false }
+    if all.get_view(name) is .Some(v) { v.is_object() } else { false }
+}
+
+/// The error for a client that did not declare what this request needs. `caps` is raw JSON.
+priv fn missing(caps: str) -> RpcError {
+    RpcError {
+        code: MISSING_CLIENT_CAPABILITY,
+        message: "This request needs a client capability that was not declared",
+        data: "{\"requiredCapabilities\":$caps}",
+    }
+}
+
+priv const NEEDS_TASKS: str = "{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}"
+
+priv fn find_tool(cx: Context, name: str) -> Tool needs { Handler } fails { RpcError } {
+    let all = Handler.tools(cx)
+    for t in move all {
+        if t.name == name { return t }
+    }
+    fail RpcError.invalid_params("Unknown tool: $name")
+}
+
+priv fn run_tool(call: Call, options: Options, cx: Context) -> Progress needs { Handler, TaskStore, std.sys.Clock } fails { RpcError, std.json.Bad } {
+    let name = need_text(call.params, "name")?
+    let none = std.json.Value.parse("{}") ?? .Null
+    let args: view std.json.Value = if call.params.get_view("arguments") is .Some(a) { a } else { none }
+    if !args.is_object() { fail RpcError.invalid_params("arguments must be an object") }
+    let tool = find_tool(cx, name)?
+    let schema = std.json.Value.parse(tool.input_schema) catch {
+        std.json.Bad { .. } => fail RpcError.internal("Tool $name has an invalid input schema"),
+    }
+    if call.headers is .Some(h) { check_param_headers(h, schema, args)? }
+    let wants_task = Handler.capabilities().tasks && !(tool.task is .Never)
+    if wants_task && tool.task is .Required && !has_extension(cx, TASKS_EXTENSION) { fail missing(NEEDS_TASKS) }
+    let wrong = validate(schema, args) catch {
+        SchemaError { reason } => fail RpcError.internal("Tool $name has an unusable input schema: $reason"),
+    }
+    if wrong is .Some(why) {
+        let r = ToolResult.error("Invalid arguments for $name: $why")
+        return .Result(result_with("complete", "") { mut o => put_tool_result(mut o, r)? }?)
+    }
+    if wants_task && has_extension(cx, TASKS_EXTENSION) {
+        if Handler.before_task(cx, name, args)? is .Some(need) { return .Result(ask(call, options, cx, need)?) }
+        let made = TaskStore.create(NewTask {
+            call: call.clone(),
+            inputs: cx.inputs.clone(),
+            state: cx.state.clone(),
+            ttl_ms: options.task_ttl_ms,
+            poll_ms: options.task_poll_ms,
+            most: options.max_tasks_per_caller,
+        })
+        let .Some(v) = made else { fail RpcError.internal("Too many tasks") }
+        return .Result(result_with("task", "") { mut o => put_task(mut o, v, false)? }?)
+    }
+    match move Handler.call_tool(cx, name, args)? {
+        .NeedInput(need) => .Result(ask(call, options, cx, need)?),
+        .Done(r) => .Result(tool_answer(tool, r)?),
+        .Wait(w) => .Wait(move w),
+    }
+}
+
+priv fn tool_answer(tool: Tool, r: ToolResult) -> str needs { Handler } fails { RpcError, std.json.Bad } {
+    if !tool.output_schema.is_empty() && !r.is_error { check_output(tool.name, tool.output_schema, r.structured)? }
+    result_with("complete", r.meta) { mut o => put_tool_result(mut o, r)? }?
+}
+
+/// A result that breaks the tool's own promise is the server's fault, so clients never see it.
+priv fn check_output(name: str, output_schema: str, structured: str) fails { RpcError } {
+    if structured.is_empty() { fail RpcError.internal("Tool $name returned no structured result") }
+    let why: Option<str> = try {
+        validate(std.json.Value.parse(output_schema)?, std.json.Value.parse(structured)?)?
+    } catch {
+        std.json.Bad { .. } => .Some("invalid JSON"),
+        SchemaError { reason } => .Some(reason),
+    }
+    if why is .Some(w) { fail RpcError.internal("Tool $name returned a result that breaks its output schema: $w") }
+}

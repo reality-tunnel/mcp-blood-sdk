@@ -1,0 +1,70 @@
+/// The tokens a client has, in memory and in the vault.
+namespace mcp.client
+
+/// What signing in got us.
+priv struct Grant {
+    issuer: str,
+    access: str,
+    refresh: str = "",
+    /// Every scope asked for so far, so that asking for more does not lose any.
+    scopes: Vec<str>,
+    /// What the tokens are bound to, if they are.
+    key: Option<ProofKey> = .None,
+}
+
+/// What to show with the next request.
+priv fn pass_of(c: Client) -> Pass needs { Vault } {
+    if c.config.sign_in is .None { return Pass {} }
+    if c.config.sign_in is .Token(t) { return Pass { token: t.clone() } }
+    if c.grant.with({ mut g => g.clone() }) is .Some(g) { return Pass { token: g.access.clone(), key: g.key.clone() } }
+    // The other ways of signing in keep nothing.
+    if !(c.config.sign_in is .OAuth(_)) { return Pass {} }
+    let .Some(kept) = read_grant(Vault.load(grant_key(c.config.url)) ?? "") else { return Pass {} }
+    // Not a token that anybody could use, if this client was told to use none. Nor the other way around.
+    if kept.key is .Some(_) != c.config.dpop { return Pass {} }
+    c.grant.with { mut g => g = .Some(kept.clone()) }
+    c.vaulted.with { mut v => v = kept.access.clone() }
+    Pass { token: kept.access.clone(), key: kept.key.clone() }
+}
+
+priv fn grant_key(url: str) -> str { "mcp grant $url" }
+
+priv fn read_grant(text: str) -> Option<Grant> {
+    let v = std.json.Value.parse(text) ?? .Null
+    let .Some(access) = mcp.text_field(v, "access") else { return .None }
+    if !is_sendable(access) { return .None }
+    let key: Option<ProofKey> = .None
+    if mcp.text_field(v, "key") is .Some(kept) {
+        // A bound token whose key is damaged is no token at all.
+        key = read_proof_key(kept)
+        if key is .None { return .None }
+    }
+    .Some(Grant { issuer: mcp.text_field(v, "issuer") ?? "", access, refresh: mcp.text_field(v, "refresh") ?? "", scopes: words(mcp.text_field(v, "scopes") ?? ""), key })
+}
+
+priv fn keep_grant(c: Client, g: Grant) needs { Vault } {
+    c.grant.with { mut at => at = .Some(g.clone()) }
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("issuer", g.issuer)
+        o.field_str("access", g.access)
+        o.field_str("refresh", g.refresh)
+        o.field_str("scopes", std.text.join(g.scopes, " "))
+        if g.key is .Some(k) { o.field_str("key", write_proof_key(k)) }
+    }
+    Vault.save(grant_key(c.config.url), w.finish())
+    // Read back, because saving may have failed.
+    let held: str = if read_grant(Vault.load(grant_key(c.config.url)) ?? "") is .Some(kept) { kept.access.clone() } else { "" }
+    c.vaulted.with { mut v => v = held.clone() }
+}
+
+/// Takes over the tokens that another program has put into the vault since the last look. It may have
+/// refreshed ours, and then what we have is of no more use.
+priv fn adopt_grant(c: Client) needs { Vault } {
+    let .Some(kept) = read_grant(Vault.load(grant_key(c.config.url)) ?? "") else { return }
+    if kept.key is .Some(_) != c.config.dpop { return }
+    let news = c.vaulted.with { mut v => std.mem.replace(mut v, kept.access.clone()) } != kept.access
+    if news { return c.grant.with { mut g => g = .Some(kept.clone()) } }
+    // The same token without a refresh token: another program tried that one, and was refused.
+    c.grant.with { mut g => if g is .Some(mine) { if mine.access == kept.access && kept.refresh.is_empty() { g = .Some(kept.clone()) } } }
+}

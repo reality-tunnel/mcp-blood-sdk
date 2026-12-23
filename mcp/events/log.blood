@@ -1,0 +1,66 @@
+/// Keeps the newest events in this process, so that subscribers can catch up.
+namespace mcp
+
+priv struct Ring {
+    /// Tells this process's cursors from an earlier one's.
+    epoch: str,
+    first: u64,
+    items: Vec<Event>,
+}
+
+priv const RING_SIZE: u64 = 4096
+
+priv fn new_epoch() -> str needs { std.sys.Random, std.sys.Clock } {
+    let raw = std.sys.Random.bytes(6) catch { std.os.Errno { .. } => return "${std.time.wall_ns()}" }
+    std.enc.base64_str(raw, std.enc.Base64.UrlNoPad)
+}
+
+priv fn new_ring() -> std.sync.Mutex<Ring> needs { std.sys.Random, std.sys.Clock } {
+    std.sync.Mutex.new(Ring { epoch: new_epoch(), first: 0, items: [] })
+}
+
+priv fn ring_head(r: Ring) -> str { "${r.epoch}.${r.first + r.items.len()}" }
+
+priv fn ring_now(m: std.sync.Mutex<Ring>) -> str { m.with { mut r => ring_head(r) } }
+
+priv fn drop_ring(move m: std.sync.Mutex<Ring>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+/// Keeps the newest few thousand events in this process.
+pub layer EventLog.Memory: EventLog needs { std.sys.Random, std.sys.Clock } {
+    let ring: std.sync.Mutex<Ring> = new_ring()
+    defer drop_ring(move ring)
+
+    fn append(event: Event) {
+        ring.with { mut r =>
+            r.items.push(event.clone())
+            // Dropping half at a time keeps appends cheap.
+            if r.items.len() >= RING_SIZE * 2 {
+                let kept: Vec<Event> = []
+                for i in RING_SIZE..r.items.len() { kept.push(r.items[i].clone()) }
+                r.items = kept
+                r.first += RING_SIZE
+            }
+        }
+    }
+
+    fn head() -> str { ring_now(ring) }
+
+    fn read(cursor: str, max: u64) -> LogPage {
+        ring.with { mut r =>
+            let end = r.first + r.items.len()
+            let from: Option<u64> = .None
+            let parts = cursor.split(".")
+            if parts.len() == 2 {
+                if parts[0] == r.epoch { from = (try std.num.parse_u64(parts[1])).ok() }
+            }
+            let start = from ?? end
+            let lost = from is .None || start < r.first || start > end
+            if start < r.first { start = r.first }
+            if start > end { start = end }
+            let stop = std.num.min(end, start + max)
+            let items: Vec<Logged> = []
+            for i in start..stop { items.push(Logged { event: r.items[i - r.first].clone(), cursor: "${r.epoch}.${i + 1}" }) }
+            LogPage { items, cursor: "${r.epoch}.$stop", lost, more: stop < end }
+        }
+    }
+}

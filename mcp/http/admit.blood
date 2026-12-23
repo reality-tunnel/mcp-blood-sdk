@@ -1,0 +1,120 @@
+/// Everything that is checked before a request reaches the protocol.
+namespace mcp.http
+
+priv struct Reply {
+    status: u16,
+    body: str = "",
+    /// Whole header lines, each ending in CRLF.
+    extra: str = "",
+}
+
+priv fn push_head(mut out: std.bytes.Bytes, status: u16, extra: str) needs { std.sys.Clock } {
+    out.push_str("HTTP/1.1 $status ${http.reason(status)}\r\n")
+    let date = http.date_header(std.sys.Clock.wall())
+    out.push_bytes(date)
+    out.push_str(extra)
+}
+
+priv fn push_reply(mut out: std.bytes.Bytes, r: Reply, keep: bool) needs { std.sys.Clock } {
+    push_head(mut out, r.status, r.extra)
+    if !r.body.is_empty() { out.push_str("Content-Type: application/json\r\n") }
+    out.push_str("Content-Length: ${r.body.len()}\r\n")
+    if !keep { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+    out.push_str(r.body)
+}
+
+priv fn send_reply(fd: std.os.Fd, r: Reply, keep: bool, config: Config) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let out = std.bytes.Bytes.with_capacity(r.body.len() + 256)
+    push_reply(mut out, r, keep)
+    push(fd, out, 0, config)?
+    keep
+}
+
+/// The host in `host[:port]`, with IPv6 brackets kept. Empty if anything else follows it.
+priv fn host_name(host: str) -> str {
+    let end = if host.starts_with("[") { host.find("]") ?? host.len() } else { host.find(":") ?? host.len() }
+    let stop = if host.starts_with("[") && end < host.len() { end + 1 } else { end }
+    let port = host[stop..]
+    if !port.is_empty() && (!port.starts_with(":") || (port.len() > 1 && (std.num.parse_u64(port[1..]) ?? std.u64.MAX) > 65_535)) { return "" }
+    std.text.lower(host[..stop].clone())
+}
+
+priv fn is_local(name: str) -> bool { name == "localhost" || name == "127.0.0.1" || name == "[::1]" }
+
+priv fn host_allowed(host: str, config: Config) -> bool {
+    let name = host_name(host)
+    if config.allowed_hosts.is_empty() { is_local(name) } else { config.allowed_hosts.contains(name) }
+}
+
+priv fn origin_allowed(origin: str, config: Config) -> bool {
+    if !config.allowed_origins.is_empty() { return config.allowed_origins.contains(origin) }
+    for scheme in ["http://", "https://"] {
+        if origin.starts_with(scheme) { return is_local(host_name(origin[scheme.len()..])) }
+    }
+    false
+}
+
+priv fn rpc_refusal(id: Option<str>, status: u16, code: i64, message: str) -> Reply {
+    Reply { status, body: mcp.encode_error(id, mcp.RpcError { code, message: message.clone() }) }
+}
+
+priv const RESOURCE_METADATA: str = "/.well-known/oauth-protected-resource"
+
+/// Checks everything outside the JSON-RPC message, and names the caller.
+priv fn admit(req: Request, config: Config) -> str needs { Auth } fails { Reply } {
+    if req.refused != 0 { fail Reply { status: req.refused } }
+    if !host_allowed(header_of(req, "host") ?? "", config) {
+        fail rpc_refusal(.None, 403, mcp.INVALID_REQUEST, "Host not allowed")
+    }
+    if header_of(req, "origin") is .Some(origin) {
+        if !origin_allowed(origin, config) { fail rpc_refusal(.None, 403, mcp.INVALID_REQUEST, "Origin not allowed") }
+    }
+    let path = http.path(req.raw, req.head)
+    if path == RESOURCE_METADATA || path == "${RESOURCE_METADATA}${config.path}" {
+        let doc = Auth.resource_metadata()
+        if !doc.is_empty() && req.head.method is .Get { fail Reply { status: 200, body: doc } }
+    }
+    if path != config.path { fail Reply { status: 404 } }
+    if !(req.head.method is .Post) { fail Reply { status: 405, extra: "Allow: POST\r\n" } }
+    let who = Auth.check(header_of(req, "authorization")) catch {
+        Denied { status, challenge } => {
+            let extra: str = if challenge.is_empty() { "" } else { "WWW-Authenticate: $challenge\r\n" }
+            fail Reply { status, extra }
+        }
+    }
+    let kind = std.text.ascii_lower_str(header_of(req, "content-type") ?? "")
+    if !kind.starts_with("application/json") {
+        fail rpc_refusal(.None, 415, mcp.INVALID_REQUEST, "Content-Type must be application/json")
+    }
+    who
+}
+
+/// Names the caller, or refuses the request.
+priv fn verdict_on(req: Request, config: Config) -> str needs { Auth } fails { Reply } {
+    match req.verdict {
+        .Some(.Ok(who)) => who.clone(),
+        .Some(.Err(r)) => fail Reply { status: r.status, body: r.body.clone(), extra: r.extra.clone() },
+        .None => admit(req, config)?,
+    }
+}
+
+priv fn mcp_headers(req: Request) -> mcp.Headers {
+    let found: Vec<(str, str)> = []
+    let lines = req.raw.view_span(req.head.headers)
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = std.bytes.find_byte(lines, at, lines.len(), '\n')
+        let colon = std.bytes.find_byte(lines, at, end, ':')
+        if colon < end {
+            let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(lines[at..colon]))
+            // Bytes that are not text decode to characters the header checks refuse.
+            if name.starts_with("mcp-") { found.push((name, std.text.from_utf8_lossy(lines[colon + 1..end]).trim())) }
+        }
+        at = end + 1
+    }
+    mcp.Headers { all: found }
+}

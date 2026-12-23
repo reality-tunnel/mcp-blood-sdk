@@ -1,0 +1,207 @@
+/// Finding out where to sign in, from documents that a server chose.
+namespace mcp.client
+
+/// One challenge of a refusal. Absent parts are empty.
+priv struct Challenge {
+    error: str = "",
+    scope: str = "",
+    metadata: str = "",
+}
+
+/// The protected resource metadata that matters here.
+priv struct Guarded {
+    resource: str,
+    issuers: Vec<str>,
+    scopes: Vec<str>,
+    proof_algs: Vec<str> = [],
+    /// It takes only tokens bound to a key.
+    needs_proof: bool = false,
+}
+
+/// The authorization server metadata that matters here.
+priv struct Authority {
+    issuer: str,
+    authorize: str,
+    token: str,
+    register: str,
+    auth_methods: Vec<str>,
+    scopes: Vec<str>,
+    takes_metadata_url: bool,
+    sends_issuer: bool,
+    grants: Vec<str> = [],
+    /// What clients may sign their assertions with.
+    signing_algs: Vec<str> = [],
+    proof_algs: Vec<str> = [],
+}
+
+/// Sends `req` and reads a JSON answer. Null if it is not JSON.
+priv fn exchange(move req: http.ClientRequest) -> (u16, std.json.Value) needs { http.Client } fails { Failure } {
+    let (status, _, v) = exchange_with_headers(move req)?
+    (status, v)
+}
+
+priv fn exchange_with_headers(move req: http.ClientRequest) -> (u16, http.ClientHeaders, std.json.Value) needs { http.Client } fails { Failure } {
+    let ready = add_header(move req, "Accept", "application/json")?
+    let r = http.Client.open(ready) catch { e => fail .Network(e.describe()) }
+    let (status, heads, handle) = http.OpenedResponse.into_parts(move r)
+    let got = try read_all(mut handle, MAX_DOCUMENT)
+    let _ = try http.Client.close_body(move handle)
+    match got {
+        .Ok(data) => (status, heads, std.json.Value.parse_bytes(data) ?? .Null),
+        .Err(e) => fail e,
+    }
+}
+
+priv const MAX_DOCUMENT: u64 = 1_048_576
+
+/// Fetches a metadata document. Nothing if it is not there.
+priv fn fetch_document(url: str, local: bool) -> Option<std.json.Value> needs { http.Client } fails { Failure } {
+    if !is_safe(url, local) { fail refuse("$url is not a safe address") }
+    let (status, v) = exchange(http.ClientRequest.get(url))?
+    if status >= 500 { fail .Network("$url answered with status $status") }
+    if status == 200 && v.is_object() { .Some(v) } else { .None }
+}
+
+/// Finds out who guards the server at `url`.
+priv fn find_guarded(url: str, named: str, local: bool) -> Guarded needs { http.Client } fails { Failure } {
+    let at = std.url.parse(url) catch { std.Malformed { .. } => fail .Invalid("$url is not a URL") }
+    let places: Vec<str> = []
+    if !named.is_empty() { places.push(named.clone()) } else {
+        let path = trim_slash(at.path)
+        if !path.is_empty() { places.push("${at.origin()}/.well-known/oauth-protected-resource$path") }
+        places.push("${at.origin()}/.well-known/oauth-protected-resource")
+    }
+    for place in places {
+        if fetch_document(place, local)? is .Some(v) {
+            let resource = mcp.text_field(v, "resource") ?? ""
+            // Otherwise a server could have us fetch a token for another one, and hand it over.
+            if !covers(resource, at) { fail refuse("the server's metadata is about another server, ${std.text.show(resource)}") }
+            let issuers = texts(v, "authorization_servers")
+            if issuers.is_empty() { fail refuse("the server does not say where to sign in") }
+            return Guarded { resource, issuers, scopes: texts(v, "scopes_supported"), proof_algs: texts(v, "dpop_signing_alg_values_supported"), needs_proof: is_true(v, "dpop_bound_access_tokens_required") }
+        }
+    }
+    fail refuse("the server does not say where to sign in")
+}
+
+/// Whether a resource identifier stands for the server at `url`: the same origin, and the same path
+/// or one above it.
+priv fn covers(resource: str, url: std.url.Url) -> bool {
+    let r = std.url.parse(resource) catch { std.Malformed { .. } => return false }
+    if r.origin() != url.origin() || r.fragment is .Some(_) || r.query != url.query && r.query is .Some(_) { return false }
+    let above = trim_slash(r.path)
+    let path = trim_slash(url.path)
+    path == above || path.starts_with("$above/")
+}
+
+/// Fetches and checks an authorization server's metadata. `code` is for flows that go through the user's
+/// browser: only they use the authorization endpoint, and need PKCE.
+priv fn find_authority(issuer: str, local: bool, code: bool) -> Authority needs { http.Client } fails { Failure } {
+    if !is_safe(issuer, local) { fail refuse("$issuer is not a safe address") }
+    let at = std.url.parse(issuer) catch { std.Malformed { .. } => fail refuse("$issuer is not a URL") }
+    let path = trim_slash(at.path)
+    let base = at.origin()
+    let places: Vec<str> = if path.is_empty() {
+        ["$base/.well-known/oauth-authorization-server", "$base/.well-known/openid-configuration"]
+    } else {
+        ["$base/.well-known/oauth-authorization-server$path", "$base/.well-known/openid-configuration$path", "$base$path/.well-known/openid-configuration"]
+    }
+    for place in places {
+        if fetch_document(place, local)? is .Some(v) {
+            if mcp.text_field(v, "issuer") != .Some(issuer.clone()) { fail refuse("the metadata at $place is for another authorization server") }
+            if code && !texts(v, "code_challenge_methods_supported").contains("S256") { fail refuse("the authorization server does not support PKCE") }
+            let a = Authority {
+                issuer: issuer.clone(), authorize: mcp.text_field(v, "authorization_endpoint") ?? "", token: mcp.text_field(v, "token_endpoint") ?? "",
+                register: mcp.text_field(v, "registration_endpoint") ?? "", auth_methods: texts(v, "token_endpoint_auth_methods_supported"),
+                scopes: texts(v, "scopes_supported"), takes_metadata_url: is_true(v, "client_id_metadata_document_supported"),
+                sends_issuer: is_true(v, "authorization_response_iss_parameter_supported"),
+                grants: texts(v, "grant_types_supported"), signing_algs: texts(v, "token_endpoint_auth_signing_alg_values_supported"),
+                proof_algs: texts(v, "dpop_signing_alg_values_supported"),
+            }
+            if (code && !is_safe(a.authorize, local)) || !is_safe(a.token, local) || (!a.register.is_empty() && !is_safe(a.register, local)) {
+                fail refuse("the authorization server's addresses are not safe")
+            }
+            return a
+        }
+    }
+    fail refuse("$issuer does not describe itself as an authorization server")
+}
+
+priv fn is_true(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(b) { b.as_bool() ?? false } else { false } }
+
+priv fn texts(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(all) {
+        for i in 0..all.len() {
+            if all.at_view(i) is .Some(m) { if m.as_str() is .Some(s) { out.push(s) } }
+        }
+    }
+    out
+}
+
+priv fn trim_slash(path: str) -> str { if path.ends_with("/") { path[..path.len() - 1].clone() } else { path.clone() } }
+
+/// Whether secrets may go to `url`: over `https`, or to this machine if the server is on it too.
+priv fn is_safe(url: str, local: bool) -> bool {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return false }
+    if !u.userinfo.is_empty() || u.fragment is .Some(_) { return false }
+    u.scheme == "https" || (local && u.scheme == "http" && is_loopback(u.host))
+}
+
+priv fn is_loopback(host: str) -> bool { host == "localhost" || host == "[::1]" || host.starts_with("127.") && http.parse_ip(host) is .Some(_) }
+
+priv fn is_local_url(url: str) -> bool {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return false }
+    is_loopback(u.host)
+}
+
+/// Reads the challenge for `scheme` (in lower case) from `WWW-Authenticate` values, which can hold several.
+priv fn read_challenge(values: Vec<str>, scheme: str) -> Challenge {
+    let out = Challenge {}
+    for v in values {
+        let at: u64 = 0
+        let ours = false
+        while at < v.len() {
+            while at < v.len() && (v.byte(at) == ' ' || v.byte(at) == ',' || v.byte(at) == '\t') { at += 1 }
+            let from = at
+            while at < v.len() && v.byte(at) != ' ' && v.byte(at) != ',' && v.byte(at) != '=' && v.byte(at) != '\t' { at += 1 }
+            let word = std.text.ascii_lower_str(v[from..at].clone())
+            while at < v.len() && v.byte(at) == ' ' { at += 1 }
+            if at >= v.len() || v.byte(at) != '=' {
+                // Not a parameter, so the name of the next scheme.
+                if !word.is_empty() { ours = word == scheme }
+                continue
+            }
+            at += 1
+            while at < v.len() && v.byte(at) == ' ' { at += 1 }
+            let value: str = ""
+            if at < v.len() && v.byte(at) == '"' {
+                at += 1
+                let start = at
+                while at < v.len() && v.byte(at) != '"' {
+                    if v.byte(at) == '\\' && at + 1 < v.len() {
+                        value.push(v[start..at])
+                        at += 1
+                        start = at
+                    }
+                    at += 1
+                }
+                value.push(v[start..at])
+                at += 1
+            } else {
+                let start = at
+                while at < v.len() && v.byte(at) != ',' && v.byte(at) != ' ' { at += 1 }
+                value = v[start..at].clone()
+            }
+            if ours {
+                match word {
+                    "error" => out.error = value,
+                    "scope" => out.scope = value,
+                    "resource_metadata" => out.metadata = value,
+                    _ => (),
+                }
+            }
+        }
+    }
+    out
+}

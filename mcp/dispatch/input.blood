@@ -1,0 +1,77 @@
+/// Asking the client for input, and prompts and resources, which can do so too.
+namespace mcp
+
+priv fn run_prompt(call: Call, options: Options, cx: Context) -> Progress needs { Handler, std.sys.Clock } fails { RpcError, std.json.Bad } {
+    let name = need_text(call.params, "name")?
+    let args = arguments_of(call.params)?
+    let all = Handler.prompts(cx)
+    let .Some(at) = all.find_index({ q => q.name == name }) else { fail RpcError.invalid_params("Unknown prompt: $name") }
+    for a in all[at].arguments {
+        if args.get_view(a.name) is .Some(v) {
+            if !v.is_str() { fail RpcError.invalid_params("Argument ${a.name} must be a string") }
+        } else if a.required {
+            fail RpcError.invalid_params("Missing required argument: ${a.name}")
+        }
+    }
+    match move Handler.get_prompt(cx, name, args)? {
+        .NeedInput(need) => .Result(ask(call, options, cx, need)?),
+        .Done(r) => .Result(result_with("complete", r.meta) { mut o => put_prompt_result(mut o, r)? }?),
+        .Wait(w) => .Wait(move w),
+    }
+}
+
+priv fn run_read(call: Call, options: Options, cx: Context) -> Progress needs { Handler, std.sys.Clock } fails { RpcError, std.json.Bad } {
+    let uri = need_text(call.params, "uri")?
+    match move Handler.read_resource(cx, uri)? {
+        .NeedInput(need) => .Result(ask(call, options, cx, need)?),
+        .Wait(w) => .Wait(move w),
+        .Done(r) => {
+            // An empty list would hide that the resource does not exist.
+            if r.contents.is_empty() { fail RpcError.resource_not_found(uri) }
+            .Result(result_with("complete", r.meta) { mut o =>
+                o.field_array("contents") { mut a => for c in r.contents { put_contents(mut a, c)? } }
+                put_cache(mut o, options.cache)
+            }?)
+        }
+    }
+}
+
+/// The capability `kind` needs, as raw JSON for the error, when the client did not declare it.
+priv fn lacking(cx: Context, kind: InputKind) -> Option<str> {
+    let forms = cx.client_supports("elicitation")
+    let urls = false
+    if cx.client_capabilities.get_view("elicitation") is .Some(e) {
+        urls = e.get_view("url") is .Some(_)
+        // An empty declaration means forms only.
+        forms = forms && (!urls || e.get_view("form") is .Some(_))
+    }
+    match kind {
+        .Form { .. } => if forms { .None } else { .Some("{\"elicitation\":{\"form\":{}}}") },
+        .Url { .. } => if urls { .None } else { .Some("{\"elicitation\":{\"url\":{}}}") },
+        .Sampling { .. } => if cx.client_supports("sampling") { .None } else { .Some("{\"sampling\":{}}") },
+        .Roots => if cx.client_supports("roots") { .None } else { .Some("{\"roots\":{}}") },
+    }
+}
+
+/// Refuses questions that are empty, or that the client cannot answer.
+priv fn check_ask(cx: Context, need: InputRequired) fails { RpcError } {
+    if need.requests.is_empty() && need.state is .None {
+        fail RpcError.internal("The server asked for input without saying what")
+    }
+    for r in need.requests {
+        if lacking(cx, r.kind) is .Some(caps) { fail missing(caps) }
+    }
+}
+
+priv fn ask(call: Call, options: Options, cx: Context, need: InputRequired) -> str needs { Handler, std.sys.Clock } fails { RpcError, std.json.Bad } {
+    check_ask(cx, need)?
+    let sealed: str = if need.state is .Some(s) {
+        seal_state(options.state_key, s, binding_of(call), now_s() + options.state_ttl_s)
+    } else { "" }
+    result_with("input_required", "") { mut o =>
+        if !need.requests.is_empty() {
+            o.field_object("inputRequests") { mut w => for r in need.requests { put_input_request(mut w, r)? } }
+        }
+        opt_str(mut o, "requestState", sealed)
+    }?
+}

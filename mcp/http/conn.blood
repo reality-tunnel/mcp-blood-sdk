@@ -1,0 +1,179 @@
+/// Connections, and taking requests out of them without waiting.
+namespace mcp.http
+
+priv const READ_CHUNK: u64 = 65_536
+/// Room for nearly every request without a large body. Reading makes that much room beforehand, for each connection.
+priv const FIRST_READ: u64 = 4_096
+priv const MAX_HEAD: u64 = 32_768
+
+/// The peer is gone, or too slow: there is nobody left to answer.
+priv fn lost() -> std.sys.IoError { std.sys.io(.BrokenPipe, "connection lost") }
+
+/// A connection, and as much of its next request as has arrived.
+priv linear struct Conn {
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes,
+    /// How far the search for the end of the head has got.
+    scan: u64,
+    /// The request whose body is still arriving.
+    partial: Option<Request>,
+    chunks: http.ChunkedDecoder,
+    /// Bytes of chunked framing so far.
+    wire: u64,
+    /// When the current wait began.
+    since_ns: u64,
+    ended: bool,
+    /// The last read took all there was, so another would be for nothing until the poller has news.
+    drained: bool,
+}
+
+priv fn new_conn(move fd: std.os.Fd, now: u64) -> Conn {
+    Conn { fd: move fd, rx: std.bytes.Bytes.new(), scan: 0, partial: .None, chunks: http.ChunkedDecoder.new(), wire: 0, since_ns: now, ended: false, drained: false }
+}
+
+priv fn close_conn(move c: Conn, open: std.sync.Atomic<u64>) needs { std.sys.Net } {
+    let Conn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+    let _ = open.fetch_sub(1, .AcqRel)
+}
+
+priv enum Step {
+    /// A complete request, or a refusal of one.
+    Whole(Request),
+    /// Nothing to do until more arrives.
+    Wait,
+    Gone,
+}
+
+/// Reads whatever has arrived. False means nothing has.
+priv fn pull(mut c: Conn) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    if c.drained { return false }
+    let most = if c.partial is .Some(_) || c.rx.len() >= FIRST_READ { READ_CHUNK } else { FIRST_READ }
+    let n = std.sys.Net.recv_upto(c.fd, mut c.rx, most) catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { return false } else { fail lost() },
+    }
+    c.ended = n == 0
+    c.drained = n < most
+    true
+}
+
+/// Writes all of `bytes`, waiting for a slow client.
+priv fn push(fd: std.os.Fd, bytes: std.bytes.Bytes, from: u64, config: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let sent = from
+    while sent < bytes.len() {
+        let n = std.sys.Net.send_from(fd, bytes, sent) catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { 0 } else { fail lost() },
+        }
+        sent += n
+        if n == 0 { wait_writable(fd, config.write_ms * MS)? }
+    }
+}
+
+priv fn wait_writable(fd: std.os.Fd, timeout_ns: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer close_poll(mut poll)
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    if std.sys.Poll.wait(mut poll, mut events, .Some(timeout_ns))? == 0 { fail lost() }
+}
+
+priv struct Request {
+    head: http.RequestHead,
+    /// The head's bytes, which `head` points into.
+    raw: std.bytes.Bytes,
+    body: std.bytes.Bytes,
+    /// Set when the request cannot be read any further.
+    refused: u16,
+    /// What `admit` said, if it was asked before the body came.
+    verdict: Option<Result<str, Reply>> = .None,
+}
+
+/// Whether the caller was turned away, so that its body need not be kept.
+priv fn Request.is_denied(r: Request) -> bool { r.verdict is .Some(.Err(_)) }
+
+priv fn header_of(r: Request, name: str) -> Option<str> {
+    let span = http.header(r.raw, r.head, name) catch { std.NotFound {} => return .None }
+    (try std.bytes.to_str(r.raw.view_span(span))).ok()
+}
+
+priv fn refusal(status: u16) -> Request {
+    let none = std.bytes.Span { off: 0, len: 0 }
+    let head = http.RequestHead { method: .Post, target: none, path_len: 0, minor: 1, headers: none, header_count: 0, content_length: 0, chunked: false, keep_alive: false }
+    Request { head, raw: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), refused: status }
+}
+
+/// Takes the next request as far as it has arrived, without waiting.
+priv fn advance(mut c: Conn, config: Config) -> Step needs { Auth, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        if read_buffered(mut c, config)? is .Some(r) { return .Whole(r) }
+        if !pull(mut c)? { return .Wait }
+        if c.ended { return .Gone }
+    }
+}
+
+priv fn read_buffered(mut c: Conn, config: Config) -> Option<Request> needs { Auth, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if c.partial is .None {
+        if c.rx.is_empty() { return .None }
+        let limits = http.ConnLimits { max_head: MAX_HEAD, max_headers: 100, max_body: config.max_body }
+        let (head, end) = match http.next_head(c.rx, mut c.scan, limits) {
+            .Whole { head, end } => (head, end),
+            .Refused { status, .. } => return .Some(refusal(status)),
+            .More => return .None,
+        }
+        c.scan = 0
+        let raw = std.bytes.Bytes.with_capacity(end)
+        raw.push_bytes(c.rx.view_of()[..end])
+        c.rx.consume(end)
+        if head.content_length > config.max_body { return .Some(refusal(413)) }
+        let r = Request { head, raw, body: std.bytes.Bytes.new(), refused: 0 }
+        // Nobody gets to fill the memory without credentials. A small body is not worth the question.
+        if head.chunked || head.content_length > READ_CHUNK { r.verdict = .Some(try admit(r, config)) }
+        if head.expect_continue && r.is_denied() {
+            // The body never comes, so nothing can follow it.
+            r.head.keep_alive = false
+            return .Some(r)
+        }
+        if head.expect_continue && c.rx.is_empty() {
+            let go = std.bytes.Bytes.new()
+            go.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+            push(c.fd, go, 0, config)?
+        }
+        c.chunks = http.ChunkedDecoder.new()
+        c.wire = 0
+        c.partial = .Some(r)
+    }
+    let .Some(r) = std.mem.replace(mut c.partial, .None) else { return .None }
+    if r.head.chunked {
+        while !c.chunks.is_done() && !c.rx.is_empty() {
+            let used = c.chunks.feed_bounded(c.rx, mut r.body, config.max_body) catch {
+                http.BadReply { .. } => return .Some(refusal(400)),
+                http.BodyTooLarge { .. } => return .Some(refusal(413)),
+            }
+            c.wire += used
+            // Tiny chunks and long extensions must not cost more than the body they carry.
+            if c.wire > config.max_body * 2 + READ_CHUNK { return .Some(refusal(413)) }
+            c.rx.consume(used)
+            if r.is_denied() { r.body.clear() }
+            if used == 0 { break }
+        }
+        if c.chunks.is_done() { return .Some(r) }
+    } else if r.is_denied() {
+        // Read to the end all the same: many clients look for an answer only after they have sent everything.
+        let n = std.num.min(c.rx.len(), r.head.content_length - c.wire)
+        c.rx.consume(n)
+        c.wire += n
+        if c.wire == r.head.content_length { return .Some(r) }
+    } else if c.rx.len() >= r.head.content_length {
+        r.body.push_bytes(c.rx.view_of()[..r.head.content_length])
+        c.rx.consume(r.head.content_length)
+        return .Some(r)
+    }
+    c.partial = .Some(r)
+    .None
+}
+
+priv fn still_there(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    into.clear()
+    let n = std.sys.Net.recv_upto(fd, mut into, READ_CHUNK) catch { std.sys.IoError { kind, .. } => return kind is .WouldBlock }
+    n > 0
+}

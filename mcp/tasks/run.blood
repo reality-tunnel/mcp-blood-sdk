@@ -1,0 +1,81 @@
+/// Running tasks in the background.
+namespace mcp
+
+/// One background run of a task's tool.
+priv fn run_task(run: TaskRun, options: Options, parking: Parking) needs { Handler, Hub, TaskStore, Waits } {
+    // Nobody listens to this channel: a task has no stream of its own.
+    let quiet: std.sync.Channel<Frame> = std.sync.Channel.new<Frame>(1)
+    quiet.close()
+    match (try read_meta(run.call.params)) {
+        .Err(e) => finish_task(run.id, failed_task(e)),
+        .Ok(meta) => {
+            let cx = Context {
+                id: run.call.id.clone(),
+                client_name: meta.client_name.clone(),
+                client_version: meta.client_version.clone(),
+                client_capabilities: meta.capabilities.clone(),
+                state: run.state.clone(),
+                principal: run.call.principal.clone(),
+                inputs: run.inputs.clone(),
+                woken: .None,
+                progress_token: .None,
+                log_level: .None,
+                task_message: .Some(std.sync.Shared.share(run.message)),
+                out: quiet.sink(),
+                gone: std.sync.Shared.share(run.gone),
+            }
+            let _ = conclude_task(options, parking, run.call, move cx, run.id, .None)
+        }
+    }
+    std.sync.Channel.release(move quiet)
+}
+
+priv fn finish_task(id: str, outcome: TaskOutcome) needs { Hub, TaskStore } {
+    if TaskStore.finish(id, outcome) is .Some(owner) { announce_task(id, owner) }
+}
+
+priv enum TaskStep { Over(TaskOutcome), Wait(Wait) }
+
+/// Runs a task's tool once. False if the task was parked.
+priv fn conclude_task(_options: Options, parking: Parking, call: Call, move cx: Context, id: str, key: Option<u64>) -> bool
+    needs { Handler, Hub, TaskStore, Waits }
+{
+    let step: TaskStep = try { step_task(call, cx)? } catch {
+        std.json.Bad { .. } => .Over(failed_task(RpcError.internal("The server produced invalid JSON"))),
+        RpcError { code, message, data, status } => .Over(failed_task(RpcError { code, message, data, status })),
+    }
+    match move step {
+        .Over(outcome) => finish_task(id, outcome),
+        .Wait(w) => {
+            if reserve(parking, key) is .Some(k) {
+                park(parking, k, call, move cx, move w, .Some(id.clone()))
+                return false
+            }
+            finish_task(id, failed_task(too_many()))
+        }
+    }
+    close_context(move cx)
+    true
+}
+
+priv fn step_task(call: Call, cx: Context) -> TaskStep needs { Handler } fails { RpcError, std.json.Bad } {
+    let name = need_text(call.params, "name")?
+    let tool = find_tool(cx, name)?
+    match move Handler.call_tool(cx, name, arguments_of(call.params)?)? {
+        .Wait(w) => .Wait(move w),
+        .Done(r) => .Over(.Done(tool_answer(tool, r)?)),
+        .NeedInput(need) => {
+            check_ask(cx, need)?
+            let requests: Vec<(str, str)> = []
+            for r in need.requests {
+                let w = std.json.Writer.new()
+                put_input_body(mut w, r.kind)?
+                requests.push((r.key.clone(), w.finish()))
+            }
+            if requests.is_empty() { fail RpcError.internal("A task must ask for something") }
+            .Over(.Waiting { requests, state: need.state.clone() })
+        }
+    }
+}
+
+priv fn failed_task(e: RpcError) -> TaskOutcome { .Failed { error: error_object(e), message: e.message.clone() } }

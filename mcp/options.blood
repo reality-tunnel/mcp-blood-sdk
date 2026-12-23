@@ -1,0 +1,48 @@
+/// How a server behaves, whatever its transport.
+namespace mcp
+
+/// How long clients may reuse lists and resources.
+@derive(Copy)
+pub struct CachePolicy {
+    pub ttl_ms: u64 = 0,
+    /// Whether caches shared between users may keep the answer.
+    pub shared: bool = false,
+}
+
+pub struct Options {
+    pub cache: CachePolicy = CachePolicy {},
+    /// Entries per page of a list.
+    pub page_size: u64 = 100,
+    /// Signs request state. Give every process of a deployment the same secret; when empty, each
+    /// process makes its own, and state does not survive a restart.
+    pub state_key: Vec<u8> = [],
+    pub state_ttl_s: u64 = 600,
+    /// How long a task is kept, from its creation. It is stopped if it still runs by then.
+    pub task_ttl_ms: u64 = 3_600_000,
+    /// How often clients should ask about a task.
+    pub task_poll_ms: u64 = 1_000,
+    /// Tasks a named caller may have at once, finished ones included. Callers without a name share the
+    /// room of the whole server, which is 10,000 in `TaskStore.Memory`.
+    pub max_tasks_per_caller: u64 = 1_000,
+    /// Tasks that run at once. The rest wait. One that has returned `ToolReply.Wait` does not count.
+    pub task_workers: u64 = 16,
+    /// Handlers that may run at once after a `Wait`. Threads are started as they are needed.
+    pub wait_workers: u64 = 16,
+    /// How long a server that is stopping gives the calls it has. After that `Context.cancelled` turns
+    /// true for those that run, over HTTP. For those that wait, whatever they wait for fails, and
+    /// their handlers run once more to answer.
+    pub drain_ms: u64 = 10_000,
+    /// How often clients should poll for events.
+    pub event_poll_ms: u64 = 5_000,
+    /// Webhooks sent at once.
+    pub webhook_workers: u64 = 4,
+    /// How long a webhook lasts unless the client asks for something else, and at most.
+    pub webhook_ttl_ms: u64 = 3_600_000,
+    pub webhook_max_ttl_ms: u64 = 86_400_000,
+}
+
+/// Fills in a random `state_key` if there is none.
+pub fn Options.ready(move o: Options) -> Options needs { std.sys.Random } fails { std.os.Errno } {
+    if o.state_key.is_empty() { o.state_key = std.sys.Random.bytes(32)? }
+    o
+}
