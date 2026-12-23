@@ -28,7 +28,7 @@ pub struct Program {
     /// Lets its standard error through to ours. Otherwise it is thrown away.
     pub show_errors: bool = true,
     /// How long it gets to exit once its input is closed, and again after `SIGTERM`. Then it is killed.
-    pub grace_ms: u64 = 2_000,
+    pub grace: std.time.Duration = std.time.seconds(2),
 }
 
 priv const INHERITED: [str; 9] = ["HOME", "LANG", "LC_ALL", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "USER"]
@@ -69,7 +69,7 @@ pub fn Client.start(move config: Config, program: Program) -> Client needs { std
     c.local = true
     c.pipe.io.with { mut io =>
         io.command = cmd.clone()
-        io.grace_ms = program.grace_ms
+        io.grace_ms = mcp.span_ms(program.grace)
         io.child.push_linear(move child)
     }
     c
@@ -145,7 +145,7 @@ priv fn ends_within(mut k: std.sys.IoChild, ms: u64) -> bool {
 priv const MS: u64 = 1_000_000
 
 /// Milliseconds from settings as nanoseconds, kept small enough to add to a clock.
-priv fn span(ms: u64) -> u64 { std.num.min(ms, 1_000_000_000_000) * MS }
+priv fn span(ms: u64) -> u64 { mcp.span_ns(mcp.span_from_ms(ms)) }
 
 /// The earlier of two times, where `0` is never.
 priv fn sooner(a: u64, b: u64) -> u64 { if a == 0 || (b != 0 && b < a) { b } else { a } }

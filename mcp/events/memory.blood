@@ -303,8 +303,8 @@ pub layer Events.Memory: Events needs { EventLog, std.sys.Random, std.sys.Clock 
         let id = webhook_id(hook.interest.principal, hook.url, hook.interest.name, hook.interest.args)
         let now = std.sys.Clock.now()
         let wall = std.sys.Clock.wall()
-        let expires = std.time.add(wall, std.time.millis(hook.ttl_ms.to_i64())) ?? wall
-        let expires_ns = now + hook.ttl_ms * 1_000_000
+        let expires = std.time.add(wall, hook.ttl) ?? wall
+        let expires_ns = now + span_ns(hook.ttl)
         let grant: Option<WebhookGrant> = state.with { mut r =>
             for i in 0..r.hooks.len() {
                 if r.hooks[i].id == id && !r.hooks[i].ended {

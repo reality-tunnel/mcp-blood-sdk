@@ -23,11 +23,11 @@ pub struct CallbackRule {
 pub struct RetryPolicy {
     /// Counts the first attempt.
     pub attempts: u64 = 5,
-    pub first_delay_ms: u64 = 2_000,
+    pub first_delay: std.time.Duration = std.time.seconds(2),
     /// Each delay is this many times the one before.
     pub factor: u64 = 4,
     /// No attempt starts later than this after the first.
-    pub window_ms: u64 = 900_000,
+    pub window: std.time.Duration = std.time.seconds(900),
 }
 
 pub enum Posted {
@@ -167,16 +167,16 @@ priv fn refuses_for_good(p: Posted) -> bool {
 priv fn next_try(d: Delivery) -> Option<u64> needs { Webhooks, std.sys.Clock } {
     let policy = Webhooks.retry(d.url)
     if d.attempt >= policy.attempts { return .None }
-    let window = std.num.min(policy.window_ms, 1_000_000_000_000)
-    let delay = policy.first_delay_ms
+    let window = span_ns(policy.window)
+    let delay = span_ns(policy.first_delay)
     for _i in 1..d.attempt {
         // Checked before multiplying, because an overflow would end the process.
         if policy.factor > 0 && delay > window / policy.factor { return .None }
         delay *= policy.factor
     }
     if delay > window { return .None }
-    let at = std.sys.Clock.now() + delay * 1_000_000
-    if at > d.since_ns + window * 1_000_000 { return .None }
+    let at = std.sys.Clock.now() + delay
+    if at > d.since_ns + window { return .None }
     .Some(at)
 }
 
@@ -198,18 +198,18 @@ priv fn check_callback(url: str, rule: CallbackRule) -> str fails { RpcError } {
 }
 
 /// Makes the endpoint prove that it wants this caller's events.
-priv fn verify_callback(interest: Interest, url: str, secret: str, id: str, host: str, rule: CallbackRule)
+priv fn verify_callback(w: NewWebhook, id: str, host: str, rule: CallbackRule)
     needs { Events, Webhooks, std.sys.Random, std.sys.Clock }
     fails { RpcError }
 {
-    if rule.trust is .Trust || Events.is_verified(interest.principal, url) { return }
+    if rule.trust is .Trust || Events.is_verified(w.interest.principal, w.url) { return }
     // Each check keeps a request busy for up to ten seconds.
-    if !Events.may_challenge(host, interest.principal) {
+    if !Events.may_challenge(host, w.interest.principal) {
         fail RpcError { code: RESOURCE_EXHAUSTED, message: "Too many callback checks for this host or caller", data: "{\"limit\":\"verifications\"}" }
     }
     let nonce = random_id("")
     let d = Delivery {
-        key: 0, subscription: id.clone(), principal: interest.principal.clone(), url: url.clone(), secrets: [secret.clone()],
+        key: 0, subscription: id.clone(), principal: w.interest.principal.clone(), url: w.url.clone(), secrets: [w.secret.clone()],
         message: random_id("msg_verification_"), body: "{\"type\":\"verification\",\"challenge\":\"$nonce\"}", attempt: 1, since_ns: 0,
     }
     match send_webhook(d) {
@@ -221,5 +221,5 @@ priv fn verify_callback(interest: Interest, url: str, secret: str, id: str, host
             if !std.crypto.ct_eq(echoed, nonce) { fail callback_failed("challenge_failed") }
         }
     }
-    Events.set_verified(interest.principal, url)
+    Events.set_verified(w.interest.principal, w.url)
 }

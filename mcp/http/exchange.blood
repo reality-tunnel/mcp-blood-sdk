@@ -32,7 +32,7 @@ priv fn respond(shop: Shop, mut c: Conn, req: Request, config: Config) -> After
         .Ok(.Notification { .. }) => after(send_reply(c.fd, Reply { status: 202 }, keep, config)?),
         .Ok(.Request { id, method, params }) => {
             let call = mcp.Call { id, method, params, principal: who, headers: .Some(mcp_headers(req)) }
-            run_call(shop, mut c, call, req.head.minor >= 1, keep, config)?
+            run_call(shop, mut c, call, req.head.minor >= 1, keep, config)
         }
     }
 }
@@ -93,7 +93,6 @@ priv fn drop_running(shop: Shop, key: u64) -> Option<std.sync.Shared<std.sync.At
 
 priv fn run_call(shop: Shop, mut c: Conn, call: mcp.Call, chunked: bool, keep: bool, config: Config) -> After
     needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { std.sys.IoError }
 {
     let frames: std.sync.Channel<mcp.Frame> = std.sync.Channel.new<mcp.Frame>(QUEUE)
     let sink = frames.sink()
@@ -215,7 +214,7 @@ priv fn move_along(fd: std.os.Fd, mut x: Exchange, now: u64, config: Config) -> 
         if x.sent == x.out.len() {
             if x.last { return false }
             if !take_frame(mut x) {
-                if !x.streaming || now < x.moved_ns + config.keep_alive_ms * MS { return true }
+                if !x.streaming || now < x.moved_ns + mcp.span_ns(config.keep_alive) { return true }
                 push_chunk(mut x.out, ":\n\n", x.chunked)
             }
         }
@@ -225,7 +224,7 @@ priv fn move_along(fd: std.os.Fd, mut x: Exchange, now: u64, config: Config) -> 
             }
             x.sent += n
             if n > 0 { x.moved_ns = now }
-            if n == 0 { return now < x.moved_ns + config.write_ms * MS }
+            if n == 0 { return now < x.moved_ns + mcp.span_ns(config.write_timeout) }
         }
     }
 }

@@ -43,7 +43,7 @@ test "delays grow, stay bounded, and are never zero" {
 
 test "tasks are read with care" {
     let t = read_task(json(r#"{"taskId":"t","status":"working","ttlMs":null,"pollIntervalMs":-5,"statusMessage":"half"}"#))
-    assert if t is .Some(v) { v.state is .Working && v.ttl_ms is .None && v.poll_ms is .None && v.message == "half" && interval_of(v) == 2_000 } else { false }
+    assert if t is .Some(v) { v.state is .Working && v.ttl is .None && v.poll is .None && v.message == "half" && interval_of(v) == 2_000 } else { false }
     for p in [("0", 500u64), ("1e300", 2_000), ("99999999999999999999", 2_000), ("9000000000000000000", 60_000), ("\"9\"", 2_000), ("750", 750)] {
         let got = read_task(json("{\"taskId\":\"t\",\"status\":\"working\",\"pollIntervalMs\":${p.0}}"))
         assert if got is .Some(v) { interval_of(v) == p.1 } else { false }

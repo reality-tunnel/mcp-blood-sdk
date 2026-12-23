@@ -9,7 +9,7 @@ namespace mcp
 /// Something to wait for.
 pub enum WaitFor {
     /// Milliseconds.
-    Sleep(u64),
+    Sleep(std.time.Duration),
     /// Sends a request without following redirects. Only `https` to public addresses unless the
     /// `Waits` layer says otherwise, so a model cannot steer a tool into your network.
     Fetch(http.ClientRequest),
@@ -23,7 +23,7 @@ pub struct Wait {
     /// Replaces `Context.state` for the next run. Nothing keeps it as it is.
     pub state: Option<str> = .None,
     /// Whatever has not ended by then ends as `Woken.Failed`. At most a day.
-    pub timeout_ms: u64 = 60_000,
+    pub timeout: std.time.Duration = std.time.seconds(60),
 }
 
 /// How one `WaitFor` ended.
@@ -64,4 +64,4 @@ pub shareable service Waits {
 }
 
 priv const MS: u64 = 1_000_000
-priv const DAY_MS: u64 = 86_400_000
+priv const DAY_NS: u64 = 86_400_000_000_000

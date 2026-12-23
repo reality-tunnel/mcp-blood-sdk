@@ -114,7 +114,7 @@ priv fn tend(shop: Shop, config: Config, mut nest: Nest) needs { mcp.Hub, mcp.Ev
         if now >= swept + 500 * MS {
             swept = now
             for at in 0..nest.waiting.len_linear() {
-                let late = if nest.waiting[at] is .Some(c) { now > c.since_ns + config.idle_ms * MS } else { false }
+                let late = if nest.waiting[at] is .Some(c) { now > c.since_ns + mcp.span_ns(config.idle_timeout) } else { false }
                 if late {
                     if move unwatch(mut nest, at) is .Some(c) { close_conn(move c, shop.open) }
                 }

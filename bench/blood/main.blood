@@ -19,7 +19,7 @@ layer Bench: mcp.Handler needs { std.sys.Clock } {
             if ends[0] is .Failed(why) { fail mcp.RpcError.internal(why) }
         } else {
             match name {
-                "wait" => return .Wait(mcp.Wait { on: [.Sleep(100)] }),
+                "wait" => return .Wait(mcp.Wait { on: [.Sleep(std.time.millis(100))] }),
                 "fetch" => return .Wait(mcp.Wait { on: [.Fetch(http.ClientRequest.get(UPSTREAM))] }),
                 "block" => std.time.sleep(std.time.millis(100)),
                 _ => (),

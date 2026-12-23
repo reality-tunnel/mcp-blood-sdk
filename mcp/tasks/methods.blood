@@ -1,0 +1,29 @@
+/// `tasks/get`, `tasks/update` and `tasks/cancel`.
+namespace mcp
+
+priv fn task_id_of(cx: Context, p: std.json.Value) -> str fails { RpcError } {
+    if !has_extension(cx, TASKS_EXTENSION) { fail missing(NEEDS_TASKS) }
+    need_text(p, "taskId")?
+}
+
+priv fn no_task() -> RpcError { RpcError.invalid_params("Task not found") }
+
+priv fn run_task_get(p: std.json.Value, cx: Context) -> str needs { Handler, TaskStore } fails { RpcError, std.json.Bad } {
+    let .Some(v) = TaskStore.get(task_id_of(cx, p)?, cx.principal) else { fail no_task() }
+    result_with("complete", "") { mut o => put_task(mut o, v, true)? }?
+}
+
+priv fn run_task_update(p: std.json.Value, cx: Context) -> str needs { Handler, Hub, TaskStore } fails { RpcError, std.json.Bad } {
+    let id = task_id_of(cx, p)?
+    let answers = need_object(p, "inputResponses")?
+    if !TaskStore.respond(id, cx.principal, answers) { fail no_task() }
+    announce_task(id, cx.principal)
+    empty_result()?
+}
+
+priv fn run_task_cancel(p: std.json.Value, cx: Context) -> str needs { Handler, Hub, TaskStore } fails { RpcError, std.json.Bad } {
+    let id = task_id_of(cx, p)?
+    if !TaskStore.cancel(id, cx.principal) { fail no_task() }
+    announce_task(id, cx.principal)
+    empty_result()?
+}

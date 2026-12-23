@@ -3,19 +3,19 @@ namespace mcp
 priv fn refused(url: str) -> bool needs { Waits } { (try Waits.prepare(http.ClientRequest.get(url))).is_err() }
 
 test "tools cannot fetch from this machine or its network unless allowed" {
-    provide { std.sys.Clock.Test, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Waits.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Empty, Waits.Memory } {
         for url in ["http://example.com/", "https://127.0.0.1/", "https://10.0.0.1/", "https://169.254.169.254/latest", "https://[::1]/", "https://unknown.example/", "nonsense"] {
             assert refused(url)
         }
     }
     let open = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
-    provide { std.sys.Clock.Test, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Waits.With(open) } {
+    provide { std.sys.Clock.Test, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Empty, Waits.With(open) } {
         assert !refused("http://127.0.0.1:1/")
     }
 }
 
 test "a signal is claimed once, and not kept forever" {
-    provide { std.sys.Clock.Test, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Waits.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Empty, Waits.Memory } {
         assert Waits.signal("a", "1") && Waits.signal("a", "2")
         assert Waits.take("a") == .Some("2") && Waits.take("a") is .None
         assert Waits.signal("old", "1")

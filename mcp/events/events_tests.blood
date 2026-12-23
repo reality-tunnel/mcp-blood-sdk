@@ -206,7 +206,7 @@ test "subscriptions are checked before they open" {
 priv fn hook(principal: str, cursor: str) -> NewWebhook {
     NewWebhook {
         interest: Interest { principal: principal.clone(), name: "n", args: std.json.Value.parse("{}") ?? .Null, replay: true },
-        url: "https://hooks.example/a", secret: "whsec_first", cursor: cursor.clone(), ttl_ms: 600_000,
+        url: "https://hooks.example/a", secret: "whsec_first", cursor: cursor.clone(), ttl: std.time.seconds(600),
     }
 }
 
@@ -310,7 +310,7 @@ test "equal arguments are one subscription" {
 }
 
 /// Runs the next queued task, if there is one.
-priv fn run_next() -> bool needs { Handler, Hub, TaskStore, Waits, std.sys.Clock } {
+priv fn run_next() -> bool needs { Handler, Hub, TaskStore, Waits } {
     if move TaskStore.next(0) is .Some(run) {
         let parking = Parking.new()
         run_task(run, Options {}, parking)
@@ -366,7 +366,7 @@ test "a listener hears nothing older than it already has" {
 }
 
 priv fn task_of(who: str) -> NewTask {
-    NewTask { call: Call { id: "1", method: "tools/call", params: .Null, principal: who.clone() }, inputs: .Null, state: .None, ttl_ms: 1_000, poll_ms: 1, most: 2 }
+    NewTask { call: Call { id: "1", method: "tools/call", params: .Null, principal: who.clone() }, inputs: .Null, state: .None, ttl: std.time.seconds(1), poll: std.time.millis(1), most: 2 }
 }
 
 test "one caller cannot take all the room for tasks" {
@@ -396,10 +396,11 @@ priv layer Endless: Webhooks {
     fn rule(_principal: str, _url: str) -> CallbackRule { CallbackRule { trust: .Trust } }
     fn retry(url: str) -> RetryPolicy {
         let most = std.u64.MAX
+        let ever = std.time.Duration { ns: std.i64.MAX }
         match url {
-            "all" => RetryPolicy { attempts: most, first_delay_ms: most, factor: most, window_ms: most },
-            "factor" => RetryPolicy { attempts: most, first_delay_ms: 1_000, factor: 10, window_ms: most },
-            "none" => RetryPolicy { attempts: most, first_delay_ms: 1_000, factor: 0, window_ms: most },
+            "all" => RetryPolicy { attempts: most, first_delay: ever, factor: most, window: ever },
+            "factor" => RetryPolicy { attempts: most, first_delay: std.time.seconds(1), factor: 10, window: ever },
+            "none" => RetryPolicy { attempts: most, first_delay: std.time.seconds(1), factor: 0, window: ever },
             _ => RetryPolicy {},
         }
     }
@@ -414,7 +415,8 @@ test "retry policies of any size neither overflow nor retry too soon" {
     provide { std.sys.Clock.Test, Endless } {
         std.sys.Clock.Test.advance(std.time.seconds(1_000))
         let now = std.sys.Clock.now()
-        assert next_try(failed_try("all", 1)) is .None && next_try(failed_try("all", 40)) is .None
+        // The longest delay there is, once. Then its product is too large.
+        assert next_try(failed_try("all", 1)) == .Some(now + 1_000_000_000_000_000_000) && next_try(failed_try("all", 40)) is .None
         assert next_try(failed_try("factor", 3)) == .Some(now + 100_000 * 1_000_000)
         for n in 1u64..200 { if next_try(failed_try("factor", n)) is .Some(at) { assert at > now } }
         assert next_try(failed_try("none", 5)) == .Some(now)
@@ -427,7 +429,7 @@ test "retry policies of any size neither overflow nor retry too soon" {
 test "a task may be kept for longer than the clock can count" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, TaskStore.Memory } {
         let task = task_of("a")
-        task.ttl_ms = std.u64.MAX
+        task.ttl = std.time.Duration { ns: std.i64.MAX }
         let .Some(v) = TaskStore.create(task) else { fail std.NotFound {} }
         std.sys.Clock.Test.advance(std.time.seconds(1_000_000))
         assert TaskStore.get(v.id, "a") is .Some(_)

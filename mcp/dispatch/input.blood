@@ -66,7 +66,7 @@ priv fn check_ask(cx: Context, need: InputRequired) fails { RpcError } {
 priv fn ask(call: Call, options: Options, cx: Context, need: InputRequired) -> str needs { Handler, std.sys.Clock } fails { RpcError, std.json.Bad } {
     check_ask(cx, need)?
     let sealed: str = if need.state is .Some(s) {
-        seal_state(options.state_key, s, binding_of(call), now_s() + options.state_ttl_s)
+        seal_state(options.state_key, s, binding_of(call), now_s() + span_ms(options.state_ttl) / 1_000)
     } else { "" }
     result_with("input_required", "") { mut o =>
         if !need.requests.is_empty() {

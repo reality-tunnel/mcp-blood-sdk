@@ -66,7 +66,7 @@ test "sign-ins that share a port take turns" {
         let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         let port = std.sys.Net.local_port(l) ?? 0
         std.sys.Net.close_quiet(move l)
-        provide { Browser.With(BrowserOptions { opener: ["true"], timeout_ms: 300 }) } {
+        provide { Browser.With(BrowserOptions { opener: ["true"], timeout: std.time.millis(300) }) } {
             let (a, b) = all { visit_nobody("http://127.0.0.1:$port/cb"), visit_nobody("http://127.0.0.1:$port/cb") }
             assert a.contains("nobody signed in") && b.contains("nobody signed in")
         }

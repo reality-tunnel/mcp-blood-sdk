@@ -6,9 +6,9 @@ pub struct Listen {
     /// How long the server may send nothing at all before the connection counts as lost. A server
     /// with no news should send a comment now and then, and one built with this SDK does so every 15
     /// seconds, so by default four in a row must go missing. The protocol only encourages this: for a
-    /// server that sends no comments, allow more, or `0` to wait forever. Then a connection that
+    /// server that sends no comments, allow more, or `.None` to wait forever. Then a connection that
     /// died without a word is never noticed.
-    pub quiet_ms: u64 = 60_000,
+    pub quiet: Option<std.time.Duration> = .Some(std.time.seconds(60)),
     /// How many attempts to connect again may fail in a row. Each new connection starts with another
     /// `Change.Agreed`, because changes were missed in between.
     pub reconnects: u64 = 0,
@@ -52,7 +52,7 @@ pub fn Client.listen(c: Client, want: mcp.Filter, options: Listen = Listen {}, e
 {
     if !(want.tools || want.prompts || want.resources || want.events || want.uris.len() > 0 || want.tasks.len() > 0) { fail .Invalid("there is nothing to listen for") }
     if want.tasks.len() > 0 { check_tasks_on(c)? }
-    let patience = Patience { quiet_ms: options.quiet_ms, total_ms: 0, first_ms: c.config.quiet_ms }
+    let patience = Patience { quiet_ms: limit_ms(options.quiet), total_ms: 0, first_ms: mcp.span_ms(c.config.quiet) }
     let failed: u64 = 0
     loop {
         let since = std.time.Timer.start()

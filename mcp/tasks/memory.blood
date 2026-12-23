@@ -16,19 +16,57 @@ priv linear struct Entry {
     message: std.sync.Shared<std.sync.Mutex<str>>,
 }
 
-/// Nobody runs a finished task again, so only what it came to is kept.
-priv fn Entry.forget_call(mut e: Entry) {
-    e.call.params = .Null
-    e.call.headers = .None
-    e.answers = []
-    e.keys = []
-    e.state = .None
-    e.size = 0
-}
-
-priv fn Entry.changed(mut e: Entry, at: std.time.Timestamp) {
+/// Every change of state goes through here.
+priv fn Entry.become(mut e: Entry, move state: TaskState, at: std.time.Timestamp) {
+    // Nobody runs a finished task again, so only what it came to is kept.
+    if state.is_final() {
+        e.call.params = .Null
+        e.call.headers = .None
+        e.answers = []
+        e.keys = []
+        e.state = .None
+        e.size = 0
+    }
+    e.view.state = move state
     e.view.updated = at
     e.view.revision += 1
+}
+
+/// Takes the answers to questions that are open. True if that was the last of them.
+priv fn Entry.take_answers(mut e: Entry, given: std.json.Value, at: std.time.Timestamp) -> bool {
+    let .InputRequired(open) = e.view.state.clone() else { return false }
+    let left: Vec<(str, str)> = []
+    for question in open {
+        let .Some(answer) = given.get_view(question.0) else {
+            left.push(question.clone())
+            continue
+        }
+        for k in e.keys.clone() {
+            if k.0 != question.0 { continue }
+            // The newest answer to a question is the one that counts.
+            e.answers.retain { old => old.0 != k.1 }
+            e.answers.push((k.1.clone(), answer.to_owned()))
+        }
+    }
+    let done = left.is_empty()
+    e.become(if done { .Working } else { .InputRequired(left) }, at)
+    done
+}
+
+/// Puts the tool's questions to the client. Asking one again needs a new key on the wire.
+priv fn Entry.ask(mut e: Entry, requests: Vec<(str, str)>, at: std.time.Timestamp) {
+    let open: Vec<(str, str)> = []
+    for r in requests {
+        let wire = r.0.clone()
+        let n: u64 = 1
+        while e.keys.any({ k => k.0 == wire }) {
+            n += 1
+            wire = "${r.0}-$n"
+        }
+        e.keys.push((wire.clone(), r.0.clone()))
+        open.push((wire, r.1.clone()))
+    }
+    e.become(.InputRequired(open), at)
 }
 
 /// Whether there is no room for another `size` bytes of `task`.
@@ -90,7 +128,7 @@ priv fn sweep(mut t: Table, now: u64) {
 
 priv fn view_of(e: Entry) -> TaskView {
     let v = e.view.clone()
-    if v.status is .Working { v.message = std.sync.Shared.with_mutex(e.message, { mut m => m.clone() }) }
+    if v.state is .Working { v.message = std.sync.Shared.with_mutex(e.message, { mut m => m.clone() }) }
     v
 }
 
@@ -114,7 +152,7 @@ pub layer TaskStore.Memory: TaskStore needs { std.sys.Random, std.sys.Clock } {
         let id = std.enc.base64_str(raw, std.enc.Base64.UrlNoPad)
         let now = std.sys.Clock.now()
         let at = std.sys.Clock.wall()
-        let view = TaskView { id: id.clone(), status: .Working, created: at, updated: at, ttl_ms: task.ttl_ms, poll_ms: task.poll_ms, revision: 1 }
+        let view = TaskView { id: id.clone(), state: .Working, created: at, updated: at, ttl: task.ttl, poll: task.poll, revision: 1 }
         let size = task.call.params.encode().len()
         let answers: Vec<(str, std.json.Value)> = []
         if task.inputs is .Object { keys, values } {
@@ -130,7 +168,7 @@ pub layer TaskStore.Memory: TaskStore needs { std.sys.Random, std.sys.Clock } {
                     state: task.state.clone(),
                     keys: [],
                     size,
-                    expires_ns: now + std.num.min(task.ttl_ms, 1_000_000_000_000) * 1_000_000,
+                    expires_ns: now + span_ns(task.ttl),
                     gone: std.sync.Shared.new_atomic<bool>(false),
                     message: std.sync.Shared.new_mutex<str>(""),
                 })
@@ -156,32 +194,7 @@ pub layer TaskStore.Memory: TaskStore needs { std.sys.Random, std.sys.Clock } {
         let (known, ready) = table.with { mut t =>
             sweep(mut t, now)
             let .Some(i) = owned_by(t, id, principal) else { return (false, false) }
-            if !(t.all[i].view.status is .InputRequired) { return (true, false) }
-            let left: Vec<(str, str)> = []
-            let taken: Vec<(str, std.json.Value)> = []
-            for w in t.all[i].view.waiting {
-                if answers.get_view(w.0) is .Some(a) {
-                    for k in t.all[i].keys {
-                        if k.0 == w.0 { taken.push((k.1.clone(), a.to_owned())) }
-                    }
-                } else {
-                    left.push((w.0.clone(), w.1.clone()))
-                }
-            }
-            for a in taken {
-                // The newest answer to a question is the one that counts.
-                let kept: Vec<(str, std.json.Value)> = []
-                for old in t.all[i].answers {
-                    if old.0 != a.0 { kept.push((old.0.clone(), old.1.clone())) }
-                }
-                kept.push((a.0.clone(), a.1.clone()))
-                t.all[i].answers = kept
-            }
-            let done = left.is_empty()
-            t.all[i].view.waiting = left
-            t.all[i].changed(at)
-            if done { t.all[i].view.status = .Working }
-            (true, done)
+            (true, t.all[i].take_answers(answers, at))
         }
         if ready { let _ = queue.send(id.clone()) }
         known
@@ -193,12 +206,9 @@ pub layer TaskStore.Memory: TaskStore needs { std.sys.Random, std.sys.Clock } {
         table.with { mut t =>
             sweep(mut t, now)
             let .Some(i) = owned_by(t, id, principal) else { return false }
-            if !t.all[i].view.status.is_final() {
+            if !t.all[i].view.state.is_final() {
                 std.sync.Shared.with(t.all[i].gone, { g => g.store(true, .Release) })
-                t.all[i].view.status = .Cancelled
-                t.all[i].view.waiting = []
-                t.all[i].changed(at)
-                t.all[i].forget_call()
+                t.all[i].become(.Cancelled, at)
             }
             true
         }
@@ -212,7 +222,7 @@ pub layer TaskStore.Memory: TaskStore needs { std.sys.Random, std.sys.Clock } {
         let .Ok(id) = got else { return .None }
         table.with { mut t =>
             let .Some(i) = index_of(t, id) else { return .None }
-            if !(t.all[i].view.status is .Working) { return .None }
+            if !(t.all[i].view.state is .Working) { return .None }
             .Some(TaskRun {
                 id: id.clone(),
                 call: t.all[i].call.clone(),
@@ -228,37 +238,18 @@ pub layer TaskStore.Memory: TaskStore needs { std.sys.Random, std.sys.Clock } {
         let at = std.sys.Clock.wall()
         table.with { mut t =>
             let .Some(i) = index_of(t, id) else { return .None }
-            if !(t.all[i].view.status is .Working) { return .None }
-            t.all[i].changed(at)
+            if !(t.all[i].view.state is .Working) { return .None }
             match outcome {
-                .Done(json) => {
-                    t.all[i].view.status = .Completed
-                    t.all[i].view.outcome = json.clone()
-                }
+                .Done(json) => t.all[i].become(.Completed(json.clone()), at),
                 .Failed { error, message } => {
-                    t.all[i].view.status = .Failed
-                    t.all[i].view.outcome = error.clone()
                     t.all[i].view.message = message.clone()
+                    t.all[i].become(.Failed(error.clone()), at)
                 }
                 .Waiting { requests, state } => {
-                    let waiting: Vec<(str, str)> = []
-                    for r in requests {
-                        // Asking the same question again needs a new key on the wire.
-                        let wire = r.0.clone()
-                        let n: u64 = 1
-                        while t.all[i].keys.any({ k => k.0 == wire }) {
-                            n += 1
-                            wire = "${r.0}-$n"
-                        }
-                        t.all[i].keys.push((wire.clone(), r.0.clone()))
-                        waiting.push((wire, r.1.clone()))
-                    }
-                    t.all[i].view.status = .InputRequired
-                    t.all[i].view.waiting = waiting
                     t.all[i].state = state.clone()
+                    t.all[i].ask(requests, at)
                 }
             }
-            if t.all[i].view.status.is_final() { t.all[i].forget_call() }
             .Some(t.all[i].call.principal.clone())
         }
     }

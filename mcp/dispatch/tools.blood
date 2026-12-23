@@ -50,8 +50,8 @@ priv fn run_tool(call: Call, options: Options, cx: Context) -> Progress needs { 
             call: call.clone(),
             inputs: cx.inputs.clone(),
             state: cx.state.clone(),
-            ttl_ms: options.task_ttl_ms,
-            poll_ms: options.task_poll_ms,
+            ttl: options.task_ttl,
+            poll: options.task_poll,
             most: options.max_tasks_per_caller,
         })
         let .Some(v) = made else { fail RpcError.internal("Too many tasks") }

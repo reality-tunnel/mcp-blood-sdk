@@ -1,7 +1,7 @@
 /// Event fixtures, and the controls the Events suite uses to provoke what no client can ask for.
 namespace conformance.server
 
-struct Override { url: str, attempts: u64, window_ms: u64, gap_ms: u64 }
+struct Override { url: str, attempts: u64, window: std.time.Duration, gap: std.time.Duration }
 struct Abandoned { url: str, message: str, attempts: u64, reason: str }
 struct Added { name: str, kind: str }
 
@@ -87,7 +87,7 @@ layer SuiteCallbacks: mcp.Webhooks needs { mcp.Webhooks, Fixture } {
     }
     fn retry(url: str) -> mcp.RetryPolicy {
         let .Some(o) = Fixture.retry_for(url) else { return mcp.RetryPolicy {} }
-        mcp.RetryPolicy { attempts: o.attempts, first_delay_ms: o.gap_ms, factor: 1, window_ms: o.window_ms }
+        mcp.RetryPolicy { attempts: o.attempts, first_delay: o.gap, factor: 1, window: o.window }
     }
     fn abandoned(d: mcp.Delivery, _failure: str) {
         let reason: str = if Fixture.retry_for(d.url) is .Some(o) { if d.attempt >= o.attempts { "attempts" } else { "elapsed" } } else { "attempts" }
@@ -191,7 +191,7 @@ fn event_control(what: str, args: std.json.Value) -> mcp.ToolReply needs { mcp.H
             let .Some(g) = mcp.Events.put_webhook(mcp.NewWebhook {
                 interest: mcp.Interest { principal: who, name, args: std.json.Value.parse("{}") ?? .Null, replay: true },
                 url, secret: "whsec_${std.enc.base64_str(b"a secret of some other tenant", std.enc.Base64.Standard)}",
-                cursor: mcp.EventLog.head(), ttl_ms: 600_000,
+                cursor: mcp.EventLog.head(), ttl: std.time.seconds(600),
             }) else { return say("full") }
             return say(g.id)
         }
@@ -219,7 +219,7 @@ fn event_control(what: str, args: std.json.Value) -> mcp.ToolReply needs { mcp.H
         }
         "webhook_retry" => {
             match mcp.text_field(args, "op") ?? "" {
-                "configure" => Fixture.set_retry(Override { url, attempts: number(args, "maxAttempts"), window_ms: number(args, "maxElapsedMs"), gap_ms: number(args, "retryGapMs") }),
+                "configure" => Fixture.set_retry(Override { url, attempts: number(args, "maxAttempts"), window: mcp.span_from_ms(number(args, "maxElapsedMs")), gap: mcp.span_from_ms(number(args, "retryGapMs")) }),
                 "clear" => Fixture.clear_retry(url),
                 _ => {
                     let .Some(a) = Fixture.fate(url, mcp.text_field(args, "webhookId") ?? "") else { return say("{\"state\":\"pending\"}") }

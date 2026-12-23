@@ -1,0 +1,19 @@
+/// `subscriptions/listen`: what a client may hear of, and what it is told at once.
+namespace mcp
+
+priv fn run_listen(call: Call, cx: Context) -> Held needs { Handler, Hub, TaskStore } fails { RpcError } {
+    let wanted = need_object(call.params, "notifications")?
+    let filter = read_filter(wanted, Handler.capabilities())
+    // What is left out of the acknowledgment was not agreed to.
+    let uris = std.mem.take(mut filter.uris)
+    for uri in move uris { if (try Handler.authorize_resource(cx, uri)).is_ok() { filter.uris.push(move uri) } }
+    if Handler.capabilities().tasks && wanted.get_view("taskIds") is .Some(_) {
+        if !has_extension(cx, TASKS_EXTENSION) { fail missing(NEEDS_TASKS) }
+        let ids = texts_in(wanted, "taskIds")
+        for id in move ids { if TaskStore.get(id, cx.principal) is .Some(_) { filter.tasks.push(move id) } }
+    }
+    let key = Hub.subscribe(call.id, filter, std.sync.Sink.share(cx.out))
+    // A task may have moved on between the client's last look and this subscription.
+    for id in filter.tasks { announce_task(id, cx.principal) }
+    .Listening(key)
+}

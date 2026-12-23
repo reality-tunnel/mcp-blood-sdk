@@ -36,7 +36,6 @@ fn tour(c: mcp.client.Client)
 /// Eight threads that call through tokens running out.
 fn crowd(c: mcp.client.Client)
     needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
-    fails { mcp.client.Failure }
 {
     let bad: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     scope {

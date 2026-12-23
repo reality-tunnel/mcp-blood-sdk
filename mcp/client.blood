@@ -22,9 +22,9 @@ pub struct Config {
     /// task's end, however long that takes, and `start_tool` hands the task to you.
     pub tasks: bool = false,
     /// How long the server may stay silent before a request fails.
-    pub quiet_ms: u64 = 60_000,
-    /// The longest a request may take in all. `0` is no limit.
-    pub total_ms: u64 = 600_000,
+    pub quiet: std.time.Duration = std.time.seconds(60),
+    /// The longest a request may take in all, if there is a limit.
+    pub total: Option<std.time.Duration> = .Some(std.time.seconds(600)),
     /// The largest single message accepted.
     pub max_message: u64 = 16_777_216,
 }
@@ -88,9 +88,9 @@ pub struct Client {
     priv config: Config,
     priv next_id: std.sync.Atomic<u64>,
     /// The mirrored arguments of each tool seen so far.
-    priv mirrors: std.sync.Mutex<Map<str, Vec<mcp.Mirror>>>,
+    priv mirrors: std.sync.Mutex<Vec<Mirrored>>,
     /// The mirrored arguments of each event type seen so far.
-    priv event_mirrors: std.sync.Mutex<Map<str, Vec<mcp.Mirror>>>,
+    priv event_mirrors: std.sync.Mutex<Vec<Mirrored>>,
     priv grant: std.sync.Mutex<Option<Grant>>,
     /// The token that `Vault` held at the last look.
     priv vaulted: std.sync.Mutex<str>,
@@ -111,8 +111,8 @@ pub fn Client.new(move config: Config) -> Client {
     let turn: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
     let _ = turn.send(true)
     Client {
-        config: move config, next_id: std.sync.Atomic.new<u64>(1), mirrors: std.sync.Mutex.new(Map.new<str, Vec<mcp.Mirror>>()),
-        event_mirrors: std.sync.Mutex.new(Map.new<str, Vec<mcp.Mirror>>()),
+        config: move config, next_id: std.sync.Atomic.new<u64>(1), mirrors: std.sync.Mutex.new(Vec.new<Mirrored>()),
+        event_mirrors: std.sync.Mutex.new(Vec.new<Mirrored>()),
         grant: std.sync.Mutex.new(Option<Grant>.None), vaulted: std.sync.Mutex.new(""), known: std.sync.Mutex.new(Option<Identity>.None), turn: move turn,
         refused: std.sync.Mutex.new((0, "")), nonces: std.sync.Mutex.new(Map.new<str, str>()), local: false, pipe: pipe_new(),
     }

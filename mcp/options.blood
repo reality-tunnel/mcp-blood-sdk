@@ -4,7 +4,7 @@ namespace mcp
 /// How long clients may reuse lists and resources.
 @derive(Copy)
 pub struct CachePolicy {
-    pub ttl_ms: u64 = 0,
+    pub ttl: std.time.Duration = std.time.millis(0),
     /// Whether caches shared between users may keep the answer.
     pub shared: bool = false,
 }
@@ -16,11 +16,11 @@ pub struct Options {
     /// Signs request state. Give every process of a deployment the same secret; when empty, each
     /// process makes its own, and state does not survive a restart.
     pub state_key: Vec<u8> = [],
-    pub state_ttl_s: u64 = 600,
+    pub state_ttl: std.time.Duration = std.time.seconds(600),
     /// How long a task is kept, from its creation. It is stopped if it still runs by then.
-    pub task_ttl_ms: u64 = 3_600_000,
+    pub task_ttl: std.time.Duration = std.time.seconds(3_600),
     /// How often clients should ask about a task.
-    pub task_poll_ms: u64 = 1_000,
+    pub task_poll: std.time.Duration = std.time.seconds(1),
     /// Tasks a named caller may have at once, finished ones included. Callers without a name share the
     /// room of the whole server, which is 10,000 in `TaskStore.Memory`.
     pub max_tasks_per_caller: u64 = 1_000,
@@ -31,14 +31,14 @@ pub struct Options {
     /// How long a server that is stopping gives the calls it has. After that `Context.cancelled` turns
     /// true for those that run, over HTTP. For those that wait, whatever they wait for fails, and
     /// their handlers run once more to answer.
-    pub drain_ms: u64 = 10_000,
+    pub drain: std.time.Duration = std.time.seconds(10),
     /// How often clients should poll for events.
-    pub event_poll_ms: u64 = 5_000,
+    pub event_poll: std.time.Duration = std.time.seconds(5),
     /// Webhooks sent at once.
     pub webhook_workers: u64 = 4,
     /// How long a webhook lasts unless the client asks for something else, and at most.
-    pub webhook_ttl_ms: u64 = 3_600_000,
-    pub webhook_max_ttl_ms: u64 = 86_400_000,
+    pub webhook_ttl: std.time.Duration = std.time.seconds(3_600),
+    pub webhook_max_ttl: std.time.Duration = std.time.seconds(86_400),
 }
 
 /// Fills in a random `state_key` if there is none.

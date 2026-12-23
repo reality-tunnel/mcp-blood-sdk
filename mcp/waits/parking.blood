@@ -49,7 +49,7 @@ priv linear struct Parked {
     /// The task's id, if this is a run of one.
     task: Option<str>,
     errands: Vec<Errand>,
-    timeout_ms: u64,
+    timeout_ns: u64,
 }
 
 pub fn Parking.new() -> Parking {
@@ -108,8 +108,8 @@ pub fn Parking.cancel(p: Parking, key: u64) {
 }
 
 /// Waits until every call has been answered, for at most `ms`.
-pub fn Parking.drain(p: Parking, ms: u64) needs { std.sys.Clock } {
-    let until = std.sys.Clock.now() + std.num.min(ms, DAY_MS) * MS
+pub fn Parking.drain(p: Parking, most: std.time.Duration) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + std.num.min(span_ns(most), DAY_NS)
     while p.live.with({ mut l => !l.keys.is_empty() }) && std.sys.Clock.now() < until { std.time.sleep(std.time.millis(5)) }
 }
 
@@ -145,18 +145,18 @@ priv fn too_many() -> RpcError { RpcError.internal("The server is stopping, or t
 
 /// Hands a call to the driver. `key` comes from `reserve`.
 priv fn park(p: Parking, key: u64, call: Call, move cx: Context, move w: Wait, task: Option<str>) needs { Waits } {
-    let Wait { on, state, timeout_ms } = move w
+    let Wait { on, state, timeout } = move w
     if state is .Some(s) { cx.state = .Some(s) }
     cx.woken = .None
     let errands: Vec<Errand> = []
     for item in move on {
         errands.push(match move item {
-            .Sleep(ms) => .Sleep(std.num.min(ms, DAY_MS)),
+            .Sleep(d) => .Sleep(std.num.min(span_ns(d), DAY_NS)),
             .Signal(name) => .Signal(name),
             .Fetch(request) => begin_fetch(move request),
         })
     }
-    let c = Parked { key, call: call.clone(), cx: move cx, task: task.clone(), errands: move errands, timeout_ms: std.num.min(timeout_ms, DAY_MS) }
+    let c = Parked { key, call: call.clone(), cx: move cx, task: task.clone(), errands: move errands, timeout_ns: std.num.min(span_ns(timeout), DAY_NS) }
     match move p.inbox.send(.Park(move c)) {
         .Ok(_) => ring(p.driver),
         .Err(.Closed { item }) | .Err(.Full { item }) => drop_order(move item),

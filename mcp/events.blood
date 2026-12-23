@@ -145,7 +145,7 @@ pub struct NewWebhook {
     pub url: str,
     pub secret: str,
     pub cursor: str,
-    pub ttl_ms: u64,
+    pub ttl: std.time.Duration,
     /// `EventType.max_subscriptions`.
     pub limit: u64 = 0,
 }

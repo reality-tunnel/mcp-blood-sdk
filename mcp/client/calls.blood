@@ -32,7 +32,7 @@ pub fn Client.list_tools(c: Client) -> Vec<mcp.Tool>
     fails { Failure }
 {
     let out: Vec<mcp.Tool> = []
-    let seen: Map<str, Vec<mcp.Mirror>> = Map.new()
+    let seen: Vec<Mirrored> = []
     for v in c.list("tools/list", "tools")? {
         let .Some(t) = mcp.read_tool(v) else {
             App.warn("ignored a tool without a name or an input schema")
@@ -49,7 +49,7 @@ pub fn Client.list_tools(c: Client) -> Vec<mcp.Tool>
                 continue
             }
         }
-        let _ = seen.insert(t.name.clone(), mirrors)
+        if !mirrors.is_empty() { seen.push(Mirrored { name: t.name.clone(), mirrors }) }
         out.push(t)
     }
     c.mirrors.with { mut m => m = seen.clone() }
@@ -93,9 +93,20 @@ priv fn call_raw(c: Client, name: str, args: std.json.Value) -> std.json.Value
     }
 }
 
+/// The arguments of one tool or event type that are repeated as headers. Kept in a list, because the
+/// server chooses the names, and could choose some that make a map slow.
+priv struct Mirrored { name: str, mirrors: Vec<mcp.Mirror> }
+
+priv fn mirrored_headers(known: std.sync.Mutex<Vec<Mirrored>>, name: str, args: std.json.Value) -> Vec<(str, str)> fails { Failure } {
+    let mirrors = known.with { mut all =>
+        for m in all { if m.name == name { return m.mirrors.clone() } }
+        []
+    }
+    mcp.mirror_headers(mirrors, args) catch { mcp.BadMirror { reason } => fail .Invalid(reason) }
+}
+
 priv fn Client.headers_for(c: Client, tool: str, args: std.json.Value) -> Vec<(str, str)> fails { Failure } {
-    let all = c.mirrors.with { mut m => m.lookup(tool) } ?? []
-    mcp.mirror_headers(all, args) catch { mcp.BadMirror { reason } => fail .Invalid(reason) }
+    mirrored_headers(c.mirrors, tool, args)?
 }
 
 pub fn Client.list_resources(c: Client) -> Vec<mcp.Resource>

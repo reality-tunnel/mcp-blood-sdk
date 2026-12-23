@@ -12,7 +12,7 @@ pub struct BrowserOptions {
     /// and no shell is involved. Empty is `open` on macOS and `xdg-open` on Linux.
     pub opener: Vec<str> = [],
     /// How long the user has to sign in.
-    pub timeout_ms: u64 = 300_000,
+    pub timeout: std.time.Duration = std.time.seconds(300),
 }
 
 /// The user's default browser. The redirect URI must be `http` on `localhost`, `127.0.0.1` or
@@ -193,11 +193,11 @@ priv fn answer_callers(
     fails { NoVisit }
 {
     let start = std.sys.Clock.now()
-    let limit = options.timeout_ms.saturating_mul(1_000_000)
+    let limit = mcp.span_ns(options.timeout)
     let events: Vec<std.sys.PollEvent> = []
     loop {
         let now = std.sys.Clock.now()
-        if now - start >= limit { fail no_visit("nobody signed in within ${options.timeout_ms / 1000} seconds") }
+        if now - start >= limit { fail no_visit("nobody signed in within ${limit / 1_000_000_000} seconds") }
         let left = limit - (now - start)
         let _ = std.sys.Poll.wait(mut poll, mut events, .Some(std.num.min(left, LOOK_NS))) catch {
             std.sys.IoError { kind, .. } => fail no_visit("cannot wait for the browser: ${kind.message()}"),

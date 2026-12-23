@@ -62,7 +62,7 @@ pub fn serve(move config: Config)
         jobs.close()
         for w in move workers { w.join_ok() }
         mcp.TaskStore.cancel_all()
-        parking.drain(config.options.drain_ms)
+        parking.drain(config.options.drain)
         over.store(true, .Release)
         helpers.join_ok()
         mcp.Hub.close_all()

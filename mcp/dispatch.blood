@@ -92,6 +92,9 @@ priv fn attempt(call: Call, options: Options, cx: Context) -> Progress
     w.finish()
 }
 
+/// The result of a method that has nothing to say.
+priv fn empty_result() -> str needs { Handler } fails { std.json.Bad } { result_with("complete", "") { mut _o => () }? }
+
 priv fn put_result_meta(mut w: std.json.Writer, meta: str) needs { Handler } fails { std.json.Bad } {
     w.key("_meta")
     w.begin_object()
@@ -108,7 +111,7 @@ priv fn put_result_meta(mut w: std.json.Writer, meta: str) needs { Handler } fai
 }
 
 priv fn put_cache(mut o: std.json.Writer, c: CachePolicy) {
-    o.field_u64("ttlMs", c.ttl_ms)
+    o.field_u64("ttlMs", span_ms(c.ttl))
     o.field_str("cacheScope", if c.shared { "public" } else { "private" })
 }
 
@@ -132,125 +135,89 @@ priv fn need_text(params: std.json.Value, key: str) -> str fails { RpcError } {
     fail RpcError.invalid_params("$key must be a string")
 }
 
+/// The object in `key`, which must be there.
+priv fn need_object(params: std.json.Value, key: str) -> view std.json.Value from { params } fails { RpcError } {
+    if params.get_view(key) is .Some(v) { if v.is_object() { return v } }
+    fail RpcError.invalid_params("$key must be an object")
+}
+
 priv fn arguments_of(params: std.json.Value) -> std.json.Value fails { RpcError } {
     let .Some(a) = params.get_view("arguments") else { return std.json.Value.parse("{}") ?? .Null }
     if !a.is_object() { fail RpcError.invalid_params("arguments must be an object") }
     a.to_owned()
 }
 
+/// Every method this server knows. `admit` has already turned away those it does not offer.
 priv fn run(call: Call, options: Options, cx: Context) -> Progress needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, std.sys.Random, std.sys.Clock } fails { RpcError, std.json.Bad } {
     let p: view std.json.Value = call.params
     match call.method {
-        "server/discover" => {
-            let hint = Handler.instructions()
-            .Result(result_with("complete", "") { mut o =>
-                o.field_array("supportedVersions") { mut a => a.str(PROTOCOL_VERSION) }
-                o.field_object("capabilities") { mut c => put_capabilities(mut c, Handler.capabilities()) }
-                opt_str(mut o, "instructions", hint)
-                put_cache(mut o, options.cache)
-            }?)
-        }
+        "server/discover" => .Result(run_discover(options)?),
         "tools/list" => {
             let all = Handler.tools(cx)
-            let (from, to, next) = page_of(p, all.len(), options.page_size)?
-            .Result(result_with("complete", "") { mut o =>
-                o.field_array("tools") { mut a => for i in from..to { put_tool(mut a, all[i])? } }
-                if next is .Some(c) { o.field_str("nextCursor", c) }
-                put_cache(mut o, options.cache)
-            }?)
+            .Result(list_page<std.json.Bad>(p, "tools", all.len(), options, .Some(options.cache)) { mut a, i => put_tool(mut a, all[i])? }?)
         }
         "prompts/list" => {
             let all = Handler.prompts(cx)
-            let (from, to, next) = page_of(p, all.len(), options.page_size)?
-            .Result(result_with("complete", "") { mut o =>
-                o.field_array("prompts") { mut a => for i in from..to { put_prompt(mut a, all[i])? } }
-                if next is .Some(c) { o.field_str("nextCursor", c) }
-                put_cache(mut o, options.cache)
-            }?)
+            .Result(list_page<std.json.Bad>(p, "prompts", all.len(), options, .Some(options.cache)) { mut a, i => put_prompt(mut a, all[i])? }?)
         }
         "resources/list" => {
             let all = Handler.resources(cx)
-            let (from, to, next) = page_of(p, all.len(), options.page_size)?
-            .Result(result_with("complete", "") { mut o =>
-                o.field_array("resources") { mut a => for i in from..to { put_resource(mut a, all[i])? } }
-                if next is .Some(c) { o.field_str("nextCursor", c) }
-                put_cache(mut o, options.cache)
-            }?)
+            .Result(list_page<std.json.Bad>(p, "resources", all.len(), options, .Some(options.cache)) { mut a, i => put_resource(mut a, all[i])? }?)
         }
         "resources/templates/list" => {
             let all = Handler.resource_templates(cx)
-            let (from, to, next) = page_of(p, all.len(), options.page_size)?
-            .Result(result_with("complete", "") { mut o =>
-                o.field_array("resourceTemplates") { mut a => for i in from..to { put_template(mut a, all[i])? } }
-                if next is .Some(c) { o.field_str("nextCursor", c) }
-                put_cache(mut o, options.cache)
-            }?)
+            .Result(list_page<std.json.Bad>(p, "resourceTemplates", all.len(), options, .Some(options.cache)) { mut a, i => put_template(mut a, all[i])? }?)
+        }
+        "events/list" => {
+            let all = Handler.events(cx.principal)
+            .Result(list_page<std.json.Bad>(p, "events", all.len(), options, .None) { mut a, i => put_event_type(mut a, all[i])? }?)
         }
         "tools/call" => run_tool(call, options, cx)?,
         "prompts/get" => run_prompt(call, options, cx)?,
         "resources/read" => run_read(call, options, cx)?,
         "completion/complete" => .Result(run_complete(p)?),
-        "events/list" => {
-            let all = Handler.events(cx.principal)
-            let (from, to, next) = page_of(p, all.len(), options.page_size)?
-            .Result(result_with("complete", "") { mut o =>
-                o.field_array("events") { mut a => for i in from..to { put_event_type(mut a, all[i])? } }
-                if next is .Some(c) { o.field_str("nextCursor", c) }
-            }?)
-        }
         "events/poll" => .Result(run_poll(call, options, cx)?),
         "events/stream" => .Open(run_stream(call, cx)?),
         "events/subscribe" => .Result(run_subscribe(call, options, cx)?),
         "events/unsubscribe" => .Result(run_unsubscribe(call, cx)?),
-        "tasks/get" => {
-            let .Some(v) = TaskStore.get(task_id_of(cx, p)?, cx.principal) else { fail no_task() }
-            .Result(result_with("complete", "") { mut o => put_task(mut o, v, true)? }?)
-        }
-        "tasks/update" => {
-            let id = task_id_of(cx, p)?
-            let .Some(answers) = p.get_view("inputResponses") else { fail RpcError.invalid_params("inputResponses must be an object") }
-            if !answers.is_object() { fail RpcError.invalid_params("inputResponses must be an object") }
-            if !TaskStore.respond(id, cx.principal, answers) { fail no_task() }
-            announce_task(id, cx.principal)
-            .Result(result_with("complete", "") { mut _o => () }?)
-        }
-        "tasks/cancel" => {
-            let id = task_id_of(cx, p)?
-            if !TaskStore.cancel(id, cx.principal) { fail no_task() }
-            announce_task(id, cx.principal)
-            .Result(result_with("complete", "") { mut _o => () }?)
-        }
-        "subscriptions/listen" => {
-            let .Some(wanted) = p.get_view("notifications") else {
-                fail RpcError.invalid_params("notifications must be an object")
-            }
-            if !wanted.is_object() { fail RpcError.invalid_params("notifications must be an object") }
-            let filter = read_filter(wanted, Handler.capabilities())
-            // What is left out of the acknowledgment was not agreed to.
-            let allowed: Vec<str> = []
-            for uri in filter.uris { if (try Handler.authorize_resource(cx, uri)).is_ok() { allowed.push(uri.clone()) } }
-            filter.uris = allowed
-            if Handler.capabilities().tasks && wanted.get_view("taskIds") is .Some(_) {
-                if !has_extension(cx, TASKS_EXTENSION) { fail missing(NEEDS_TASKS) }
-                for id in texts_in(wanted, "taskIds") {
-                    if TaskStore.get(id, cx.principal) is .Some(_) { filter.tasks.push(id.clone()) }
-                }
-            }
-            let key = Hub.subscribe(call.id, filter, std.sync.Sink.share(cx.out))
-            // A task may have moved on between the client's last look and this subscription.
-            for id in filter.tasks { announce_task(id, cx.principal) }
-            .Open(.Listening(key))
-        }
+        "tasks/get" => .Result(run_task_get(p, cx)?),
+        "tasks/update" => .Result(run_task_update(p, cx)?),
+        "tasks/cancel" => .Result(run_task_cancel(p, cx)?),
+        "subscriptions/listen" => .Open(run_listen(call, cx)?),
         _ => fail RpcError { code: METHOD_NOT_FOUND, message: "Method not found" },
     }
 }
 
-priv fn task_id_of(cx: Context, p: std.json.Value) -> str fails { RpcError } {
-    if !has_extension(cx, TASKS_EXTENSION) { fail missing(NEEDS_TASKS) }
-    need_text(p, "taskId")?
+priv fn run_discover(options: Options) -> str needs { Handler } fails { std.json.Bad } {
+    let hint = Handler.instructions()
+    result_with("complete", "") { mut o =>
+        o.field_array("supportedVersions") { mut a => a.str(PROTOCOL_VERSION) }
+        o.field_object("capabilities") { mut c => put_capabilities(mut c, Handler.capabilities()) }
+        opt_str(mut o, "instructions", hint)
+        put_cache(mut o, options.cache)
+    }?
 }
 
-priv fn no_task() -> RpcError { RpcError.invalid_params("Task not found") }
+/// One page of the list `key`, which has `total` entries. `put` writes the entry at an index.
+@inline priv fn list_page<E>(params: std.json.Value, key: str, total: u64, options: Options, cache: Option<CachePolicy>, put: (mut std.json.Writer, u64) -> () fails E) -> str
+    needs { Handler }
+    fails { RpcError, std.json.Bad, E }
+{
+    let (from, to, next) = page_of(params, total, options.page_size)?
+    // By hand, because `put` can fail and may then not be called from another closure.
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("resultType", "complete")
+    w.key(key)
+    w.begin_array()
+    for i in from..to { put(mut w, i)? }
+    w.end_array()
+    if next is .Some(c) { w.field_str("nextCursor", c) }
+    if cache is .Some(policy) { put_cache(mut w, policy) }
+    put_result_meta(mut w, "")?
+    w.end_object()
+    w.finish()
+}
 
 priv fn run_complete(p: std.json.Value) -> str needs { Handler } fails { RpcError, std.json.Bad } {
     let .Some(target) = p.get_view("ref") else { fail RpcError.invalid_params("ref must be an object") }

@@ -24,10 +24,10 @@ pub struct Config {
     pub max_requests: u64 = 0,
     pub max_body: u64 = 4_194_304,
     /// How long a connection may sit between requests, and how long one may take to arrive.
-    pub idle_ms: u64 = 60_000,
-    pub write_ms: u64 = 30_000,
+    pub idle_timeout: std.time.Duration = std.time.seconds(60),
+    pub write_timeout: std.time.Duration = std.time.seconds(30),
     /// How often a quiet stream sends a comment, so that proxies keep it open.
-    pub keep_alive_ms: u64 = 15_000,
+    pub keep_alive: std.time.Duration = std.time.seconds(15),
     pub options: mcp.Options = mcp.Options {},
 }
 
@@ -208,9 +208,9 @@ priv fn serve_until(move s: Server, move stop: Stop)
         mcp.Hub.close_all()
         mcp.Events.close_all()
         shop.ready.close()
-        see_off(shop, config.options.drain_ms)
+        see_off(shop, config.options.drain)
         for w in move workers { join_worker(move w) }
-        shop.parking.drain(config.options.drain_ms)
+        shop.parking.drain(config.options.drain)
         over.store(true, .Release)
         helpers.join_ok()
         shop.closing.store(true, .Release)

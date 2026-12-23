@@ -61,7 +61,7 @@ priv fn start_of(p: std.json.Value, replay: bool) -> (str, bool) needs { EventLo
     let from = at.cursor.clone()
     if max_age is .Some(age) {
         let now = std.sys.Clock.wall()
-        let limit = std.time.millis(std.num.min(age, 1_000_000_000_000).to_i64())
+        let limit = span_from_ms(age)
         loop {
             let page = EventLog.read(from, 200)
             for item in page.items {
@@ -127,7 +127,7 @@ priv fn run_poll(call: Call, options: Options, cx: Context) -> str needs { Handl
         put_cursor(mut o, cursor, i.replay)
         o.field_bool("truncated", lost)
         o.field_bool("hasMore", more)
-        o.field_u64("nextPollMs", options.event_poll_ms)
+        o.field_u64("nextPollMs", span_ms(options.event_poll))
     }?
 }
 
@@ -179,10 +179,11 @@ priv fn run_subscribe(call: Call, options: Options, cx: Context) -> str
     let (cursor, lost) = start_of(call.params, i.replay)?
     if Events.find_webhook(cx.principal, url, i.name, i.args) is .None { check_quota(t, i.principal)? }
     let id = webhook_id(cx.principal, url, i.name, i.args)
-    verify_callback(i, url, secret, id, host, rule)?
     // An explicit null asks for no expiry, which a server without durable storage cannot promise.
-    let ttl = std.num.clamp(millis_in(call.params, "ttlMs")? ?? options.webhook_ttl_ms, MIN_TTL_MS, options.webhook_max_ttl_ms)
-    let .Some(g) = Events.put_webhook(NewWebhook { interest: i.clone(), url, secret, cursor, ttl_ms: ttl, limit: t.max_subscriptions }) else { fail quota_error(t) }
+    let ttl = std.num.clamp(millis_in(call.params, "ttlMs")? ?? span_ms(options.webhook_ttl), MIN_TTL_MS, std.num.max(span_ms(options.webhook_max_ttl), MIN_TTL_MS))
+    let new = NewWebhook { interest: i.clone(), url, secret, cursor, ttl: span_from_ms(ttl), limit: t.max_subscriptions }
+    verify_callback(new, id, host, rule)?
+    let .Some(g) = Events.put_webhook(new) else { fail quota_error(t) }
     let fresh = g.status.is_empty()
     result_with("complete", "") { mut o =>
         o.field_str("id", g.id)
@@ -205,5 +206,5 @@ priv fn run_unsubscribe(call: Call, cx: Context) -> str needs { Handler, Events 
     let url = need_text(d, "url")?
     let gone = if Events.find_webhook(cx.principal, url, name, args) is .Some(id) { Events.drop_webhook(id) } else { false }
     if !gone { fail RpcError { code: NOT_FOUND, message: "No such subscription", data: "{\"kind\":\"subscription\"}" } }
-    result_with("complete", "") { mut _o => () }?
+    empty_result()?
 }

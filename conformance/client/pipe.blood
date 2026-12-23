@@ -90,7 +90,7 @@ fn local_one(c: mcp.client.Client, line: str)
             }
         }
         "listen" => {
-            let end = try c.listen(mcp.Filter { tools: true }, mcp.client.Listen { quiet_ms: 0 }) { change =>
+            let end = try c.listen(mcp.Filter { tools: true }, mcp.client.Listen { quiet: .None }) { change =>
                 match change {
                     .Agreed(_) => say("$name change agreed"),
                     .Tools => say("$name change tools"),

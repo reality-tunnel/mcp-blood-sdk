@@ -1,0 +1,9 @@
+namespace mcp
+
+test "spans of any length can be added to a clock" {
+    for d in [std.time.Duration { ns: std.i64.MAX }, span_from_ms(std.u64.MAX)] {
+        assert span_ns(d) == 1_000_000_000_000_000_000 && span_ms(d) == 1_000_000_000_000
+    }
+    assert span_ns(std.time.millis(-5)) == 0 && span_ms(std.time.millis(-5)) == 0
+    assert span_ms(std.time.seconds(2)) == 2_000 && span_ns(span_from_ms(3)) == 3_000_000
+}

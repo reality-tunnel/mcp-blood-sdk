@@ -18,34 +18,39 @@ pub enum TaskSupport {
     Required,
 }
 
-@derive(Copy, Eq)
-pub enum TaskStatus { Working, InputRequired, Completed, Failed, Cancelled }
+pub enum TaskState {
+    Working,
+    /// It waits for answers to these: key, and raw JSON.
+    InputRequired(Vec<(str, str)>),
+    /// The raw JSON result.
+    Completed(str),
+    /// The raw JSON-RPC error object.
+    Failed(str),
+    Cancelled,
+}
 
-pub fn TaskStatus.text(s: TaskStatus) -> str {
+/// The state as the protocol names it.
+pub fn TaskState.name(s: TaskState) -> str {
     match s {
         .Working => "working",
-        .InputRequired => "input_required",
-        .Completed => "completed",
-        .Failed => "failed",
+        .InputRequired(_) => "input_required",
+        .Completed(_) => "completed",
+        .Failed(_) => "failed",
         .Cancelled => "cancelled",
     }
 }
 
-pub fn TaskStatus.is_final(s: TaskStatus) -> bool { s is .Completed | .Failed | .Cancelled }
+pub fn TaskState.is_final(s: TaskState) -> bool { s is .Completed(_) | .Failed(_) | .Cancelled }
 
 /// A task at one moment.
 pub struct TaskView {
     pub id: str,
-    pub status: TaskStatus,
+    pub state: TaskState,
     pub message: str = "",
     pub created: std.time.Timestamp,
     pub updated: std.time.Timestamp,
-    pub ttl_ms: u64,
-    pub poll_ms: u64,
-    /// Input requests that are still unanswered: key, and raw JSON.
-    pub waiting: Vec<(str, str)> = [],
-    /// The raw JSON result of a completed task, or error of a failed one.
-    pub outcome: str = "",
+    pub ttl: std.time.Duration,
+    pub poll: std.time.Duration,
     /// Counts the task's changes from 1, so that listeners are never told of an older state after a
     /// newer one. With 0 they hear everything in the order it is announced.
     pub revision: u64 = 0,
@@ -82,8 +87,8 @@ pub struct NewTask {
     pub call: Call,
     pub inputs: std.json.Value,
     pub state: Option<str>,
-    pub ttl_ms: u64,
-    pub poll_ms: u64,
+    pub ttl: std.time.Duration,
+    pub poll: std.time.Duration,
     /// How many tasks a named caller may have at once, finished ones included.
     pub most: u64 = 1_000,
 }
@@ -107,18 +112,18 @@ pub shareable service TaskStore {
 /// The task's fields, and its result, error or open questions when `detailed`.
 priv fn put_task(mut o: std.json.Writer, v: TaskView, detailed: bool) fails { std.json.Bad } {
     o.field_str("taskId", v.id)
-    o.field_str("status", v.status.text())
+    o.field_str("status", v.state.name())
     opt_str(mut o, "statusMessage", v.message)
     o.field_str("createdAt", std.time.format_rfc3339(v.created))
     o.field_str("lastUpdatedAt", std.time.format_rfc3339(v.updated))
-    o.field_u64("ttlMs", v.ttl_ms)
-    o.field_u64("pollIntervalMs", v.poll_ms)
+    o.field_u64("ttlMs", span_ms(v.ttl))
+    o.field_u64("pollIntervalMs", span_ms(v.poll))
     if !detailed { return }
-    match v.status {
-        .Completed => o.field_raw("result", v.outcome)?,
-        .Failed => o.field_raw("error", v.outcome)?,
-        .InputRequired => o.field_object("inputRequests") { mut w => for r in v.waiting { w.field_raw(r.0, r.1)? } },
-        _ => (),
+    match v.state {
+        .Completed(result) => o.field_raw("result", result)?,
+        .Failed(error) => o.field_raw("error", error)?,
+        .InputRequired(open) => o.field_object("inputRequests") { mut w => for r in open { w.field_raw(r.0, r.1)? } },
+        .Working | .Cancelled => (),
     }
 }
 

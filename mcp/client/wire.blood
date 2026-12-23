@@ -41,13 +41,16 @@ priv struct Patience {
     first_ms: u64 = 0,
 }
 
+/// A limit in milliseconds. `0` is none, so the shortest limit is 1.
+priv fn limit_ms(d: Option<std.time.Duration>) -> u64 { if d is .Some(limit) { std.num.max(mcp.span_ms(limit), 1) } else { 0 } }
+
 /// Sends a request, signing in and correcting the version as needed. `each` gets every notification
 /// that comes before the result, and ends the request by returning false; then there is no result.
 priv fn follow(c: Client, method: str, params: str, headers: Vec<(str, str)>, each: |str, std.json.Value| -> bool) -> Option<std.json.Value>
     needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
     fails { Failure }
 {
-    let usual = Patience { quiet_ms: c.config.quiet_ms, total_ms: c.config.total_ms }
+    let usual = Patience { quiet_ms: mcp.span_ms(c.config.quiet), total_ms: limit_ms(c.config.total) }
     follow_for(c, method, params, headers, usual) { _id, name, v => each(name, v) }?
 }
 
@@ -143,7 +146,7 @@ priv fn Client.post(c: Client, method: str, params: str, headers: Vec<(str, str)
     if c.local { return post_local(c, method, params, patience, each)? }
     let id = "${c.next_id.fetch_add(1, .Relaxed)}"
     let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":${with_meta(c, id, method, params)}}"
-    let limits = http.ClientTimeout { headers_ms: c.config.quiet_ms, idle_ms: patience.quiet_ms, total_ms: patience.total_ms }
+    let limits = http.ClientTimeout { headers_ms: mcp.span_ms(c.config.quiet), idle_ms: patience.quiet_ms, total_ms: patience.total_ms }
     let req = http.ClientRequest.post(c.config.url).with_json_body(body).with_timeout(limits)
     req = add_header(move req, "Accept", "application/json, text/event-stream")?
     req = add_header(move req, "MCP-Protocol-Version", mcp.PROTOCOL_VERSION)?
@@ -227,7 +230,7 @@ priv fn read_all(mut body: http.BodyHandle, most: u64) -> Vec<u8> needs { http.C
 
 /// Reads server-sent events until the answer to `id`. Hands everything before it to `each`.
 priv fn Client.read_stream(c: Client, mut body: http.BodyHandle, id: str, first_ms: u64, each: |str, str, std.json.Value| -> bool) -> Reply
-    needs { http.Client, App, std.sys.Clock }
+    needs { http.Client, std.sys.Clock }
     fails { Failure }
 {
     let events = Events {}

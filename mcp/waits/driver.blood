@@ -33,7 +33,7 @@ priv struct Lot {
     /// The place in `spots` of each key.
     places: Map<u64, u64>,
     /// The call and errand waiting for each signal.
-    names: Map<str, (u64, u64)>,
+    names: std.SecureMap<str, (u64, u64)>,
     /// By the slot `core` gave them.
     flights: Vec<Option<Flight>>,
 }
@@ -45,7 +45,7 @@ priv fn drive_waits(options: Options, p: Parking, stop: std.sync.Atomic<bool>)
     let core = http.ClientReactorCore.open(Waits.fetch_config()) catch { std.sys.IoError { .. } => return refuse_waits(p, stop) }
     let lot = Lot {
         core: move core, heap: std.sys.TimerHeap.new(), spots: Vec.new_linear<Option<Spot>>(), free: [],
-        places: Map.new(), names: Map.new(), flights: Vec.new_linear<Option<Flight>>(),
+        places: Map.new(), names: by_name(), flights: Vec.new_linear<Option<Flight>>(),
     }
     match move (try lot.core.waker(std.sys.WAKE_TOKEN)) {
         .Ok(w) => {
@@ -134,19 +134,19 @@ priv fn take_orders(p: Parking, mut lot: Lot, now: u64) needs { Waits, std.sys.N
 priv fn settle_in(p: Parking, mut lot: Lot, move c: Parked, now: u64) needs { Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let key = c.key
     let errands = std.mem.replace(mut c.errands, Vec.new())
-    let spot = Spot { found: [], left: errands.len(), sleeps: [], names: [], flights: [], deadline: now + c.timeout_ms * MS, parked: move c }
+    let spot = Spot { found: [], left: errands.len(), sleeps: [], names: [], flights: [], deadline: now + c.timeout_ns, parked: move c }
     let i: u64 = 0
     for e in move errands {
         let found: Option<Woken> = .None
         match move e {
-            .Sleep(ms) => spot.sleeps.push((i, now + ms * MS)),
+            .Sleep(ns) => spot.sleeps.push((i, now + ns)),
             .Over(w) => found = .Some(w),
             .Signal(name) => {
                 drop_if_gone(p, mut lot, name)
                 if Waits.take(name) is .Some(v) { found = .Some(.Signaled(v)) } else if lot.names.contains(name) {
                     found = .Some(.Failed("Another call is waiting for this signal"))
                 } else {
-                    let _ = lot.names.insert(name.clone(), (key, i))
+                    lot.names.insert(name.clone(), (key, i))
                     spot.names.push(name)
                 }
             }
@@ -211,7 +211,7 @@ priv fn vacate(mut lot: Lot, at: u64) -> Option<Spot> needs { std.sys.Net, std.s
             let _ = lot.places.remove(key)
             for n in s.names {
                 // Once this call had its signal, another may have begun to wait for the next one.
-                let mine = if lot.names.lookup(n) is .Some(who) { who.0 == key } else { false }
+                let mine = if lot.names.get_cloned(n) is .Some(who) { who.0 == key } else { false }
                 if mine { let _ = lot.names.remove(n) }
             }
             for i in s.flights {
@@ -265,13 +265,13 @@ priv fn end_errand(p: Parking, mut lot: Lot, key: u64, errand: u64, move how: Wo
 /// Lets go of the call that waits for signal `name` if it was cancelled, so that it does not keep the
 /// signal from the next one.
 priv fn drop_if_gone(p: Parking, mut lot: Lot, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let .Some(who) = lot.names.lookup(name) else { return }
+    let .Some(who) = lot.names.get_cloned(name) else { return }
     if lot.places.lookup(who.0) is .Some(at) { look_at(p, mut lot, at, false) }
 }
 
 priv fn take_name(p: Parking, mut lot: Lot, name: str) needs { Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     drop_if_gone(p, mut lot, name)
-    let .Some(who) = lot.names.lookup(name) else { return }
+    let .Some(who) = lot.names.get_cloned(name) else { return }
     // Another transport may have been quicker.
     let .Some(value) = Waits.take(name) else { return }
     let _ = lot.names.remove(name)

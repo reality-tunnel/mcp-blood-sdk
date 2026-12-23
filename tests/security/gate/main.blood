@@ -65,7 +65,7 @@ layer Gate: mcp.Handler needs { mcp.Hub, mcp.Events, std.sys.Clock } {
                         if v.at_view(i) is .Some(u) { on.push(.Fetch(http.ClientRequest.get(u.as_str() ?? ""))) }
                     }
                 }
-                .Wait(mcp.Wait { on, timeout_ms: 5_000 })
+                .Wait(mcp.Wait { on, timeout: std.time.seconds(5) })
             }
             "touch" => {
                 mcp.Hub.publish(.ResourceUpdated("private:///${cx.principal}"))

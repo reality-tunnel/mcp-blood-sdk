@@ -1,0 +1,16 @@
+/// Durations at the edges: settings and clocks have nanoseconds, and the protocol has milliseconds.
+///
+/// All three keep within about 30 years, and a negative span is none. So a result can be added to a
+/// clock reading or multiplied by a small number, whatever a setting or a server said.
+namespace mcp
+
+priv const LONGEST_MS: u64 = 1_000_000_000_000
+
+/// `d` in whole milliseconds, as the protocol has it.
+pub fn span_ms(d: std.time.Duration) -> u64 { std.num.min(std.num.max(d.ns, 0).to_u64() / 1_000_000, LONGEST_MS) }
+
+/// `d` in nanoseconds, to add to `std.sys.Clock.now()`.
+pub fn span_ns(d: std.time.Duration) -> u64 { std.num.min(std.num.max(d.ns, 0).to_u64(), LONGEST_MS * 1_000_000) }
+
+/// `ms` milliseconds, which may come from anywhere.
+pub fn span_from_ms(ms: u64) -> std.time.Duration { std.time.millis(std.num.min(ms, LONGEST_MS).to_i64()) }

@@ -58,14 +58,14 @@ priv fn pull(mut c: Conn) -> bool needs { std.sys.Net } fails { std.sys.IoError 
 }
 
 /// Writes all of `bytes`, waiting for a slow client.
-priv fn push(fd: std.os.Fd, bytes: std.bytes.Bytes, from: u64, config: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+priv fn push(fd: std.os.Fd, bytes: std.bytes.Bytes, from: u64, config: Config) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let sent = from
     while sent < bytes.len() {
         let n = std.sys.Net.send_from(fd, bytes, sent) catch {
             std.sys.IoError { kind, .. } => if kind is .WouldBlock { 0 } else { fail lost() },
         }
         sent += n
-        if n == 0 { wait_writable(fd, config.write_ms * MS)? }
+        if n == 0 { wait_writable(fd, mcp.span_ns(config.write_timeout))? }
     }
 }
 

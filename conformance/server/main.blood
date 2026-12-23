@@ -32,8 +32,13 @@ fn tool(name: str, description: str) -> mcp.Tool {
     mcp.Tool { name: name.clone(), description: description.clone() }
 }
 
-fn form(key: str, message: str, field: str, kind: str) -> mcp.InputRequest {
-    let schema = "{\"type\":\"object\",\"properties\":{\"$field\":{\"type\":\"$kind\"}},\"required\":[\"$field\"]}"
+/// Asks for one line of text.
+fn form(key: str, message: str, field: str) -> mcp.InputRequest { ask_for(key, message, "\"$field\":{\"type\":\"string\"}", field) }
+
+fn yes_or_no(key: str, message: str, field: str) -> mcp.InputRequest { ask_for(key, message, "\"$field\":{\"type\":\"boolean\"}", field) }
+
+fn ask_for(key: str, message: str, property: str, field: str) -> mcp.InputRequest {
+    let schema = "{\"type\":\"object\",\"properties\":{$property},\"required\":[\"$field\"]}"
     mcp.InputRequest { key: key.clone(), kind: .Form { message: message.clone(), schema } }
 }
 
@@ -132,7 +137,7 @@ layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Wai
 
     fn before_task(cx: mcp.Context, name: str, _args: std.json.Value) -> Option<mcp.InputRequired> fails { mcp.RpcError } {
         if name != "test_tool_with_task" || cx.accepted("user_name") is .Some(_) { return .None }
-        .Some(mcp.InputRequired { requests: [form("user_name", "What is your name?", "name", "string")] })
+        .Some(mcp.InputRequired { requests: [form("user_name", "What is your name?", "name")] })
     }
 
     fn events(_principal: str) -> Vec<mcp.EventType> { all_events() }
@@ -165,14 +170,14 @@ layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Wai
             "protocol_error_job" => fail mcp.RpcError.internal("The job crashed"),
             "confirm_delete" => {
                 if cx.accepted("confirm") is .Some(_) { return say("Deleted ${mcp.text_field(args, "filename") ?? ""}") }
-                ask([form("confirm", "Really delete it?", "confirm", "boolean")])
+                ask([yes_or_no("confirm", "Really delete it?", "confirm")])
             }
             "multi_input" => {
                 if cx.accepted("first") is .Some(_) && cx.accepted("second") is .Some(_) { return say("Both answered") }
-                ask([form("first", "First?", "name", "string"), form("second", "Second?", "name", "string")])
+                ask([form("first", "First?", "name"), form("second", "Second?", "name")])
             }
             "test_tool_with_task" => {
-                let .Some(who) = cx.accepted("user_name") else { return ask([form("user_name", "What is your name?", "name", "string")]) }
+                let .Some(who) = cx.accepted("user_name") else { return ask([form("user_name", "What is your name?", "name")]) }
                 say("Hello, ${mcp.text_field(who, "name") ?? ""}!")
             }
             "test_simple_text" => say("This is a simple text response for testing."),
@@ -215,7 +220,7 @@ layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Wai
             "test_streaming_elicitation" => {
                 if cx.accepted("answer") is .Some(_) { return say("Thank you") }
                 cx.progress(0.0)
-                ask([form("answer", "Please answer", "answer", "string")])
+                ask([form("answer", "Please answer", "answer")])
             }
             "test_wait_for_cancel" => {
                 for _i in 0u64..200 {
@@ -237,7 +242,7 @@ layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Wai
             }
             "test_input_required_result_elicitation" => {
                 if cx.accepted("user_name") is .Some(form_data) { return say("Hello, ${mcp.text_field(form_data, "name") ?? "stranger"}!") }
-                ask([form("user_name", "What is your name?", "name", "string")])
+                ask([form("user_name", "What is your name?", "name")])
             }
             "test_input_required_result_sampling" => {
                 if cx.input("capital_question") is .Some(answer) { return say("The model said: ${answer.encode()}") }
@@ -251,13 +256,13 @@ layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Wai
                 if cx.accepted("confirm") is .Some(_) {
                     if cx.state == .Some("awaiting-confirmation") { return say("state-ok") }
                 }
-                ask_with([form("confirm", "Please confirm", "ok", "boolean")], "awaiting-confirmation")
+                ask_with([yes_or_no("confirm", "Please confirm", "ok")], "awaiting-confirmation")
             }
             "test_input_required_result_multiple_inputs" => {
                 let ready = cx.accepted("user_name") is .Some(_) && cx.input("greeting") is .Some(_) && cx.input("client_roots") is .Some(_)
                 if ready { return say("Received every input") }
                 let wanted: Vec<mcp.InputRequest> = [
-                    form("user_name", "What is your name?", "name", "string"),
+                    form("user_name", "What is your name?", "name"),
                     sampling("greeting", "Generate a greeting", 50),
                     roots("client_roots"),
                 ]
@@ -271,14 +276,14 @@ layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Wai
                 if state == "start" {
                     if cx.accepted("step1") is .Some(answer) {
                         let who = mcp.text_field(answer, "name") ?? "Someone"
-                        return ask_with([form("step2", "Step 2: What is your favorite color?", "color", "string")], "name=$who")
+                        return ask_with([form("step2", "Step 2: What is your favorite color?", "color")], "name=$who")
                     }
                 }
-                ask_with([form("step1", "Step 1: What is your name?", "name", "string")], "start")
+                ask_with([form("step1", "Step 1: What is your name?", "name")], "start")
             }
             "test_input_required_result_capabilities" => {
                 let wanted: Vec<mcp.InputRequest> = []
-                if cx.client_supports("elicitation") { wanted.push(form("name", "What is your name?", "name", "string")) }
+                if cx.client_supports("elicitation") { wanted.push(form("name", "What is your name?", "name")) }
                 if cx.client_supports("sampling") { wanted.push(sampling("greeting", "Generate a greeting", 50)) }
                 if wanted.is_empty() { return say("The client supports no input requests") }
                 ask(move wanted)
@@ -302,7 +307,7 @@ layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Wai
     }
 
     fn read_resource(cx: mcp.Context, uri: str) -> mcp.ReadReply fails { mcp.RpcError } {
-        if uri == "test://waited" && cx.woken() is .None { return .Wait(mcp.Wait { on: [.Sleep(50)] }) }
+        if uri == "test://waited" && cx.woken() is .None { return .Wait(mcp.Wait { on: [.Sleep(std.time.millis(50))] }) }
         let (mime_type, body): (str, mcp.Body) = match uri {
             "test://static-text" => ("text/plain", .Text("This is the content of the static text resource.")),
             "test://static-binary" => ("image/png", .Blob(png())),
@@ -364,7 +369,7 @@ layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Wai
             ],
             "test_input_required_result_prompt" => {
                 let .Some(answer) = cx.accepted("user_context") else {
-                    return .NeedInput(mcp.InputRequired { requests: [form("user_context", "What context should the prompt use?", "context", "string")] })
+                    return .NeedInput(mcp.InputRequired { requests: [form("user_context", "What context should the prompt use?", "context")] })
                 }
                 [message(mcp.Content.text("Context: ${mcp.text_field(answer, "context") ?? ""}"))]
             }
@@ -412,7 +417,7 @@ fn serve_as(first: str) -> u8
         std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
     }
 {
-    let options = mcp.Options { event_poll_ms: 1_000, webhook_workers: 16, drain_ms: 2_000, task_ttl_ms: std.num.parse_u64(std.os.env("MCP_TASK_TTL_MS") ?? "") ?? 3_600_000 }
+    let options = mcp.Options { event_poll: std.time.seconds(1), webhook_workers: 16, drain: std.time.seconds(2), task_ttl: mcp.span_from_ms(std.num.parse_u64(std.os.env("MCP_TASK_TTL_MS") ?? "") ?? 3_600_000) }
     try {
         if first == "--stdio" {
             mcp.stdio.serve(mcp.stdio.Config { options })?

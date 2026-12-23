@@ -14,14 +14,21 @@ priv fn close_watcher(move w: Watcher) {
 }
 
 priv struct Signals {
-    unclaimed: Map<str, (str, u64)>,
+    unclaimed: std.SecureMap<str, (str, u64)>,
     swept_ns: u64,
     tickets: u64,
     watchers: Vec<Watcher>,
 }
 
-priv fn new_signals() -> std.sync.Mutex<Signals> {
-    std.sync.Mutex.new(Signals { unclaimed: Map.new(), swept_ns: 0, tickets: 0, watchers: Vec.new_linear<Watcher>() })
+priv fn new_signals() -> std.sync.Mutex<Signals> needs { std.sys.Random } {
+    std.sync.Mutex.new(Signals { unclaimed: by_name(), swept_ns: 0, tickets: 0, watchers: Vec.new_linear<Watcher>() })
+}
+
+/// A map that is keyed by signal names. A tool may take those from its caller, who could choose some
+/// that make an ordinary map slow.
+priv fn by_name<V>() -> std.SecureMap<str, V> needs { std.sys.Random } {
+    // Without random numbers it is no better than an ordinary map, but signals still work.
+    std.SecureMap.new<str, V>() catch { std.sys.IoError { .. } => std.SecureMap.with_key<str, V>(std.crypto.SipKey.from_bytes([0u8; 16])) }
 }
 
 priv fn drop_signals(move m: std.sync.Mutex<Signals>) {
@@ -32,20 +39,14 @@ priv fn drop_signals(move m: std.sync.Mutex<Signals>) {
 priv fn sweep_signals(mut s: Signals, now: u64) {
     if now < s.swept_ns + 5_000 * MS && s.unclaimed.len() < MAX_UNCLAIMED { return }
     s.swept_ns = now
-    let kept: Map<str, (str, u64)> = Map.new()
-    for k in s.unclaimed.keys() {
-        if s.unclaimed.lookup(k) is .Some(v) {
-            if now < v.1 + UNCLAIMED_NS { let _ = kept.insert(k.clone(), v) }
-        }
-    }
-    s.unclaimed = kept
+    s.unclaimed.retain { _name, v => now < v.1 + UNCLAIMED_NS }
 }
 
 priv fn put_signal(m: std.sync.Mutex<Signals>, name: str, value: str, now: u64) -> bool {
     m.with { mut s =>
         sweep_signals(mut s, now)
         if s.unclaimed.len() >= MAX_UNCLAIMED { return false }
-        let _ = s.unclaimed.insert(name.clone(), (value.clone(), now))
+        s.unclaimed.insert(name.clone(), (value.clone(), now))
         let i: u64 = 0
         while i < s.watchers.len_linear() {
             if s.watchers[i].names.send(name.clone()).is_ok() {
@@ -59,9 +60,7 @@ priv fn put_signal(m: std.sync.Mutex<Signals>, name: str, value: str, now: u64) 
 
 priv fn take_signal(m: std.sync.Mutex<Signals>, name: str) -> Option<str> {
     m.with { mut s =>
-        let .Some(v) = s.unclaimed.lookup(name) else { return .None }
-        let _ = s.unclaimed.remove(name)
-        .Some(v.0)
+        if move s.unclaimed.remove(name) is .Some((value, _)) { .Some(value) } else { .None }
     }
 }
 
@@ -84,7 +83,7 @@ priv struct Shared {
     hosts: std.sync.Mutex<Map<str, (Vec<str>, u64)>>,
 }
 
-priv fn new_shared() -> Shared {
+priv fn new_shared() -> Shared needs { std.sys.Random } {
     Shared { signals: new_signals(), roots: std.sync.Mutex.new(Option<tls.TrustStore>.None), hosts: std.sync.Mutex.new(Map.new<str, (Vec<str>, u64)>()) }
 }
 
@@ -133,7 +132,7 @@ priv fn look_up(hosts: std.sync.Mutex<Map<str, (Vec<str>, u64)>>, url: str) -> V
 }
 
 /// Waits in this process, with requests only over `https` and to public addresses.
-pub layer Waits.Memory: Waits needs { std.sys.Dns, std.sys.Clock, std.sys.TlsRoots } {
+pub layer Waits.Memory: Waits needs { std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let shared: Shared = new_shared()
     defer drop_shared(move shared)
 
@@ -147,7 +146,7 @@ pub layer Waits.Memory: Waits needs { std.sys.Dns, std.sys.Clock, std.sys.TlsRoo
 
 /// `Waits.Memory` with your own rules for requests. Provide it inside `mcp.Local`, in a `provide` of
 /// its own.
-pub layer Waits.With(config: http.ClientReactorConfig): Waits needs { std.sys.Dns, std.sys.Clock, std.sys.TlsRoots } {
+pub layer Waits.With(config: http.ClientReactorConfig): Waits needs { std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let shared: Shared = new_shared()
     defer drop_shared(move shared)
 

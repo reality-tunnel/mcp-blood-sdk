@@ -20,27 +20,27 @@ fn call_wait_tool(cx: mcp.Context, name: str, args: std.json.Value) -> Option<mc
         "wait_for" => {
             if cx.woken() is .Some(all) { return .Some(.Done(mcp.ToolResult.text(tell(all)))) }
             let on: Vec<mcp.WaitFor> = []
-            if args.get_view("ms") is .Some(v) { on.push(.Sleep((v.as_i64() ?? 0).to_u64())) }
+            if args.get_view("ms") is .Some(_) { on.push(.Sleep(span_arg(args, "ms", 0))) }
             if args.get_view("urls") is .Some(v) {
                 for i in 0..v.len() {
                     if v.at_view(i) is .Some(u) { on.push(.Fetch(http.ClientRequest.get(u.as_str() ?? "").with_max_response_bytes(100_000))) }
                 }
             }
             if args.get_view("signal") is .Some(v) { on.push(.Signal(v.as_str() ?? "")) }
-            let timeout: u64 = if args.get_view("timeout") is .Some(v) { (v.as_i64() ?? 0).to_u64() } else { 20_000 }
-            .Some(.Wait(mcp.Wait { on, timeout_ms: timeout }))
+            let timeout = span_arg(args, "timeout", 20_000)
+            .Some(.Wait(mcp.Wait { on, timeout }))
         }
         "wait_twice" => {
-            let ms: u64 = if args.get_view("ms") is .Some(v) { (v.as_i64() ?? 0).to_u64() } else { 0 }
+            let pause = span_arg(args, "ms", 0)
             let step: str = if cx.woken() is .Some(_) { cx.state ?? "" } else { "zero" }
             match step {
                 "zero" => {
                     cx.progress(1.0)
-                    .Some(.Wait(mcp.Wait { on: [.Sleep(ms)], state: .Some("one") }))
+                    .Some(.Wait(mcp.Wait { on: [.Sleep(pause)], state: .Some("one") }))
                 }
                 "one" => {
                     cx.progress(2.0)
-                    .Some(.Wait(mcp.Wait { on: [.Sleep(ms)], state: .Some("two") }))
+                    .Some(.Wait(mcp.Wait { on: [.Sleep(pause)], state: .Some("two") }))
                 }
                 _ => .Some(.Done(mcp.ToolResult.text(step))),
             }
@@ -51,6 +51,12 @@ fn call_wait_tool(cx: mcp.Context, name: str, args: std.json.Value) -> Option<mc
         }
         _ => .None,
     }
+}
+
+/// The caller chooses the number, so it may be anything.
+fn span_arg(args: std.json.Value, name: str, usual: i64) -> std.time.Duration {
+    let ms = if args.get_view(name) is .Some(v) { v.as_i64() ?? 0 } else { usual }
+    mcp.span_from_ms(std.num.max(ms, 0).to_u64())
 }
 
 fn text_arg(args: std.json.Value, name: str) -> str {

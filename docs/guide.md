@@ -104,16 +104,18 @@ match ends[0] {
 | Wait for | Ends as |
 |---|---|
 | `.Fetch(request)` | `.Fetched` with `status`, `headers` and `body`, whatever the status |
-| `.Sleep(ms)` | `.Slept` |
+| `.Sleep(duration)` | `.Slept` |
 | `.Signal(name)` | `.Signaled(value)`, once something calls `mcp.Waits.signal(name, value)` |
 
-Anything can end as `.Failed(reason)` instead, and does if it takes longer than `timeout_ms`, which is a minute unless you say otherwise. The reason can contain the URL, so log it rather than showing it to a model.
+Anything can end as `.Failed(reason)` instead, and does if it takes longer than `timeout`, which is a minute unless you say otherwise. The reason can contain the URL, so log it rather than showing it to a model.
 
 - To wait again, return another `.Wait`. Set its `state` to remember which step you are on: it comes back as `cx.state`.
 - Code before the check for `cx.woken()` runs on every pass, so put anything that must happen once after it.
 - If the client leaves or cancels, the request is dropped and the handler does not run again.
 - Tools, prompts, resources and tasks can all wait, over HTTP and stdio. A waiting task does not count against `Options.task_workers`.
-- A server that is stopping gives waits `Options.drain_ms` to finish. After that they end as `.Failed`.
+- A server that is stopping gives waits `Options.drain` to finish. After that they end as `.Failed`.
+
+If a number of milliseconds comes from the caller, use `mcp.span_from_ms`. `std.time.millis` ends the process when the number is too large.
 
 To build requests, add Blood's `http` package to your dependencies next to `mcp`. Fetches do not follow redirects, need TLS 1.3, and by default reach only `https` addresses outside your network, so that a model cannot steer a tool into it. To change that, provide `mcp.Waits.With(config)` in a `provide` inside the one with `mcp.Local`.
 
@@ -138,7 +140,7 @@ cx.progress(3.0, .Some(10.0), "Reading files")
 if cx.cancelled() { return .Done(mcp.ToolResult.error("Cancelled")) }
 ```
 
-`progress` does nothing unless the client asked for it, and must only go up. `cancelled` becomes true when an HTTP client disconnects or a stdio client cancels, and `Options.drain_ms` after an HTTP server was told to stop. A client that closes only its sending side counts as disconnected. Nothing stops a handler that never looks.
+`progress` does nothing unless the client asked for it, and must only go up. `cancelled` becomes true when an HTTP client disconnects or a stdio client cancels, and `Options.drain` after an HTTP server was told to stop. A client that closes only its sending side counts as disconnected. Nothing stops a handler that never looks.
 
 `cx.log` sends log messages to clients that request them, if you turn on `logging`. The protocol has deprecated it in favor of stderr.
 
@@ -158,7 +160,7 @@ With `.Optional`, clients that support tasks get one, and others get the answer 
 
 To ask something before the work is accepted at all, return it from `before_task`.
 
-A task belongs to the caller who started it, and is kept for `Options.task_ttl_ms`. A caller with a name can have `Options.max_tasks_per_caller` of them. At most `Options.task_workers` run at once. `TaskStore.Memory` loses tasks when the process stops, and clients must reach the process that started their task. Over HTTP the task's id is in the `Mcp-Name` header, so a proxy can route by it.
+A task belongs to the caller who started it, and is kept for `Options.task_ttl`. A caller with a name can have `Options.max_tasks_per_caller` of them. At most `Options.task_workers` run at once. `TaskStore.Memory` loses tasks when the process stops, and clients must reach the process that started their task. Over HTTP the task's id is in the `Mcp-Name` header, so a proxy can route by it.
 
 ## Events
 
@@ -196,7 +198,7 @@ layer OurCallbacks: mcp.Webhooks needs { mcp.Webhooks } {
 }
 ```
 
-Subscriptions live in memory for at most `Options.webhook_max_ttl_ms`, and clients renew them. The first renewal after a restart brings a subscription back.
+Subscriptions live in memory for at most `Options.webhook_max_ttl`, and clients renew them. The first renewal after a restart brings a subscription back.
 
 Not implemented, and optional in the extension: subscriptions that never expire, `v1a` signatures, and the well-known receiver document.
 
@@ -219,7 +221,7 @@ If some callers cannot read every resource, implement `authorize_resource` too. 
 
 ## HTTP
 
-`mcp.http.serve(config)` runs until SIGINT or SIGTERM, then ends subscriptions and waits for running requests. Calls that have returned `.Wait` get `Options.drain_ms`. To control it yourself, use `Server.bind`, `Server.run` and `Stop`.
+`mcp.http.serve(config)` runs until SIGINT or SIGTERM, then ends subscriptions and waits for running requests. Calls that have returned `.Wait` get `Options.drain`. To control it yourself, use `Server.bind`, `Server.run` and `Stop`.
 
 The server listens on `127.0.0.1` and accepts only local `Host` and `Origin` values, which stops web pages from reaching it through DNS rebinding. To serve others, set `address`, and list your public names in `allowed_hosts` and any web clients in `allowed_origins`.
 
@@ -284,9 +286,9 @@ Everything else works as it does over HTTP, from many threads too. `Offline` sta
 - **It runs with your user's rights.** Start only programs the user chose. No shell reads `argv`.
 - **Environment.** The program sees `HOME`, `LANG`, `LC_ALL`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `TMPDIR` and `USER`, and nothing else, because the rest may hold secrets. Name others in `inherit`, or set them in `env`: `env: [("API_KEY", key)]`.
 - **Logs.** What it writes to standard error goes to yours, unless you set `show_errors: false`.
-- **Ending.** Always call `close`. It closes the program's input, waits `grace_ms`, sends `SIGTERM`, waits again, and then kills the program and what it left in its process group.
+- **Ending.** Always call `close`. It closes the program's input, waits `grace`, sends `SIGTERM`, waits again, and then kills the program and what it left in its process group.
 - **Crashes.** If the program exits, or writes something that is not JSON-RPC, the requests that were running fail, and so do later ones. `c.restart()` starts it again. Nothing is repeated for you, since the server may already have acted on a request.
-- **Limits.** `quiet_ms`, `total_ms` and `max_message` count for each request as over HTTP. A request that gives up is cancelled at the server. A `subscriptions/listen` that has been acknowledged may stay silent.
+- **Limits.** `quiet`, `total` and `max_message` count for each request as over HTTP. A request that gives up is cancelled at the server. A `subscriptions/listen` that has been acknowledged may stay silent.
 - **Log messages** from the protocol do not say which request they are about. Each one goes to the oldest request that is running.
 
 ## Answering the server
@@ -327,7 +329,7 @@ c.listen(want) { change =>
 - `Agreed` always comes first. Servers leave out what they do not support, so look at it. Changes are reported from then on, so that is the moment to fetch what you keep a copy of. You can use the client inside the closure.
 - `listen` returns `.Stopped` or `.ByServer`. A connection that breaks is `Failure.Network`. Nothing tells you what changed after that, so call `listen` again and fetch everything again at `Agreed`. With `mcp.client.Listen { reconnects: 5 }` the SDK connects again itself, with growing delays, and `Agreed` comes once more each time. It gives up after that many failures in a row.
 - The closure only runs when there is news. To stop a quiet stream, cancel the task it runs in. Stopping either way closes the connection, which ends the subscription.
-- A stream may be quiet for as long as it likes, provided that something arrives every `quiet_ms`, 60 seconds by default. Servers built with this SDK send a comment every 15. The protocol encourages that but does not demand it. If yours sends none, raise `quiet_ms`, or set it to `0` and accept that a connection that died without a word goes unnoticed.
+- A stream may be quiet for as long as it likes, provided that something arrives every `Listen.quiet`, 60 seconds by default. Servers built with this SDK send a comment every 15. The protocol encourages that but does not demand it. If yours sends none, raise `quiet_ms`, or set it to `0` and accept that a connection that died without a word goes unnoticed.
 
 ## Tasks
 
@@ -345,7 +347,7 @@ match c.start_tool("count_words", args)? {
 }
 ```
 
-- `wait_task` asks as often as the server suggests, but between twice a second and once a minute. For slow tasks it listens for changes instead, if the server can do that. `Waiting { most_ms: 5_000 }` limits the wait.
+- `wait_task` asks as often as the server suggests, but between twice a second and once a minute. For slow tasks it listens for changes instead, if the server can do that. `Waiting { most: .Some(std.time.seconds(5)) }` limits the wait.
 - A task that gives no result is `Failure.NoResult`, whose `why` is `.Cancelled`, `.Vanished` or `.StillRunning`. A request that failed inside the task is `Failure.Rpc`, as it would be without one.
 - If `wait_task` fails for any other reason, the task goes on. Wait for it again with the same id.
 - Some servers let anyone who knows a task's id use the task. Store ids like secrets.
@@ -357,7 +359,7 @@ match c.start_tool("count_words", args)? {
 Treat events like the results of tools: anyone may have written what is in them.
 
 ```blood
-// Ask now and then. Wait `page.wait_ms` before the next time.
+// Ask now and then. Wait `page.wait` before the next time.
 let page = c.poll_events("note.saved", args, mcp.client.Since { cursor: last.clone() })?
 
 // Or keep a stream open.
@@ -428,7 +430,7 @@ provide { http.Client.Reactor(mcp.client.reach(url)), MyApp, mcp.client.Browser.
 
 - `redirect_uri` must be `http` on `localhost`, `127.0.0.1` or `[::1]`, with a port that is free. Pick a fixed one: port `0` is refused, because the address is registered before the port is opened.
 - If no browser opens, the address is printed to standard error, for the user to open on the same machine.
-- The user has five minutes. To change that, or the program that opens the page, use `Browser.With(mcp.client.BrowserOptions { timeout_ms: 60_000, opener: ["firefox"] })`.
+- The user has five minutes. To change that, or the program that opens the page, use `Browser.With(mcp.client.BrowserOptions { timeout: std.time.seconds(60), opener: ["firefox"] })`.
 - To show the page in another way, write your own layer. `visit(url, redirect_uri)` returns the whole address the user was sent to.
 
 `Vault.File(path)` keeps tokens and registrations between runs, in a file that only its owner can read.

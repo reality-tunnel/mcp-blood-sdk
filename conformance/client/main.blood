@@ -64,7 +64,7 @@ pub fn main() -> u8 {
             let config = mcp.client.Config {
                 url, info: mcp.Implementation { name: "mcp-blood-conformance-client", version: "0.1.0" }, sign_in, progress: scenario == "self",
                 dpop: scenario.starts_with("auth/dpop") || context.get_view("dpop") is .Some(_),
-                tasks: on(context, "tasks_on"), quiet_ms: count(context, "client_quiet", 60_000),
+                tasks: on(context, "tasks_on"), quiet: mcp.span_from_ms(count(context, "client_quiet", 60_000)),
             }
             if scenario == "auth/vault" {
                 three_runs(config)
@@ -101,7 +101,7 @@ fn start(scenario: str, argv: Vec<str>) -> u8
     let config = mcp.client.Config {
         info: mcp.Implementation { name: "mcp-blood-conformance-client", version: "0.1.0" }, progress: true, max_message: 8_000_000,
         tasks: on(object(std.os.env("MCP_CONFORMANCE_CONTEXT") ?? ""), "tasks_on"),
-        quiet_ms: std.num.parse_u64(std.os.env("QUIET_MS") ?? "") ?? 20_000, total_ms: std.num.parse_u64(std.os.env("TOTAL_MS") ?? "") ?? 40_000,
+        quiet: mcp.span_from_ms(std.num.parse_u64(std.os.env("QUIET_MS") ?? "") ?? 20_000), total: limit(std.num.parse_u64(std.os.env("TOTAL_MS") ?? "") ?? 40_000),
     }
     let ended = try start_and_run(config, scenario, argv)
     if ended is .Err(e) {
@@ -115,7 +115,7 @@ fn start_and_run(move config: mcp.client.Config, scenario: str, argv: Vec<str>)
     needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
     fails { mcp.client.Failure }
 {
-    let c = mcp.client.Client.start(move config, mcp.client.Program { argv: argv.clone(), env: [("EXTRA", "yes")], grace_ms: 500 })?
+    let c = mcp.client.Client.start(move config, mcp.client.Program { argv: argv.clone(), env: [("EXTRA", "yes")], grace: std.time.millis(500) })?
     let ended = if scenario.starts_with("streams/") { try streams(c, scenario, object(std.os.env("MCP_CONFORMANCE_CONTEXT") ?? "")) } else { try local(c, scenario) }
     mcp.client.Client.close(move c)
     ended?
@@ -126,7 +126,7 @@ fn run(c: mcp.client.Client, scenario: str, context: std.json.Value)
     fails { mcp.client.Failure }
 {
     if scenario == "self" { return tour(c)? }
-    if scenario == "auth/crowd" { return crowd(c)? }
+    if scenario == "auth/crowd" { return crowd(c) }
     if scenario == "auth/drive" { return drive(c) }
     if scenario == "auth/twice" { return two_calls(c) }
     if scenario.starts_with("streams/") { return streams(c, scenario, context)? }

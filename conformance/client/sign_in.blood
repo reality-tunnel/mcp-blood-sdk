@@ -19,7 +19,7 @@ fn words_in(name: str) -> Vec<str> needs { std.sys.Env } {
 fn sign_in_for_real(url: str) -> u8
     needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio }
 {
-    let options = mcp.client.BrowserOptions { opener: words_in("SIGN_IN_OPENER"), timeout_ms: std.num.parse_u64(std.os.env("SIGN_IN_TIMEOUT_MS") ?? "") ?? 20_000 }
+    let options = mcp.client.BrowserOptions { opener: words_in("SIGN_IN_OPENER"), timeout: mcp.span_from_ms(std.num.parse_u64(std.os.env("SIGN_IN_TIMEOUT_MS") ?? "") ?? 20_000) }
     let sign_in: mcp.client.SignIn = .OAuth(mcp.client.OAuth { redirect_uri: std.os.env("SIGN_IN_REDIRECT") ?? "" })
     provide { Warner, mcp.client.Browser.With(options), mcp.client.Vault.File(std.os.env("SIGN_IN_VAULT") ?? "") } {
         let c = mcp.client.Client.new(mcp.client.Config { url: url.clone(), info: mcp.Implementation { name: "sign-in", version: "0.1.0" }, sign_in })

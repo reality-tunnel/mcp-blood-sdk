@@ -12,9 +12,9 @@ pub struct Task {
     /// What the server says about it, for people to read. Often empty.
     pub message: str = "",
     /// How long the server keeps the task, from its creation. Nothing means for good.
-    pub ttl_ms: Option<u64> = .None,
+    pub ttl: Option<std.time.Duration> = .None,
     /// How often the server wants to be asked.
-    pub poll_ms: Option<u64> = .None,
+    pub poll: Option<std.time.Duration> = .None,
     /// The task as it was sent.
     pub raw: std.json.Value,
 }
@@ -37,7 +37,7 @@ pub enum NoResult {
     Cancelled,
     /// The server does not know the task, or no longer.
     Vanished,
-    /// `Waiting.most_ms` is over. The task still runs.
+    /// `Waiting.most` is over. The task still runs.
     StillRunning,
 }
 
@@ -57,8 +57,8 @@ pub enum Started {
 
 @derive(Copy)
 pub struct Waiting {
-    /// When to give up. The task goes on. `0` waits until it ends.
-    pub most_ms: u64 = 0,
+    /// When to give up, if ever. The task goes on.
+    pub most: Option<std.time.Duration> = .None,
     /// Lets the server report changes of a slow task, instead of asking for them again and again.
     pub listen: bool = true,
 }
@@ -180,7 +180,7 @@ priv fn read_task(v: std.json.Value) -> Option<Task> {
         }
         _ => .Unknown(status),
     }
-    .Some(Task { id, state, message: mcp.text_field(v, "statusMessage") ?? "", ttl_ms: millis_of(v, "ttlMs"), poll_ms: millis_of(v, "pollIntervalMs"), raw: v.clone() })
+    .Some(Task { id, state, message: mcp.text_field(v, "statusMessage") ?? "", ttl: span_of(v, "ttlMs"), poll: span_of(v, "pollIntervalMs"), raw: v.clone() })
 }
 
 /// A number of milliseconds, or nothing if there is none that makes sense.
@@ -190,8 +190,10 @@ priv fn millis_of(v: std.json.Value, key: str) -> Option<u64> {
     if n < 0 { .None } else { .Some(n.to_u64()) }
 }
 
+priv fn span_of(v: std.json.Value, key: str) -> Option<std.time.Duration> { if millis_of(v, key) is .Some(ms) { .Some(mcp.span_from_ms(ms)) } else { .None } }
+
 /// What the server suggests, if that is neither a flood nor forever.
-priv fn interval_of(t: Task) -> u64 { std.num.clamp(t.poll_ms ?? 2_000, 500, 60_000) }
+priv fn interval_of(t: Task) -> u64 { std.num.clamp(if t.poll is .Some(d) { mcp.span_ms(d) } else { 2_000 }, 500, 60_000) }
 
 /// A task that is asked about this rarely is better listened to, because its end is noticed at once.
 priv const LISTEN_FROM_MS: u64 = 5_000
@@ -228,20 +230,21 @@ priv fn wait_from(c: Client, id: str, how: Waiting, first_ms: u64) -> mcp.ToolRe
     let since = std.time.Timer.start()
     let w = Watch { id: id.clone() }
     let listen = how.listen
+    let limit = limit_ms(how.most)
     let looks: u64 = 0
     let pause = first_ms
     let news: Option<Task> = .None
     loop {
         let t: Task = if std.mem.replace(mut news, .None) is .Some(n) { n } else {
-            nap(if how.most_ms == 0 { pause } else { std.num.min(pause, how.most_ms) })?
+            nap(if limit == 0 { pause } else { std.num.min(pause, limit) })?
             looks += 1
             look(c, id)?
         }
         if take_in(c, mut w, t)? is .Some(r) { return r }
         let gone = since.elapsed_ms()
-        if t.ttl_ms is .Some(ttl) { if gone > GRACE_MS && gone - GRACE_MS > ttl { fail .NoResult { task: id.clone(), why: .Vanished } } }
-        if how.most_ms > 0 && gone >= how.most_ms { fail .NoResult { task: id.clone(), why: .StillRunning } }
-        let left = if how.most_ms == 0 { LISTEN_FOR_MS } else { how.most_ms - gone }
+        if t.ttl is .Some(ttl) { if gone > mcp.span_ms(ttl) + GRACE_MS { fail .NoResult { task: id.clone(), why: .Vanished } } }
+        if limit > 0 && gone >= limit { fail .NoResult { task: id.clone(), why: .StillRunning } }
+        let left = if limit == 0 { LISTEN_FOR_MS } else { limit - gone }
         pause = std.num.min(interval_of(t), left)
         if listen && w.stale == 0 && (interval_of(t) >= LISTEN_FROM_MS || looks >= LISTEN_AFTER) {
             let most = std.num.min(left, LISTEN_FOR_MS)

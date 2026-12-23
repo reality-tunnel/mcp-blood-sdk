@@ -9,9 +9,9 @@ priv fn worker_limit(config: Config) -> u64 needs { std.tasks.Tasks } {
     if config.max_requests == 0 { room } else { std.num.min(config.max_requests, room) }
 }
 
-/// Waits for handlers to finish. Those still running after `ms` are told that they are cancelled.
-priv fn see_off(shop: Shop, ms: u64) needs { std.sys.Clock } {
-    let until = std.sys.Clock.now() + std.num.min(ms, 86_400_000) * MS
+/// Waits for handlers to finish. Those still running after `most` are told that they are cancelled.
+priv fn see_off(shop: Shop, most: std.time.Duration) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + mcp.span_ns(most)
     while shop.workers.load(.Acquire) > 0 {
         if std.sys.Clock.now() >= until {
             shop.running.with { mut all =>
@@ -32,6 +32,7 @@ priv fn join_worker(move w: Worker) needs { std.tasks.Tasks } {
 /// Decides how many workers there should be. Threads that are not needed cost memory and slow the
 /// others down, so a queue alone is no reason for more: it has to be a slow one, which means that
 /// handlers are blocking.
+@derive(Copy)
 priv struct Staff {
     /// Whether anything was queueing at the last look.
     queued: bool = false,

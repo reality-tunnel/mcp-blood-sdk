@@ -2,8 +2,8 @@ namespace mcp.client
 
 /// A client of a server written in shell. `quiet_ms` is short, because these servers are quick.
 priv fn shell(script: str, quiet_ms: u64 = 5_000, max_message: u64 = 10_000) -> Client needs { std.sys.Process, std.sys.Env } fails { Failure } {
-    let config = Config { info: mcp.Implementation { name: "test", version: "1" }, quiet_ms, max_message }
-    Client.start(move config, Program { argv: ["/bin/sh", "-c", script.clone()], grace_ms: 100 })?
+    let config = Config { info: mcp.Implementation { name: "test", version: "1" }, quiet: mcp.span_from_ms(quiet_ms), max_message }
+    Client.start(move config, Program { argv: ["/bin/sh", "-c", script.clone()], grace: std.time.millis(100) })?
 }
 
 test "stopping early cancels by id, and the late answer is not mistaken for another" {
@@ -184,7 +184,7 @@ test "a request the server never saw is not cancelled" {
 /// Writes rubbish, so that `restart` replaces it. Once its input closes it takes 300 ms to shut down, and then says that it did.
 priv fn slow_to_end(mark: str) -> Client needs { std.sys.Process, std.sys.Env } fails { Failure } {
     let config = Config { info: mcp.Implementation { name: "test", version: "1" } }
-    Client.start(move config, Program { argv: ["/bin/sh", "-c", "echo hi; cat > /dev/null; sleep 0.3; touch $mark"], grace_ms: 2_000 })?
+    Client.start(move config, Program { argv: ["/bin/sh", "-c", "echo hi; cat > /dev/null; sleep 0.3; touch $mark"], grace: std.time.seconds(2) })?
 }
 
 priv fn pause(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
