@@ -1,0 +1,196 @@
+/// Tokens that work only together with a key (DPoP, RFC 9449), and the JSON Web Tokens this client signs.
+///
+/// Every request that carries such a token also carries a proof: a small signed statement that names
+/// the request, made afresh each time. A server may want a nonce of its own inside, and says so by
+/// refusing once. The key never leaves this program, except into `Vault`, next to the token it is for.
+namespace mcp.client
+
+/// The key pair that tokens are bound to. It moves together with its token, because neither is worth
+/// anything without the other.
+priv struct ProofKey {
+    secret: [u8; 32],
+    /// The public key, as the canonical JSON that RFC 7638 takes the hash of.
+    jwk: str,
+}
+
+/// What a request shows to be let in. No token means nothing, and a key means the `DPoP` scheme.
+priv struct Pass {
+    token: str = "",
+    key: Option<ProofKey> = .None,
+}
+
+priv const PROOF_ALG: str = "ES256"
+
+priv fn new_proof_key() -> ProofKey needs { std.sys.Random } fails { Failure } {
+    // One draw in 2^32 is not a key.
+    for _i in 0..4 {
+        let raw = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail refuse("no randomness") }
+        if proof_key_of(raw) is .Some(k) { return k }
+    }
+    fail refuse("no randomness")
+}
+
+/// The key with this private half. Nothing if it is not one.
+priv fn proof_key_of(raw: [u8]) -> Option<ProofKey> {
+    if raw.len() != 32 { return .None }
+    let secret: [u8; 32] = [0; 32]
+    for i in 0..32 { secret[i] = raw[i] }
+    if !tls.p256_scalar_valid(secret) { return .None }
+    let point: [u8; 65] = [0; 65]
+    tls.p256_public_into(secret, mut point)
+    let x = std.enc.base64_str(point[1..33], std.enc.Base64.UrlNoPad)
+    let y = std.enc.base64_str(point[33..65], std.enc.Base64.UrlNoPad)
+    .Some(ProofKey { secret, jwk: "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"$x\",\"y\":\"$y\"}" })
+}
+
+/// How `Vault` keeps it.
+priv fn write_proof_key(k: ProofKey) -> str { std.enc.base64_str(k.secret, std.enc.Base64.UrlNoPad) }
+
+priv fn read_proof_key(text: str) -> Option<ProofKey> {
+    let raw = std.enc.base64_decode_vec(text, std.enc.Base64.UrlNoPad) catch { std.Malformed { .. } => return .None }
+    proof_key_of(raw)
+}
+
+/// The JWK thumbprint of RFC 7638, which is how others name the key.
+priv fn thumbprint(jwk: str) -> str { hash_text(jwk) }
+
+priv fn hash_text(s: str) -> str {
+    let sum = std.crypto.sha256(s)
+    std.enc.base64_str(sum, std.enc.Base64.UrlNoPad)
+}
+
+/// A proof for one POST to `url`. `token` is empty when asking for one.
+priv fn prove(k: ProofKey, url: str, token: str, nonce: str) -> str needs { std.sys.Clock, std.sys.Random } fails { Failure } {
+    let at = std.url.parse(url) catch { std.Malformed { .. } => fail .Invalid("$url is not a URL") }
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("jti", random_text()?)
+        o.field_str("htm", "POST")
+        o.field_str("htu", "${at.origin()}${at.path}")
+        o.field_raw("iat", "${unix_now()}") ?? ()
+        if !token.is_empty() { o.field_str("ath", hash_text(token)) }
+        if !nonce.is_empty() { o.field_str("nonce", nonce) }
+    }
+    let key = tls.ServerKey.p256(k.secret) catch { _ => fail refuse("the key for proofs is not usable") }
+    let out = try sign_jwt("{\"typ\":\"dpop+jwt\",\"alg\":\"$PROOF_ALG\",\"jwk\":${k.jwk}}", w.finish(), key)
+    tls.ServerKey.wipe(move key)
+    match out {
+        .Ok(jwt) => jwt,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// The name JWS has for what `key` signs with.
+priv fn alg_of(key: tls.ServerKey) -> str {
+    match key.kind() {
+        .P256 => "ES256",
+        .P384 => "ES384",
+        .Ed25519 => "EdDSA",
+        .Rsa => "PS256",
+    }
+}
+
+/// Signs a JSON Web Token. `header` must name the algorithm of `key`.
+priv fn sign_jwt(header: str, claims: str, key: tls.ServerKey) -> str needs { std.sys.Random } fails { Failure } {
+    let text = "${std.enc.base64_str(header, std.enc.Base64.UrlNoPad)}.${std.enc.base64_str(claims, std.enc.Base64.UrlNoPad)}"
+    let raw = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail refuse("no randomness") }
+    // Only RSA uses it, as its salt.
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = raw[i] }
+    let made = key.sign_seeded(text, seed) catch { _ => fail refuse("the key could not sign") }
+    let sig = match key.kind() {
+        .P256 => fixed_signature(made, 32)?,
+        .P384 => fixed_signature(made, 48)?,
+        _ => made,
+    }
+    "$text.${std.enc.base64_str(sig, std.enc.Base64.UrlNoPad)}"
+}
+
+/// TLS writes an ECDSA signature as two DER integers, and JWS as two numbers of `width` bytes each.
+priv fn fixed_signature(der: Vec<u8>, width: u64) -> Vec<u8> fails { Failure } {
+    let out: Vec<u8> = []
+    try {
+        let all = tls.DerReader.new(der)
+        let pair = all.enter(all.expect(der, 0x30)?)?
+        for _i in 0..2 {
+            let n = der.view_span(tls.der_uint(der, pair.expect(der, 0x02)?)?)
+            if n.len() > width { fail tls.BadDer { at: 0 } }
+            for _pad in n.len()..width { out.push(0) }
+            out.push_bytes(n)
+        }
+    } catch { tls.BadDer { .. } => fail refuse("the key could not sign") }
+    out
+}
+
+/// How many servers' nonces are remembered. A client meets two or three in its life.
+priv const MAX_NONCES: u64 = 16
+priv const MAX_NONCE: u64 = 2_048
+
+priv fn origin_of(url: str) -> str {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return "" }
+    u.origin()
+}
+
+/// The nonce the server at `url` wants to see next, or nothing.
+priv fn nonce_for(c: Client, url: str) -> str {
+    let origin = origin_of(url)
+    c.nonces.with { mut all => all.lookup(origin) } ?? ""
+}
+
+/// The nonce in a response, if it has a proper one.
+priv fn nonce_in(heads: http.ClientHeaders) -> str {
+    let all = heads.get_all("DPoP-Nonce")
+    if all.len() == 1 && is_nonce(all[0]) { all[0].clone() } else { "" }
+}
+
+/// Remembers a nonce for the next request to `url`, whichever thread makes it. A nonce that came with a
+/// demand for one is not for that until it has been used: it may work only once, and then another
+/// thread could spend it before the request that it was given to.
+priv fn keep_nonce(c: Client, url: str, nonce: str) {
+    if nonce.is_empty() { return }
+    let origin = origin_of(url)
+    c.nonces.with { mut kept =>
+        if kept.len() >= MAX_NONCES && kept.lookup(origin) is .None { kept = Map.new<str, str>() }
+        let _ = kept.insert(origin.clone(), nonce.clone())
+    }
+}
+
+priv fn is_nonce(s: str) -> bool {
+    if s.is_empty() || s.len() > MAX_NONCE { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x21 || b > 0x7e || b == '"' || b == '\\' { return false }
+    }
+    true
+}
+
+/// The key for a new token: the one `prior` is bound to, or a new one. Nothing without `Config.dpop`.
+priv fn key_for(c: Client, prior: Option<Grant>) -> Option<ProofKey> needs { std.sys.Random } fails { Failure } {
+    if !c.config.dpop { return .None }
+    if prior is .Some(g) { if g.key is .Some(k) { return .Some(k.clone()) } }
+    .Some(new_proof_key()?)
+}
+
+/// Whether what both servers say about proofs fits what this client was told to do. Asked before the
+/// user is, or any secret is sent.
+priv fn check_proofs(dpop: bool, g: Guarded, a: Authority) fails { Failure } {
+    if !dpop {
+        if g.needs_proof { fail refuse("the server only takes tokens that are bound to a key, so Config.dpop must be on") }
+        return
+    }
+    if !g.proof_algs.is_empty() && !g.proof_algs.contains(PROOF_ALG) { fail refuse("the server does not take DPoP proofs signed with $PROOF_ALG") }
+    if !a.proof_algs.contains(PROOF_ALG) { fail refuse("the authorization server does not offer tokens bound to a key with $PROOF_ALG, and Config.dpop asks for them") }
+}
+
+/// The challenge that matters: the `DPoP` one if this client uses it, completed from the `Bearer` one.
+priv fn challenge_in(values: Vec<str>, dpop: bool) -> Challenge {
+    let bearer = read_challenge(values, "bearer")
+    if !dpop { return bearer }
+    let out = read_challenge(values, "dpop")
+    if out.error.is_empty() { out.error = bearer.error.clone() }
+    if out.scope.is_empty() { out.scope = bearer.scope.clone() }
+    if out.metadata.is_empty() { out.metadata = bearer.metadata.clone() }
+    out
+}

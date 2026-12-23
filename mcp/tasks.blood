@@ -1,0 +1,414 @@
+/// The Tasks extension, `io.modelcontextprotocol/tasks`: tool calls that outlive their request.
+///
+/// A tool marked `TaskSupport.Optional` or `.Required` needs no other change. The SDK answers with
+/// a task, runs `Handler.call_tool` in the background, and serves `tasks/get`, `tasks/update` and
+/// `tasks/cancel`. When the tool returns `NeedInput`, the task waits for the answers and the tool
+/// then runs again, exactly as it would on a client's retry.
+namespace mcp
+
+pub const TASKS_EXTENSION: str = "io.modelcontextprotocol/tasks"
+
+@derive(Copy, Eq)
+pub enum TaskSupport {
+    /// Always answered directly.
+    Never,
+    /// A task for clients that support them, answered directly for the rest.
+    Optional,
+    /// A task, and an error for clients that do not support them.
+    Required,
+}
+
+@derive(Copy, Eq)
+pub enum TaskStatus { Working, InputRequired, Completed, Failed, Cancelled }
+
+pub fn TaskStatus.text(s: TaskStatus) -> str {
+    match s {
+        .Working => "working",
+        .InputRequired => "input_required",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn TaskStatus.is_final(s: TaskStatus) -> bool { s is .Completed | .Failed | .Cancelled }
+
+/// A task at one moment.
+pub struct TaskView {
+    pub id: str,
+    pub status: TaskStatus,
+    pub message: str = "",
+    pub created: std.time.Timestamp,
+    pub updated: std.time.Timestamp,
+    pub ttl_ms: u64,
+    pub poll_ms: u64,
+    /// Input requests that are still unanswered: key, and raw JSON.
+    pub waiting: Vec<(str, str)> = [],
+    /// The raw JSON result of a completed task, or error of a failed one.
+    pub outcome: str = "",
+    /// Counts the task's changes from 1, so that listeners are never told of an older state after a
+    /// newer one. With 0 they hear everything in the order it is announced.
+    pub revision: u64 = 0,
+}
+
+/// How one run of a task's tool ended.
+pub enum TaskOutcome {
+    /// A raw JSON result.
+    Done(str),
+    /// A raw JSON-RPC error object.
+    Failed { error: str, message: str },
+    /// Input requests by key, as raw JSON, and state for the next run.
+    Waiting { requests: Vec<(str, str)>, state: Option<str> },
+}
+
+/// A task that is ready to run. Release it with `close`.
+pub linear struct TaskRun {
+    pub id: str,
+    pub call: Call,
+    /// Every answer so far, by the key the tool used.
+    pub inputs: std.json.Value,
+    pub state: Option<str>,
+    pub gone: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub message: std.sync.Shared<std.sync.Mutex<str>>,
+}
+
+pub fn TaskRun.close(move r: TaskRun) {
+    let TaskRun { gone, message, .. } = move r
+    std.sync.Shared.release_atomic(move gone)
+    std.sync.Shared.release_mutex(move message)
+}
+
+pub struct NewTask {
+    pub call: Call,
+    pub inputs: std.json.Value,
+    pub state: Option<str>,
+    pub ttl_ms: u64,
+    pub poll_ms: u64,
+    /// How many tasks a named caller may have at once, finished ones included.
+    pub most: u64 = 1_000,
+}
+
+/// Holds tasks. `principal` is the caller: a task is invisible to everyone but whoever started it.
+pub shareable service TaskStore {
+    /// Stores a task and queues its first run. Nothing when there is no room.
+    fn create(task: NewTask) -> Option<TaskView>;
+    fn get(id: str, principal: str) -> Option<TaskView>;
+    /// Takes answers to input requests, ignoring keys that are not waiting.
+    fn respond(id: str, principal: str, answers: std.json.Value) -> bool;
+    fn cancel(id: str, principal: str) -> bool;
+    /// The next task to run, waiting up to `timeout_ns`.
+    fn next(timeout_ns: u64) -> Option<TaskRun>;
+    /// Records how a run ended. Returns the task's owner, or nothing if it was already over.
+    fn finish(id: str, outcome: TaskOutcome) -> Option<str>;
+    /// Tells every running task to stop.
+    fn cancel_all();
+}
+
+priv linear struct Entry {
+    view: TaskView,
+    call: Call,
+    /// The answers so far, by the tool's own keys.
+    answers: Vec<(str, std.json.Value)>,
+    state: Option<str>,
+    /// Keys on the wire, and the tool's key behind each. Never reused within a task.
+    keys: Vec<(str, str)>,
+    /// About how many bytes the call takes. 0 once it is over, because the call is dropped then.
+    size: u64,
+    expires_ns: u64,
+    gone: std.sync.Shared<std.sync.Atomic<bool>>,
+    message: std.sync.Shared<std.sync.Mutex<str>>,
+}
+
+/// Nobody runs a finished task again, so only what it came to is kept.
+priv fn Entry.forget_call(mut e: Entry) {
+    e.call.params = .Null
+    e.call.headers = .None
+    e.answers = []
+    e.keys = []
+    e.state = .None
+    e.size = 0
+}
+
+priv fn Entry.changed(mut e: Entry, at: std.time.Timestamp) {
+    e.view.updated = at
+    e.view.revision += 1
+}
+
+/// Whether there is no room for another `size` bytes of `task`.
+priv fn is_full(t: Table, task: NewTask, size: u64) -> bool {
+    let n: u64 = 0
+    let own = size
+    let total = size
+    for i in 0..t.all.len_linear() {
+        total += t.all[i].size
+        if t.all[i].call.principal == task.call.principal {
+            n += 1
+            own += t.all[i].size
+        }
+    }
+    // Callers without a name cannot be told apart, so they share all there is.
+    let named = !task.call.principal.is_empty()
+    t.all.len_linear() >= MAX_TASKS || total > MAX_TASK_BYTES || (named && (n >= task.most || own > MAX_TASK_BYTES / 4))
+}
+
+priv fn close_entry(move e: Entry) {
+    let Entry { gone, message, .. } = move e
+    std.sync.Shared.with(gone, { g => g.store(true, .Release) })
+    std.sync.Shared.release_atomic(move gone)
+    std.sync.Shared.release_mutex(move message)
+}
+
+priv struct Table { all: Vec<Entry> }
+
+priv fn drop_table(move m: std.sync.Mutex<Table>) {
+    let Table { all } = std.sync.Mutex.into_inner(move m)
+    for e in move all { close_entry(move e) }
+}
+
+priv fn drop_queue(move q: std.sync.Channel<str>) { std.sync.Channel.release(move q) }
+
+priv fn index_of(t: Table, id: str) -> Option<u64> {
+    for i in 0..t.all.len_linear() {
+        if t.all[i].view.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn owned_by(t: Table, id: str, principal: str) -> Option<u64> {
+    let .Some(i) = index_of(t, id) else { return .None }
+    if t.all[i].call.principal == principal { .Some(i) } else { .None }
+}
+
+/// Forgets tasks past their lifetime. Those still running are told to stop.
+priv fn sweep(mut t: Table, now: u64) {
+    let i: u64 = 0
+    while i < t.all.len_linear() {
+        if t.all[i].expires_ns > now {
+            i += 1
+        } else if move t.all.try_remove(i) is .Some(e) {
+            close_entry(move e)
+        }
+    }
+}
+
+priv fn view_of(e: Entry) -> TaskView {
+    let v = e.view.clone()
+    if v.status is .Working { v.message = std.sync.Shared.with_mutex(e.message, { mut m => m.clone() }) }
+    v
+}
+
+priv fn object_of(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let w = std.json.Writer.new()
+    w.object { mut o => for p in pairs { o.field_raw(p.0, p.1.encode()) ?? () } }
+    std.json.Value.parse(w.finish()) ?? .Null
+}
+
+/// Keeps tasks in this process, where they do not survive a restart. `limit` is how many may exist
+/// at once, finished ones included.
+pub layer TaskStore.Memory: TaskStore needs { std.sys.Random, std.sys.Clock } {
+    let table: std.sync.Mutex<Table> = std.sync.Mutex.new(Table { all: Vec.new_linear<Entry>() })
+    let queue: std.sync.Channel<str> = std.sync.Channel.unbounded<str>()
+    defer drop_table(move table)
+    defer drop_queue(move queue)
+
+    fn create(task: NewTask) -> Option<TaskView> {
+        // The id is all that stands between a caller without credentials and someone else's task.
+        let raw = std.sys.Random.bytes(24) catch { std.os.Errno { .. } => return .None }
+        let id = std.enc.base64_str(raw, std.enc.Base64.UrlNoPad)
+        let now = std.sys.Clock.now()
+        let at = std.sys.Clock.wall()
+        let view = TaskView { id: id.clone(), status: .Working, created: at, updated: at, ttl_ms: task.ttl_ms, poll_ms: task.poll_ms, revision: 1 }
+        let size = task.call.params.encode().len()
+        let answers: Vec<(str, std.json.Value)> = []
+        if task.inputs is .Object { keys, values } {
+            for i in 0..keys.len() { answers.push((keys[i].clone(), values[i].clone())) }
+        }
+        let added = table.with { mut t =>
+            sweep(mut t, now)
+            if is_full(t, task, size) { false } else {
+                t.all.push_linear(Entry {
+                    view: view.clone(),
+                    call: task.call.clone(),
+                    answers: answers.clone(),
+                    state: task.state.clone(),
+                    keys: [],
+                    size,
+                    expires_ns: now + std.num.min(task.ttl_ms, 1_000_000_000_000) * 1_000_000,
+                    gone: std.sync.Shared.new_atomic<bool>(false),
+                    message: std.sync.Shared.new_mutex<str>(""),
+                })
+                true
+            }
+        }
+        if !added { return .None }
+        let _ = queue.send(move id)
+        .Some(view)
+    }
+
+    fn get(id: str, principal: str) -> Option<TaskView> {
+        let now = std.sys.Clock.now()
+        table.with { mut t =>
+            sweep(mut t, now)
+            if owned_by(t, id, principal) is .Some(i) { .Some(view_of(t.all[i])) } else { .None }
+        }
+    }
+
+    fn respond(id: str, principal: str, answers: std.json.Value) -> bool {
+        let at = std.sys.Clock.wall()
+        let now = std.sys.Clock.now()
+        let (known, ready) = table.with { mut t =>
+            sweep(mut t, now)
+            let .Some(i) = owned_by(t, id, principal) else { return (false, false) }
+            if !(t.all[i].view.status is .InputRequired) { return (true, false) }
+            let left: Vec<(str, str)> = []
+            let taken: Vec<(str, std.json.Value)> = []
+            for w in t.all[i].view.waiting {
+                if answers.get_view(w.0) is .Some(a) {
+                    for k in t.all[i].keys {
+                        if k.0 == w.0 { taken.push((k.1.clone(), a.to_owned())) }
+                    }
+                } else {
+                    left.push((w.0.clone(), w.1.clone()))
+                }
+            }
+            for a in taken {
+                // The newest answer to a question is the one that counts.
+                let kept: Vec<(str, std.json.Value)> = []
+                for old in t.all[i].answers {
+                    if old.0 != a.0 { kept.push((old.0.clone(), old.1.clone())) }
+                }
+                kept.push((a.0.clone(), a.1.clone()))
+                t.all[i].answers = kept
+            }
+            let done = left.is_empty()
+            t.all[i].view.waiting = left
+            t.all[i].changed(at)
+            if done { t.all[i].view.status = .Working }
+            (true, done)
+        }
+        if ready { let _ = queue.send(id.clone()) }
+        known
+    }
+
+    fn cancel(id: str, principal: str) -> bool {
+        let at = std.sys.Clock.wall()
+        let now = std.sys.Clock.now()
+        table.with { mut t =>
+            sweep(mut t, now)
+            let .Some(i) = owned_by(t, id, principal) else { return false }
+            if !t.all[i].view.status.is_final() {
+                std.sync.Shared.with(t.all[i].gone, { g => g.store(true, .Release) })
+                t.all[i].view.status = .Cancelled
+                t.all[i].view.waiting = []
+                t.all[i].changed(at)
+                t.all[i].forget_call()
+            }
+            true
+        }
+    }
+
+    fn next(timeout_ns: u64) -> Option<TaskRun> {
+        let got = queue.recv_timeout(timeout_ns)
+        let now = std.sys.Clock.now()
+        // Also when there is nothing to run, so that a task past its lifetime hears that it should stop.
+        table.with { mut t => sweep(mut t, now) }
+        let .Ok(id) = got else { return .None }
+        table.with { mut t =>
+            let .Some(i) = index_of(t, id) else { return .None }
+            if !(t.all[i].view.status is .Working) { return .None }
+            .Some(TaskRun {
+                id: id.clone(),
+                call: t.all[i].call.clone(),
+                inputs: object_of(t.all[i].answers),
+                state: t.all[i].state.clone(),
+                gone: std.sync.Shared.share(t.all[i].gone),
+                message: std.sync.Shared.share(t.all[i].message),
+            })
+        }
+    }
+
+    fn finish(id: str, outcome: TaskOutcome) -> Option<str> {
+        let at = std.sys.Clock.wall()
+        table.with { mut t =>
+            let .Some(i) = index_of(t, id) else { return .None }
+            if !(t.all[i].view.status is .Working) { return .None }
+            t.all[i].changed(at)
+            match outcome {
+                .Done(json) => {
+                    t.all[i].view.status = .Completed
+                    t.all[i].view.outcome = json.clone()
+                }
+                .Failed { error, message } => {
+                    t.all[i].view.status = .Failed
+                    t.all[i].view.outcome = error.clone()
+                    t.all[i].view.message = message.clone()
+                }
+                .Waiting { requests, state } => {
+                    let waiting: Vec<(str, str)> = []
+                    for r in requests {
+                        // Asking the same question again needs a new key on the wire.
+                        let wire = r.0.clone()
+                        let n: u64 = 1
+                        while t.all[i].keys.any({ k => k.0 == wire }) {
+                            n += 1
+                            wire = "${r.0}-$n"
+                        }
+                        t.all[i].keys.push((wire.clone(), r.0.clone()))
+                        waiting.push((wire, r.1.clone()))
+                    }
+                    t.all[i].view.status = .InputRequired
+                    t.all[i].view.waiting = waiting
+                    t.all[i].state = state.clone()
+                }
+            }
+            if t.all[i].view.status.is_final() { t.all[i].forget_call() }
+            .Some(t.all[i].call.principal.clone())
+        }
+    }
+
+    fn cancel_all() {
+        table.with { mut t =>
+            for i in 0..t.all.len_linear() { std.sync.Shared.with(t.all[i].gone, { g => g.store(true, .Release) }) }
+        }
+    }
+}
+
+priv const MAX_TASKS: u64 = 10_000
+/// What the calls of unfinished tasks may take together. One named caller gets a quarter.
+priv const MAX_TASK_BYTES: u64 = 268_435_456
+
+/// The task's fields, and its result, error or open questions when `detailed`.
+priv fn put_task(mut o: std.json.Writer, v: TaskView, detailed: bool) fails { std.json.Bad } {
+    o.field_str("taskId", v.id)
+    o.field_str("status", v.status.text())
+    opt_str(mut o, "statusMessage", v.message)
+    o.field_str("createdAt", std.time.format_rfc3339(v.created))
+    o.field_str("lastUpdatedAt", std.time.format_rfc3339(v.updated))
+    o.field_u64("ttlMs", v.ttl_ms)
+    o.field_u64("pollIntervalMs", v.poll_ms)
+    if !detailed { return }
+    match v.status {
+        .Completed => o.field_raw("result", v.outcome)?,
+        .Failed => o.field_raw("error", v.outcome)?,
+        .InputRequired => o.field_object("inputRequests") { mut w => for r in v.waiting { w.field_raw(r.0, r.1)? } },
+        _ => (),
+    }
+}
+
+/// Tells clients listening for this task what it looks like now.
+priv fn announce_task(id: str, principal: str) needs { TaskStore, Hub } {
+    let .Some(v) = TaskStore.get(id, principal) else { return }
+    let w = std.json.Writer.new()
+    w.object { mut o => put_task(mut o, v, true) ?? () }
+    Hub.publish(.TaskChanged { id: id.clone(), task: w.finish(), revision: v.revision })
+}
+
+/// Runs queued tasks until `stop`.
+priv fn work_tasks(options: Options, parking: Parking, stop: std.sync.Atomic<bool>) needs { Handler, Hub, TaskStore, Waits } {
+    while !stop.load(.Acquire) {
+        if move TaskStore.next(100_000_000) is .Some(run) {
+            run_task(run, options, parking)
+            TaskRun.close(move run)
+        }
+    }
+}

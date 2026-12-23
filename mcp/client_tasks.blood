@@ -1,0 +1,365 @@
+/// The Tasks extension, `io.modelcontextprotocol/tasks`: tool calls that outlive their request.
+///
+/// All of this needs `Config.tasks`. Then `call_tool` waits by itself, and `start_tool` is for
+/// programs that want to do something else meanwhile, or to find the task again after a restart.
+namespace mcp.client
+
+pub struct Task {
+    /// Store it to come back to the task later. It may be all that protects the task, so treat it as
+    /// a secret.
+    pub id: str,
+    pub state: TaskState,
+    /// What the server says about it, for people to read. Often empty.
+    pub message: str = "",
+    /// How long the server keeps the task, from its creation. Nothing means for good.
+    pub ttl_ms: Option<u64> = .None,
+    /// How often the server wants to be asked.
+    pub poll_ms: Option<u64> = .None,
+    /// The task as it was sent.
+    pub raw: std.json.Value,
+}
+
+pub enum TaskState {
+    Working,
+    /// It has questions. `wait_task` puts them to `App.answer`.
+    InputRequired,
+    /// The tool's result, which can say that the tool failed.
+    Completed(mcp.ToolResult),
+    /// The request itself failed.
+    Failed(mcp.RpcError),
+    Cancelled,
+    /// A state this SDK does not know.
+    Unknown(str),
+}
+
+@derive(Copy, Eq)
+pub enum NoResult {
+    Cancelled,
+    /// The server does not know the task, or no longer.
+    Vanished,
+    /// `Waiting.most_ms` is over. The task still runs.
+    StillRunning,
+}
+
+pub fn NoResult.message(n: NoResult) -> str {
+    match n {
+        .Cancelled => "the task was cancelled",
+        .Vanished => "the server does not have the task, or no longer",
+        .StillRunning => "the task is still running",
+    }
+}
+
+pub enum Started {
+    /// The tool answered right away.
+    Done(mcp.ToolResult),
+    Task(Task),
+}
+
+@derive(Copy)
+pub struct Waiting {
+    /// When to give up. The task goes on. `0` waits until it ends.
+    pub most_ms: u64 = 0,
+    /// Lets the server report changes of a slow task, instead of asking for them again and again.
+    pub listen: bool = true,
+}
+
+/// Calls a tool and returns at once if the server makes it a task. Whether it does is up to the server.
+pub fn Client.start_tool(c: Client, name: str, args: std.json.Value) -> Started
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    check_tasks_on(c)?
+    let r = call_raw(c, name, args)?
+    if !is_task(r) { return .Done(mcp.read_tool_result(r)) }
+    let id = id_of(r)?
+    // A task may be over already, but only `tasks/get` has the result.
+    if read_task(r) is .Some(t) { if t.state is .Working { return .Task(t.clone()) } }
+    .Task(c.get_task(id)?)
+}
+
+/// Looks at a task.
+pub fn Client.get_task(c: Client, id: str) -> Task
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    check_tasks_on(c)?
+    let r = about_task(c, "tasks/get", id, "")?
+    let .Some(t) = read_task(r) else { fail .Protocol("the answer to tasks/get is not a task") }
+    if t.id != id { fail .Protocol("the answer to tasks/get is about another task") }
+    t
+}
+
+/// Asks the server to stop a task. It may finish all the same, so look at it if you need to know.
+pub fn Client.cancel_task(c: Client, id: str)
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    check_tasks_on(c)?
+    let _ = about_task(c, "tasks/cancel", id, "")?
+}
+
+/// Waits for a task's end and returns the tool's result. Meanwhile the task's questions go to
+/// `App.answer`, and its status, whenever that changes, to `App.notified` as `notifications/tasks`.
+///
+/// A connection that breaks is tried again a few times. If this fails anyway, the task goes on, and
+/// you can wait for it again.
+pub fn Client.wait_task(c: Client, id: str, how: Waiting = Waiting {}) -> mcp.ToolResult
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    check_tasks_on(c)?
+    wait_from(c, id, how, 0)?
+}
+
+priv fn check_tasks_on(c: Client) fails { Failure } {
+    if !c.config.tasks { fail .Invalid("tasks are not turned on in mcp.client.Config") }
+}
+
+priv fn is_task(r: std.json.Value) -> bool { mcp.text_field(r, "resultType") == .Some("task") }
+
+/// Ids go into a header, so a huge one would only fail later and less clearly.
+priv const MAX_ID: u64 = 4_096
+
+priv fn id_of(r: std.json.Value) -> str fails { Failure } {
+    let id = mcp.text_field(r, "taskId") ?? ""
+    if id.is_empty() || id.len() > MAX_ID { fail .Protocol("a task without a usable id") }
+    id
+}
+
+/// `call_tool`, once the server made it the task `r`.
+priv fn finish_task(c: Client, r: std.json.Value) -> mcp.ToolResult
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let id = id_of(r)?
+    let first: u64 = if read_task(r) is .Some(t) { if t.state is .Working { interval_of(t) } else { 0 } } else { 0 }
+    match (try wait_from(c, id, Waiting {}, first)) {
+        .Ok(done) => done,
+        .Err(e) => {
+            // Nobody else knows this task, so nobody could come back to it.
+            if e is .Unanswered(_) | .Protocol(_) | .Invalid(_) { let _ = try c.cancel_task(id) }
+            fail e
+        }
+    }
+}
+
+/// Sends a request about a task. `more` is further members, each after a comma.
+priv fn about_task(c: Client, method: str, id: str, more: str) -> std.json.Value
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    if id.is_empty() || id.len() > MAX_ID { fail .Invalid("not a task id") }
+    match (try send(c, method, "{\"taskId\":${std.json.Value.Str(id.clone()).encode()}$more}", [])) {
+        .Ok(r) => {
+            if (mcp.text_field(r, "resultType") ?? "complete") != "complete" { fail .Protocol("unexpected result type for $method") }
+            r
+        }
+        .Err(.Rpc(e)) => if e.code == mcp.INVALID_PARAMS { fail .NoResult { task: id.clone(), why: .Vanished } } else { fail .Rpc(e.clone()) },
+        .Err(e) => fail e,
+    }
+}
+
+/// Nothing if `v` is not a task, or says that it is over without saying how.
+priv fn read_task(v: std.json.Value) -> Option<Task> {
+    let id = mcp.text_field(v, "taskId") ?? ""
+    let status = mcp.text_field(v, "status") ?? ""
+    if id.is_empty() || status.is_empty() { return .None }
+    let state: TaskState = match status {
+        "working" => .Working,
+        "input_required" => .InputRequired,
+        "cancelled" => .Cancelled,
+        "completed" => {
+            let .Some(r) = v.get_view("result") else { return .None }
+            if !r.is_object() { return .None }
+            .Completed(mcp.read_tool_result(r))
+        }
+        "failed" => {
+            let .Some(e) = v.get_view("error") else { return .None }
+            if !e.is_object() { return .None }
+            .Failed(mcp.read_error(e))
+        }
+        _ => .Unknown(status),
+    }
+    .Some(Task { id, state, message: mcp.text_field(v, "statusMessage") ?? "", ttl_ms: millis_of(v, "ttlMs"), poll_ms: millis_of(v, "pollIntervalMs"), raw: v.clone() })
+}
+
+/// A number of milliseconds, or nothing if there is none that makes sense.
+priv fn millis_of(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(m) = v.get_view(key) else { return .None }
+    let n = m.as_i64() ?? -1
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+
+/// What the server suggests, if that is neither a flood nor forever.
+priv fn interval_of(t: Task) -> u64 { std.num.clamp(t.poll_ms ?? 2_000, 500, 60_000) }
+
+/// A task that is asked about this rarely is better listened to, because its end is noticed at once.
+priv const LISTEN_FROM_MS: u64 = 5_000
+/// So is one that has been asked about this often, because that is cheaper.
+priv const LISTEN_AFTER: u64 = 10
+/// How long to trust a stream that says nothing about the task.
+priv const LISTEN_FOR_MS: u64 = 300_000
+/// How many questions one task may ask, in up to `MAX_ROUNDS` rounds.
+priv const MAX_QUESTIONS: u64 = 64
+/// How many looks in a row may show only questions that have been answered.
+priv const MAX_STALE: u64 = 30
+/// How often a request about a task is sent before a broken connection counts.
+priv const MAX_SENDS: u64 = 5
+/// How long past its lifetime a task may still end.
+priv const GRACE_MS: u64 = 60_000
+
+/// What a wait remembers between looks.
+priv struct Watch {
+    id: str,
+    /// Keys of the questions that have been answered.
+    answered: Vec<str> = [],
+    /// How often there were new ones.
+    rounds: u64 = 0,
+    stale: u64 = 0,
+    /// The status last passed on.
+    told: str = "",
+}
+
+/// Waits for a task, looking for the first time after `first_ms`.
+priv fn wait_from(c: Client, id: str, how: Waiting, first_ms: u64) -> mcp.ToolResult
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let since = std.time.Timer.start()
+    let w = Watch { id: id.clone() }
+    let listen = how.listen
+    let looks: u64 = 0
+    let pause = first_ms
+    let news: Option<Task> = .None
+    loop {
+        let t: Task = if std.mem.replace(mut news, .None) is .Some(n) { n } else {
+            nap(if how.most_ms == 0 { pause } else { std.num.min(pause, how.most_ms) })?
+            looks += 1
+            look(c, id)?
+        }
+        if take_in(c, mut w, t)? is .Some(r) { return r }
+        let gone = since.elapsed_ms()
+        if t.ttl_ms is .Some(ttl) { if gone > GRACE_MS && gone - GRACE_MS > ttl { fail .NoResult { task: id.clone(), why: .Vanished } } }
+        if how.most_ms > 0 && gone >= how.most_ms { fail .NoResult { task: id.clone(), why: .StillRunning } }
+        let left = if how.most_ms == 0 { LISTEN_FOR_MS } else { how.most_ms - gone }
+        pause = std.num.min(interval_of(t), left)
+        if listen && w.stale == 0 && (interval_of(t) >= LISTEN_FROM_MS || looks >= LISTEN_AFTER) {
+            let most = std.num.min(left, LISTEN_FOR_MS)
+            let from = std.time.Timer.start()
+            news = next_state(c, mut w, most)
+            if news is .None {
+                // It should have lasted until its time was up. If not, asking is more reliable.
+                if from.elapsed_ms() < most { listen = false } else { pause = 0 }
+            }
+        }
+    }
+}
+
+/// `get_task`, not giving up on the first broken connection.
+priv fn look(c: Client, id: str) -> Task
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    for n in 1..MAX_SENDS {
+        match (try c.get_task(id)) {
+            .Ok(t) => return t.clone(),
+            .Err(.Network(_)) => nap(backoff_ms(n))?,
+            .Err(e) => fail e,
+        }
+    }
+    c.get_task(id)?
+}
+
+/// Deals with what a task is now. Returns the result if there is one.
+priv fn take_in(c: Client, mut w: Watch, t: Task) -> Option<mcp.ToolResult>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    tell(mut w, t)
+    match t.state {
+        .Working => {
+            w.stale = 0
+            .None
+        }
+        .InputRequired => {
+            answer_task(c, mut w, t)?
+            .None
+        }
+        .Completed(r) => .Some(r.clone()),
+        .Failed(e) => fail .Rpc(e.clone()),
+        .Cancelled => fail .NoResult { task: t.id.clone(), why: .Cancelled },
+        .Unknown(_) => fail .Protocol("the task has a status that does not exist"),
+    }
+}
+
+/// Passes a task's status on, if it is news.
+priv fn tell(mut w: Watch, t: Task) needs { App } {
+    let now = "${mcp.text_field(t.raw, "status") ?? ""} ${t.message}"
+    if now == w.told { return }
+    w.told = now
+    App.notified("notifications/tasks", t.raw)
+}
+
+/// Answers what has not been answered yet. The same question may come under a new key, and is then
+/// asked again, but not forever.
+priv fn answer_task(c: Client, mut w: Watch, t: Task)
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let fresh = std.json.Writer.new()
+    fresh.begin_object()
+    let any = false
+    if t.raw.get_view("inputRequests") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if w.answered.contains(keys[i]) { continue }
+            if w.answered.len() >= MAX_QUESTIONS { fail .Protocol("the task keeps asking for input") }
+            w.answered.push(keys[i].clone())
+            fresh.field_raw(keys[i], values[i].encode()) ?? ()
+            any = true
+        }
+    }
+    fresh.end_object()
+    if !any {
+        // The server may need a moment to notice an answer.
+        w.stale += 1
+        if w.stale > MAX_STALE { fail .Protocol("the task waits for input that it was given, or that it does not name") }
+        return
+    }
+    w.stale = 0
+    w.rounds += 1
+    if w.rounds > MAX_ROUNDS { fail .Protocol("the task keeps asking for input") }
+    let answers = answers_to(std.json.Value.parse("{\"inputRequests\":${fresh.finish()}}") ?? .Null)?
+    for n in 1..=MAX_SENDS {
+        match (try about_task(c, "tasks/update", w.id, answers)) {
+            // If the task is gone, the next look says so.
+            .Ok(_) | .Err(.NoResult { .. }) => return,
+            // The server ignores what it already knows, so sending this twice does no harm.
+            .Err(.Network(why)) => if n == MAX_SENDS { fail .Network(why.clone()) } else { nap(backoff_ms(n))? },
+            .Err(e) => fail e,
+        }
+    }
+}
+
+/// Listens until the task is no longer working. Nothing if that did not happen, for whatever reason.
+priv fn next_state(c: Client, mut w: Watch, most_ms: u64) -> Option<Task>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+{
+    let found: Option<Task> = .None
+    let want = mcp.Filter { tasks: [w.id.clone()] }
+    let _ = try listen_once(c, want, Patience { quiet_ms: 60_000, total_ms: most_ms, first_ms: 10_000 }) { change =>
+        let now: Option<Task> = match change {
+            // It may have moved on between the last look and now, and servers need not say so.
+            .Agreed(f) => if f.tasks.is_empty() { return false } else { (try c.get_task(w.id)).ok() },
+            .Task(t) => .Some(t.clone()),
+            _ => .None,
+        }
+        let .Some(t) = now else { return false }
+        if t.state is .Working {
+            tell(mut w, t)
+            return true
+        }
+        found = .Some(t)
+        false
+    }
+    found
+}

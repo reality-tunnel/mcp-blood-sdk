@@ -1,0 +1,27 @@
+namespace probe
+
+fn answer(line: [u8]) -> str {
+    let v = std.json.Value.parse_bytes(line) catch { std.json.Bad { .. } => return "{\"unknown\":\"not JSON\"}" }
+    if mcp.text_field(v, "op") == .Some("events") { mcp.client.probe_events(v) } else { mcp.probe_run(v) }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let buf = std.bytes.Bytes.new()
+        loop {
+            let n = std.sys.Stdio.read_in(mut buf)?
+            if n == 0 { return }
+            let from: u64 = 0
+            let out: str = ""
+            loop {
+                let nl = std.bytes.find_byte(buf, from, buf.len(), '\n')
+                if nl == buf.len() { break }
+                out.push(answer(buf.view_of()[from..nl]))
+                out.push("\n")
+                from = nl + 1
+            }
+            buf.consume(from)
+            if !out.is_empty() { std.sys.Stdio.write_out(out)? }
+        }
+    }
+}

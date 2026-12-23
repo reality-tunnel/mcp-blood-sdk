@@ -1,0 +1,225 @@
+/// Sending events to callback URLs: the Standard Webhooks signature, proof that an endpoint wants
+/// the events, and retries.
+namespace mcp
+
+@derive(Copy)
+pub enum CallbackTrust {
+    Refuse,
+    /// Send a challenge first, and deliver only once the endpoint has echoed it.
+    Verify,
+    /// You know that this endpoint wants events, because it is on your allowlist or was confirmed
+    /// some other way.
+    Trust,
+}
+
+@derive(Copy)
+pub struct CallbackRule {
+    pub trust: CallbackTrust,
+    /// Allows `http` and private addresses. For tests: it opens your network to subscribers.
+    pub insecure: bool = false,
+}
+
+@derive(Copy)
+pub struct RetryPolicy {
+    /// Counts the first attempt.
+    pub attempts: u64 = 5,
+    pub first_delay_ms: u64 = 2_000,
+    /// Each delay is this many times the one before.
+    pub factor: u64 = 4,
+    /// No attempt starts later than this after the first.
+    pub window_ms: u64 = 900_000,
+}
+
+pub enum Posted {
+    Answer { status: u16, body: str },
+    /// `"connection_refused"`, `"timeout"` or `"tls_error"`.
+    Failed(str),
+    /// The URL leads to an address that may not be contacted.
+    Blocked,
+}
+
+/// Decides which callbacks are acceptable, and sends to them.
+///
+/// To add an allowlist, wrap `Webhooks.Send` in a layer that overrides `rule` and ends in `..`.
+pub shareable service Webhooks {
+    fn rule(principal: str, url: str) -> CallbackRule;
+    fn retry(_url: str) -> RetryPolicy { RetryPolicy {} }
+    /// Sends one POST without following redirects.
+    fn post(url: str, headers: Vec<(str, str)>, body: str, insecure: bool) -> Posted;
+    /// Called when a delivery is given up on.
+    fn abandoned(_d: Delivery, _failure: str) {}
+}
+
+/// No webhooks. Polling and streams still work.
+pub layer Webhooks.Off: Webhooks {
+    fn rule(_principal: str, _url: str) -> CallbackRule { CallbackRule { trust: .Refuse } }
+    fn post(_url: str, _headers: Vec<(str, str)>, _body: str, _insecure: bool) -> Posted { .Blocked }
+}
+
+/// Sends over HTTPS to any public address, once the endpoint has answered a challenge. The address
+/// is checked when connecting, so a name that later points inside your network is refused.
+pub layer Webhooks.Send: Webhooks
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    fn rule(_principal: str, _url: str) -> CallbackRule { CallbackRule { trust: .Verify } }
+
+    fn post(url: str, headers: Vec<(str, str)>, body: str, insecure: bool) -> Posted {
+        let config = http.ClientFetchConfig { allow_http: insecure, allow_private_ips: insecure }
+        provide { http.ClientFetch(config) } { post_with(url, headers, body) }
+    }
+}
+
+priv fn post_with(url: str, headers: Vec<(str, str)>, body: str) -> Posted needs { http.Client } {
+    let limits = http.ClientTimeout { connect_ms: 5_000, headers_ms: 5_000, total_ms: 10_000, idle_ms: 5_000 }
+    let req = http.ClientRequest.post(url).with_json_body(body).with_timeout(limits).with_max_response_bytes(16_384)
+    for h in headers {
+        req = (move req).with_header(h.0, h.1) catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. }
+                | http.InvalidHeader.EmptyBearerToken => return .Failed("connection_refused"),
+        }
+    }
+    let r = http.Client.execute(req) catch {
+        e => return match e {
+            .Request { kind, .. } => match kind {
+                .Timeout { .. } => .Failed("timeout"),
+                .Tls { .. } => .Failed("tls_error"),
+                .Insecure | .InvalidUrl { .. } => .Blocked,
+                .Connect { detail } => if detail.contains("private address") { .Blocked } else { .Failed("connection_refused") },
+                _ => .Failed("connection_refused"),
+            },
+            // The endpoint answered, with more than anyone needs to read.
+            .Response { status, .. } => .Answer { status, body: "" },
+        },
+    }
+    .Answer { status: r.status, body: std.text.from_utf8_lossy(r.body) }
+}
+
+/// The key inside a Standard Webhooks secret, or nothing if it is not one.
+pub fn webhook_key(secret: str) -> Option<Vec<u8>> {
+    if !secret.starts_with("whsec_") { return .None }
+    let key = std.enc.base64_decode_vec(secret[6..], std.enc.Base64.Standard) catch { std.Malformed { .. } => return .None }
+    if key.len() < 24 || key.len() > 64 { return .None }
+    .Some(key)
+}
+
+/// One signature as Standard Webhooks writes it. `at` is the timestamp as its header has it.
+pub fn webhook_signature(key: [u8], message: str, at: str, body: [u8]) -> str {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update("$message.$at.")
+    m.update(body)
+    let sum = m.finish()
+    "v1,${std.enc.base64_str(sum, std.enc.Base64.Standard)}"
+}
+
+priv fn sign_webhook(d: Delivery, at_s: i64) -> Vec<(str, str)> {
+    let marks: Vec<str> = []
+    for s in d.secrets {
+        if webhook_key(s) is .Some(key) {
+            marks.push(webhook_signature(key, d.message, "$at_s", d.body))
+        }
+    }
+    [
+        ("webhook-id", d.message.clone()),
+        ("webhook-timestamp", "$at_s"),
+        ("webhook-signature", std.text.join(marks, " ")),
+        ("X-MCP-Subscription-Id", d.subscription.clone()),
+    ]
+}
+
+priv fn send_webhook(d: Delivery) -> Posted needs { Webhooks, std.sys.Clock } {
+    let rule = Webhooks.rule(d.principal, d.url)
+    if rule.trust is .Refuse { return .Blocked }
+    Webhooks.post(d.url, sign_webhook(d, std.time.wall_ns() / 1_000_000_000), d.body, rule.insecure)
+}
+
+/// The category clients are told. Never anything the endpoint itself said.
+priv fn failure_of(p: Posted) -> str {
+    match p {
+        .Answer { status, .. } => if status >= 200 && status < 300 { "" } else if status >= 500 { "http_5xx" } else { "http_4xx" },
+        .Failed(why) => why.clone(),
+        .Blocked => "connection_refused",
+    }
+}
+
+/// Sends what is due until `stop`.
+priv fn work_webhooks(stop: std.sync.Atomic<bool>) needs { Events, Webhooks, std.sys.Clock } {
+    while !stop.load(.Acquire) {
+        let batch = Events.due(1)
+        if batch.is_empty() { std.time.sleep(std.time.millis(50)) }
+        for d in batch {
+            let got = send_webhook(d)
+            let failure = failure_of(got)
+            let again: Option<u64> = if failure.is_empty() || refuses_for_good(got) { .None } else { next_try(d) }
+            Events.settle(d, failure, again)
+            if again is .None && !failure.is_empty() { Webhooks.abandoned(d, failure) }
+        }
+    }
+}
+
+priv fn refuses_for_good(p: Posted) -> bool {
+    match p {
+        .Answer { status, .. } => status == 410 || status == 413,
+        .Blocked => true,
+        .Failed(_) => false,
+    }
+}
+
+priv fn next_try(d: Delivery) -> Option<u64> needs { Webhooks, std.sys.Clock } {
+    let policy = Webhooks.retry(d.url)
+    if d.attempt >= policy.attempts { return .None }
+    let window = std.num.min(policy.window_ms, 1_000_000_000_000)
+    let delay = policy.first_delay_ms
+    for _i in 1..d.attempt {
+        // Checked before multiplying, because an overflow would end the process.
+        if policy.factor > 0 && delay > window / policy.factor { return .None }
+        delay *= policy.factor
+    }
+    if delay > window { return .None }
+    let at = std.sys.Clock.now() + delay * 1_000_000
+    if at > d.since_ns + window * 1_000_000 { return .None }
+    .Some(at)
+}
+
+priv fn callback_failed(reason: str) -> RpcError {
+    RpcError { code: CALLBACK_FAILED, message: "The callback endpoint could not be verified", data: "{\"reason\":\"$reason\"}" }
+}
+
+/// Refuses a callback URL that could never be delivered to.
+priv fn check_callback(url: str, rule: CallbackRule) -> str fails { RpcError } {
+    let u = http.parse_url(url) catch { http.BadUrl { .. } => fail RpcError.invalid_params("delivery.url is not a valid URL") }
+    if rule.insecure { return u.host.clone() }
+    if !(u.scheme is .Https) { fail RpcError.invalid_params("delivery.url must use https") }
+    let host = std.text.lower(u.host)
+    let bare: str = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    if http.is_private(bare) || host == "localhost" || host.ends_with(".localhost") {
+        fail RpcError.invalid_params("delivery.url must lead to a public address")
+    }
+    host
+}
+
+/// Makes the endpoint prove that it wants this caller's events.
+priv fn verify_callback(interest: Interest, url: str, secret: str, id: str, host: str, rule: CallbackRule)
+    needs { Events, Webhooks, std.sys.Random, std.sys.Clock }
+    fails { RpcError }
+{
+    if rule.trust is .Trust || Events.is_verified(interest.principal, url) { return }
+    // Each check keeps a request busy for up to ten seconds.
+    if !Events.may_challenge(host, interest.principal) {
+        fail RpcError { code: RESOURCE_EXHAUSTED, message: "Too many callback checks for this host or caller", data: "{\"limit\":\"verifications\"}" }
+    }
+    let nonce = random_id("")
+    let d = Delivery {
+        key: 0, subscription: id.clone(), principal: interest.principal.clone(), url: url.clone(), secrets: [secret.clone()],
+        message: random_id("msg_verification_"), body: "{\"type\":\"verification\",\"challenge\":\"$nonce\"}", attempt: 1, since_ns: 0,
+    }
+    match send_webhook(d) {
+        .Blocked => fail RpcError.invalid_params("delivery.url must lead to a public address"),
+        .Failed(why) => fail callback_failed(why),
+        .Answer { status, body } => {
+            if status < 200 || status >= 300 { fail callback_failed(if status >= 500 { "http_5xx" } else { "http_4xx" }) }
+            let echoed = text_field(std.json.Value.parse(body) ?? .Null, "challenge") ?? ""
+            if !std.crypto.ct_eq(echoed, nonce) { fail callback_failed("challenge_failed") }
+        }
+    }
+    Events.set_verified(interest.principal, url)
+}

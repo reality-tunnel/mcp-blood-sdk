@@ -1,0 +1,259 @@
+/// Wire encoding of the types in `types.blood`.
+namespace mcp
+
+priv fn opt_str(mut o: std.json.Writer, name: str, v: str) {
+    if !v.is_empty() { o.field_str(name, v) }
+}
+
+priv fn opt_bool(mut o: std.json.Writer, name: str, v: Option<bool>) {
+    if v is .Some(b) { o.field_bool(name, b) }
+}
+
+priv fn opt_raw(mut o: std.json.Writer, name: str, json: str) fails { std.json.Bad } {
+    if !json.is_empty() { o.field_raw(name, json)? }
+}
+
+priv fn put_icons(mut o: std.json.Writer, icons: Vec<Icon>) {
+    if icons.is_empty() { return }
+    o.field_array("icons") { mut a =>
+        for icon in icons {
+            a.object { mut i =>
+                i.field_str("src", icon.src)
+                opt_str(mut i, "mimeType", icon.mime_type)
+                if !icon.sizes.is_empty() {
+                    i.field_array("sizes") { mut z => for size in icon.sizes { z.str(size) } }
+                }
+                opt_str(mut i, "theme", icon.theme)
+            }
+        }
+    }
+}
+
+priv fn role_text(r: Role) -> str {
+    match r {
+        .User => "user",
+        .Assistant => "assistant",
+    }
+}
+
+priv fn put_annotations(mut o: std.json.Writer, annotations: Option<Annotations>) {
+    if annotations is .Some(a) {
+        o.field_object("annotations") { mut w =>
+            if !a.audience.is_empty() {
+                w.field_array("audience") { mut z => for r in a.audience { z.str(role_text(r)) } }
+            }
+            if a.priority is .Some(p) { w.field_f64("priority", p) }
+            opt_str(mut w, "lastModified", a.last_modified)
+        }
+    }
+}
+
+pub fn put_implementation(mut o: std.json.Writer, i: Implementation) {
+    o.field_str("name", i.name)
+    opt_str(mut o, "title", i.title)
+    o.field_str("version", i.version)
+    opt_str(mut o, "description", i.description)
+    opt_str(mut o, "websiteUrl", i.website_url)
+    put_icons(mut o, i.icons)
+}
+
+pub fn put_capabilities(mut o: std.json.Writer, c: Capabilities) {
+    if c.tools {
+        o.field_object("tools") { mut w => if c.tools_changed { w.field_bool("listChanged", true) } }
+    }
+    if c.prompts {
+        o.field_object("prompts") { mut w => if c.prompts_changed { w.field_bool("listChanged", true) } }
+    }
+    if c.resources {
+        o.field_object("resources") { mut w =>
+            if c.resources_changed { w.field_bool("listChanged", true) }
+            if c.resources_subscribe { w.field_bool("subscribe", true) }
+        }
+    }
+    if c.completions { o.field_object("completions") { mut _w => () } }
+    if c.logging { o.field_object("logging") { mut _w => () } }
+    if c.tasks || c.events {
+        o.field_object("extensions") { mut x =>
+            if c.tasks { x.field_object(TASKS_EXTENSION) { mut _w => () } }
+            if c.events {
+                x.field_object(EVENTS_EXTENSION) { mut w => if c.events_changed { w.field_bool("listChanged", true) } }
+            }
+        }
+    }
+}
+
+pub fn put_tool(mut a: std.json.Writer, t: Tool) fails { std.json.Bad } {
+    a.object { mut o =>
+        o.field_str("name", t.name)
+        opt_str(mut o, "title", t.title)
+        opt_str(mut o, "description", t.description)
+        o.field_raw("inputSchema", t.input_schema)?
+        opt_raw(mut o, "outputSchema", t.output_schema)?
+        if t.annotations is .Some(n) {
+            o.field_object("annotations") { mut w =>
+                opt_str(mut w, "title", n.title)
+                opt_bool(mut w, "readOnlyHint", n.read_only)
+                opt_bool(mut w, "destructiveHint", n.destructive)
+                opt_bool(mut w, "idempotentHint", n.idempotent)
+                opt_bool(mut w, "openWorldHint", n.open_world)
+            }
+        }
+        put_icons(mut o, t.icons)
+        opt_raw(mut o, "_meta", t.meta)?
+    }
+}
+
+priv fn put_resource_fields(mut o: std.json.Writer, r: Resource) fails { std.json.Bad } {
+    o.field_str("uri", r.uri)
+    o.field_str("name", r.name)
+    opt_str(mut o, "title", r.title)
+    opt_str(mut o, "description", r.description)
+    opt_str(mut o, "mimeType", r.mime_type)
+    if r.size is .Some(n) { o.field_u64("size", n) }
+    put_annotations(mut o, r.annotations)
+    put_icons(mut o, r.icons)
+    opt_raw(mut o, "_meta", r.meta)?
+}
+
+pub fn put_resource(mut a: std.json.Writer, r: Resource) fails { std.json.Bad } {
+    a.object { mut o => put_resource_fields(mut o, r)? }
+}
+
+pub fn put_template(mut a: std.json.Writer, t: ResourceTemplate) fails { std.json.Bad } {
+    a.object { mut o =>
+        o.field_str("uriTemplate", t.uri_template)
+        o.field_str("name", t.name)
+        opt_str(mut o, "title", t.title)
+        opt_str(mut o, "description", t.description)
+        opt_str(mut o, "mimeType", t.mime_type)
+        put_annotations(mut o, t.annotations)
+        put_icons(mut o, t.icons)
+        opt_raw(mut o, "_meta", t.meta)?
+    }
+}
+
+pub fn put_prompt(mut a: std.json.Writer, p: Prompt) fails { std.json.Bad } {
+    a.object { mut o =>
+        o.field_str("name", p.name)
+        opt_str(mut o, "title", p.title)
+        opt_str(mut o, "description", p.description)
+        if !p.arguments.is_empty() {
+            o.field_array("arguments") { mut z =>
+                for arg in p.arguments {
+                    z.object { mut w =>
+                        w.field_str("name", arg.name)
+                        opt_str(mut w, "title", arg.title)
+                        opt_str(mut w, "description", arg.description)
+                        if arg.required { w.field_bool("required", true) }
+                    }
+                }
+            }
+        }
+        put_icons(mut o, p.icons)
+        opt_raw(mut o, "_meta", p.meta)?
+    }
+}
+
+priv fn base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, std.enc.Base64.Standard) }
+
+pub fn put_contents(mut a: std.json.Writer, c: ResourceContents) fails { std.json.Bad } {
+    a.object { mut o =>
+        o.field_str("uri", c.uri)
+        opt_str(mut o, "mimeType", c.mime_type)
+        match c.body {
+            .Text(text) => o.field_str("text", text),
+            .Blob(data) => o.field_str("blob", base64(data)),
+        }
+        opt_raw(mut o, "_meta", c.meta)?
+    }
+}
+
+pub fn put_content(mut a: std.json.Writer, c: Content) fails { std.json.Bad } {
+    a.object { mut o =>
+        match c.kind {
+            .Text(text) => {
+                o.field_str("type", "text")
+                o.field_str("text", text)
+            }
+            .Image { data, mime_type } => {
+                o.field_str("type", "image")
+                o.field_str("data", base64(data))
+                o.field_str("mimeType", mime_type)
+            }
+            .Audio { data, mime_type } => {
+                o.field_str("type", "audio")
+                o.field_str("data", base64(data))
+                o.field_str("mimeType", mime_type)
+            }
+            .Link(resource) => {
+                o.field_str("type", "resource_link")
+                put_resource_fields(mut o, resource)?
+            }
+            .Embedded(contents) => {
+                o.field_str("type", "resource")
+                o.key("resource")
+                put_contents(mut o, contents)?
+            }
+        }
+        // A link carries its own annotations and `_meta`.
+        if !(c.kind is .Link(_)) {
+            put_annotations(mut o, c.annotations)
+            opt_raw(mut o, "_meta", c.meta)?
+        }
+    }
+}
+
+pub fn put_tool_result(mut o: std.json.Writer, r: ToolResult) fails { std.json.Bad } {
+    o.field_array("content") { mut a => for c in r.content { put_content(mut a, c)? } }
+    opt_raw(mut o, "structuredContent", r.structured)?
+    if r.is_error { o.field_bool("isError", true) }
+}
+
+pub fn put_prompt_result(mut o: std.json.Writer, r: PromptResult) fails { std.json.Bad } {
+    opt_str(mut o, "description", r.description)
+    o.field_array("messages") { mut a =>
+        for m in r.messages {
+            a.object { mut w =>
+                w.field_str("role", role_text(m.role))
+                w.key("content")
+                put_content(mut w, m.content)?
+            }
+        }
+    }
+}
+
+pub fn put_input_request(mut o: std.json.Writer, r: InputRequest) fails { std.json.Bad } {
+    o.key(r.key)
+    put_input_body(mut o, r.kind)?
+}
+
+priv fn put_input_body(mut o: std.json.Writer, kind: InputKind) fails { std.json.Bad } {
+    o.object { mut w =>
+        match kind {
+            .Form { message, schema } => {
+                w.field_str("method", "elicitation/create")
+                w.field_object("params") { mut p =>
+                    p.field_str("mode", "form")
+                    p.field_str("message", message)
+                    p.field_raw("requestedSchema", schema)?
+                }
+            }
+            .Url { message, url } => {
+                w.field_str("method", "elicitation/create")
+                w.field_object("params") { mut p =>
+                    p.field_str("mode", "url")
+                    p.field_str("message", message)
+                    p.field_str("url", url)
+                }
+            }
+            .Sampling { params } => {
+                w.field_str("method", "sampling/createMessage")
+                w.field_raw("params", params)?
+            }
+            .Roots => {
+                w.field_str("method", "roots/list")
+                w.field_object("params") { mut _p => () }
+            }
+        }
+    }
+}

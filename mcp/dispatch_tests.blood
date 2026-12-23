@@ -1,0 +1,172 @@
+namespace mcp
+
+priv layer Sample: Handler {
+    fn info() -> Implementation { Implementation { name: "sample", version: "1" } }
+    fn capabilities() -> Capabilities { Capabilities { tools: true, resources: true, completions: true } }
+    fn tools(_cx: Context) -> Vec<Tool> {
+        [
+            Tool { name: "add", input_schema: r#"{"type":"object","properties":{"a":{"type":"integer","x-mcp-header":"A"}},"required":["a"]}"# },
+            Tool { name: "typed", output_schema: r#"{"type":"object","required":["n"]}"# },
+            Tool { name: "broken", input_schema: "{" },
+            Tool { name: "ask" },
+            Tool { name: "log" },
+        ]
+    }
+    fn call_tool(cx: Context, name: str, args: std.json.Value) -> ToolReply fails { RpcError } {
+        match name {
+            "typed" => .Done(ToolResult.json(r#"{"wrong":1}"#)),
+            "ask" => {
+                if cx.state is .Some(s) { return .Done(ToolResult.text("state $s")) }
+                .NeedInput(InputRequired { state: .Some("one"), requests: [InputRequest { key: "k", kind: .Url { message: "m", url: "https://e.example" } }] })
+            }
+            "log" => {
+                cx.log(.Debug, "1")
+                cx.log(.Error, "not json")
+                cx.progress(0.5)
+                .Done(ToolResult.text("logged"))
+            }
+            _ => .Done(ToolResult.text(args.encode())),
+        }
+    }
+    fn resources(_cx: Context) -> Vec<Resource> {
+        let all: Vec<Resource> = []
+        for i in 0u64..5 { all.push(Resource { uri: "r:$i", name: "r$i" }) }
+        all
+    }
+    fn complete(_request: CompletionRequest) -> Completion fails { RpcError } {
+        let c = Completion {}
+        for i in 0u64..150 { c.values.push("v$i") }
+        c
+    }
+}
+
+/// The frames `method` answers with, one per line, each behind its HTTP status (`-` for a
+/// notification).
+priv fn ask_sample(method: str, params: str, meta: str = "", headers: Option<Headers> = .None, principal: str = "") -> Vec<str>
+    needs { Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Random, std.sys.Clock }
+{
+    let lead: str = if params.is_empty() { "" } else { "$params," }
+    let caps = "\"io.modelcontextprotocol/clientCapabilities\":{\"elicitation\":{\"url\":{}}}"
+    let text = "{$lead\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",$caps$meta}}"
+    let call = Call { id: "7", method: method.clone(), params: std.json.Value.parse(text) ?? .Null, headers: headers.clone(), principal: principal.clone() }
+    let ch: std.sync.Channel<Frame> = std.sync.Channel.unbounded<Frame>()
+    provide { Sample } {
+        let options = Options { page_size: 2, state_key: b"secret" }
+        let parking = Parking.new()
+        let _ = answer(call, options, parking, ch.sink(), std.sync.Shared.new_atomic<bool>(false))
+        Parking.close(move parking)
+    }
+    let seen: Vec<str> = []
+    while (ch.try_recv()).ok() is .Some(f) {
+        match f {
+            .Notify(t) => seen.push("- $t"),
+            .Final { status, body } => seen.push("$status $body"),
+            .Open(_) => (),
+        }
+    }
+    std.sync.Channel.release(move ch)
+    seen
+}
+
+priv fn only(v: Vec<str>) -> str { if v.len() == 1 { v[0].clone() } else { "${v.len()} frames" } }
+
+test "arguments are validated before the tool runs" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        assert only(ask_sample("tools/call", r#""name":"add","arguments":{"a":2}"#)).contains(r#"{\"a\":2}"#)
+        let bad = only(ask_sample("tools/call", r#""name":"add","arguments":{}"#))
+        assert bad.starts_with("200 ") && bad.contains("\"isError\":true") && bad.contains("missing required property")
+        assert only(ask_sample("tools/call", r#""name":"nope""#)).contains("-32602")
+        assert only(ask_sample("tools/call", r#""name":"broken""#)).contains("-32603")
+        assert only(ask_sample("tools/call", r#""name":"typed""#)).contains("breaks its output schema")
+    }
+}
+
+test "undeclared capabilities are not served" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        assert only(ask_sample("prompts/list", "")).starts_with("404 ")
+        assert only(ask_sample("subscriptions/listen", r#""notifications":{}"#)).starts_with("404 ")
+        assert only(ask_sample("initialize", "")).contains("-32601")
+    }
+}
+
+test "lists come in pages" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        let first = only(ask_sample("resources/list", ""))
+        assert first.contains("r:1") && !first.contains("r:2") && first.contains("\"nextCursor\":\"Mg\"")
+        let last = only(ask_sample("resources/list", r#""cursor":"NA""#))
+        assert last.contains("r:4") && !last.contains("r:3") && !last.contains("nextCursor")
+        assert only(ask_sample("resources/list", r#""cursor":"bogus""#)).contains("Invalid cursor")
+        assert only(ask_sample("resources/list", r#""cursor":"OTk""#)).contains("Invalid cursor")
+        assert only(ask_sample("resources/list", r#""cursor":"""#)).contains("Invalid cursor")
+    }
+}
+
+test "completions stop at 100" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        let r = only(ask_sample("completion/complete", r#""ref":{"type":"ref/prompt","name":"p"},"argument":{"name":"a","value":""}"#))
+        assert r.contains("\"v99\"") && !r.contains("\"v100\"") && r.contains("\"hasMore\":true")
+    }
+}
+
+test "logs and progress are sent only when asked for" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        assert ask_sample("tools/call", r#""name":"log""#).len() == 1
+        let all = ask_sample("tools/call", r#""name":"log""#, r#","progressToken":9,"io.modelcontextprotocol/logLevel":"warning""#)
+        assert all.len() == 3
+        assert all[0].contains(r#""level":"error","data":"not json""#)
+        assert all[1].contains(r#""progressToken":9,"progress":0.5"#)
+        assert only(ask_sample("tools/call", r#""name":"log""#, r#","io.modelcontextprotocol/logLevel":"loud""#)).starts_with("400 ")
+    }
+}
+
+/// The value of `requestState` in a result.
+priv fn state_in(text: str) -> str {
+    let v = std.json.Value.parse(text[4..]) ?? .Null
+    if v.get_view("result") is .Some(r) { text_field(r, "requestState") ?? "" } else { "" }
+}
+
+test "request state returns only to the same caller and request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        let sealed = state_in(only(ask_sample("tools/call", r#""name":"ask""#, "", .None, "alice")))
+        assert !sealed.is_empty()
+        let again = "\"name\":\"ask\",\"requestState\":\"$sealed\""
+        assert only(ask_sample("tools/call", again, "", .None, "alice")).contains("state one")
+        assert only(ask_sample("tools/call", again, "", .None, "bob")).contains("-32602")
+        assert only(ask_sample("tools/call", "\"arguments\":{\"x\":1},$again", "", .None, "alice")).contains("-32602")
+    }
+}
+
+priv fn headers(method: str, name: str, extra: str = "") -> Option<Headers> {
+    let all: Vec<(str, str)> = [("mcp-protocol-version", "2026-07-28"), ("mcp-method", method.clone())]
+    if !name.is_empty() { all.push(("mcp-name", name.clone())) }
+    if !extra.is_empty() { all.push(("mcp-param-a", extra.clone())) }
+    .Some(Headers { all })
+}
+
+test "headers must agree with the body" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        let add = r#""name":"add","arguments":{"a":2}"#
+        assert only(ask_sample("tools/call", add, "", headers("tools/call", "add", "2"))).starts_with("200 ")
+        assert only(ask_sample("tools/call", add, "", headers("tools/call", "add", "2.0"))).starts_with("200 ")
+        assert only(ask_sample("tools/call", add, "", headers("tools/call", "=?base64?YWRk?=", "2"))).starts_with("200 ")
+        assert only(ask_sample("tools/call", add, "", headers("tools/call", "=?base64?YWRk", "2"))).starts_with("400 ")
+        assert only(ask_sample("tools/call", add, "", headers("tools/call", "add", "3"))).contains("-32020")
+        assert only(ask_sample("tools/call", add, "", headers("tools/call", "add"))).contains("-32020")
+        assert only(ask_sample("tools/call", add, "", headers("tools/list", "add", "2"))).contains("-32020")
+        assert only(ask_sample("tools/call", add, "", .Some(Headers {}))).contains("-32020")
+    }
+}
+
+test "messages are read strictly" {
+    let ok = parse_message(b"{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"m\"}") catch { BadMessage { .. } => .Notification { method: "", params: .Null } }
+    assert ok is .Request { .. }
+    for text in ["[]", "{", "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"m\"}", "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"m\"}", "{\"id\":1,\"method\":\"m\"}", "{\"jsonrpc\":\"2.0\",\"id\":1}"] {
+        assert (try parse_message(text)).is_err()
+    }
+}
+
+test "messages never contain line breaks" {
+    assert encode_result("1", "{\n\r\n}") == r#"{"jsonrpc":"2.0","id":1,"result":{   }}"#
+    assert encode_notification("a\nb", "{\n}") == r#"{"jsonrpc":"2.0","method":"a\nb","params":{ }}"#
+    assert encode_error(.None, RpcError { code: 1, message: "a\nb", data: "[\n]" }) == r#"{"jsonrpc":"2.0","error":{"code":1,"message":"a\nb","data":[ ]}}"#
+}

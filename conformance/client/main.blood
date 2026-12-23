@@ -1,0 +1,160 @@
+/// `conformance-client URL`, or `conformance-client -- COMMAND` for the scenarios of our own that start a server. The suite names the scenario in the environment.
+///
+/// Everything it asks for is ordinary use of `mcp.client`, so only what the scenario wants called
+/// differs from one to the next.
+namespace conformance.client
+
+const REDIRECT: str = "http://localhost:3118/callback"
+
+/// Answers every form with "yes".
+layer Eager(proof: Evidence): mcp.client.App needs { http.Client, std.sys.Stdio } {
+    fn abilities() -> mcp.client.Abilities { mcp.client.Abilities { forms: true } }
+    fn answer(question: mcp.InputRequest) -> Option<str> {
+        if question.kind is .Form { .. } { .Some(mcp.client.accept("{\"confirmed\":true}")) } else { .None }
+    }
+    fn notified(method: str, _params: std.json.Value) { say("notified $method") }
+    fn warn(text: str) { std.sys.Stdio.eprintln("warning: $text") }
+    fn assertion(wanted: mcp.client.AssertionRequest) -> str fails { mcp.client.NoAssertion } { give_evidence(proof, wanted)? }
+}
+
+/// Follows the sign-in page's redirect itself. The suite's authorization server asks no questions.
+layer Robot: mcp.client.Browser needs { http.Client } {
+    fn visit(url: str, _redirect_uri: str) -> str fails { mcp.client.NoVisit } {
+        let r = http.Client.execute(http.ClientRequest.get(url)) catch {
+            http.ClientError.Request { .. } => fail mcp.client.NoVisit { reason: "the page did not load" },
+            http.ClientError.Response { headers, .. } => return landing(headers)?,
+        }
+        landing(r.headers)?
+    }
+}
+
+fn landing(h: http.ClientHeaders) -> str fails { mcp.client.NoVisit } {
+    let .Some(to) = h.get("Location") else { fail mcp.client.NoVisit { reason: "the page led nowhere" } }
+    to
+}
+
+/// Credentials for the scenario that hands some out.
+fn registered(context: std.json.Value) -> Option<mcp.client.Registered> {
+    let .Some(id) = mcp.text_field(context, "client_id") else { return .None }
+    let .Some(issuer) = mcp.text_field(context, "issuer") else { return .None }
+    .Some(mcp.client.Registered { issuer, client_id: id, client_secret: mcp.text_field(context, "client_secret") ?? "" })
+}
+
+fn object(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: conformance-client URL")
+            return 2
+        }
+        let url = args[args.len() - 1].clone()
+        let scenario = std.os.env("MCP_CONFORMANCE_SCENARIO") ?? ""
+        if args[0] == "--" { return provide { mcp.client.Offline, Eager(evidence(std.json.Value.Null)) } { start(scenario, args[1..].to_vec()) } }
+        let context = object(std.os.env("MCP_CONFORMANCE_CONTEXT") ?? "")
+        if scenario == "auth/shared" {
+            return provide { http.Client.Reactor(mcp.client.reach(url)) } { provide { Eager(evidence(context)), Robot, mcp.client.Vault.File(std.os.env("SIGN_IN_VAULT") ?? "") } {
+                shared(url, sign_in_for(scenario, context, url))
+            } }
+        }
+        provide { http.Client.Reactor(mcp.client.reach(url)) } { provide { Eager(evidence(context)), Robot, mcp.client.Vault.Forget } {
+            if scenario == "own/sign-in" { return sign_in_for_real(url) }
+            let sign_in: mcp.client.SignIn = if scenario.starts_with("auth/") { sign_in_for(scenario, context, url) } else { .None }
+            let config = mcp.client.Config {
+                url, info: mcp.Implementation { name: "mcp-blood-conformance-client", version: "0.1.0" }, sign_in, progress: scenario == "self",
+                dpop: scenario.starts_with("auth/dpop") || context.get_view("dpop") is .Some(_),
+                tasks: on(context, "tasks_on"), quiet_ms: count(context, "client_quiet", 60_000),
+            }
+            if scenario == "auth/vault" {
+                three_runs(config)
+                return 0
+            }
+            let c = mcp.client.Client.new(move config)
+            let ended = try run(c, scenario, context)
+            mcp.client.Client.close(move c)
+            match ended {
+                .Ok(_) => 0,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("$scenario: ${e.message()}")
+                    1
+                }
+            }
+        } }
+    }
+}
+
+/// `auth/drive` with a vault in the file `SIGN_IN_VAULT`, which other programs may use too, for
+/// `tests/tear/vault.tear.ts`.
+fn shared(url: str, sign_in: mcp.client.SignIn) -> u8
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+{
+    let c = mcp.client.Client.new(mcp.client.Config { url: url.clone(), info: mcp.Implementation { name: "mcp-blood-conformance-client", version: "0.1.0" }, sign_in: sign_in.clone() })
+    drive(c)
+    mcp.client.Client.close(move c)
+    0
+}
+
+fn start(scenario: str, argv: Vec<str>) -> u8
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+{
+    let config = mcp.client.Config {
+        info: mcp.Implementation { name: "mcp-blood-conformance-client", version: "0.1.0" }, progress: true, max_message: 8_000_000,
+        tasks: on(object(std.os.env("MCP_CONFORMANCE_CONTEXT") ?? ""), "tasks_on"),
+        quiet_ms: std.num.parse_u64(std.os.env("QUIET_MS") ?? "") ?? 20_000, total_ms: std.num.parse_u64(std.os.env("TOTAL_MS") ?? "") ?? 40_000,
+    }
+    let ended = try start_and_run(config, scenario, argv)
+    if ended is .Err(e) {
+        std.sys.Stdio.eprintln("$scenario: ${e.message()}")
+        return 1
+    }
+    0
+}
+
+fn start_and_run(move config: mcp.client.Config, scenario: str, argv: Vec<str>)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { mcp.client.Failure }
+{
+    let c = mcp.client.Client.start(move config, mcp.client.Program { argv: argv.clone(), env: [("EXTRA", "yes")], grace_ms: 500 })?
+    let ended = if scenario.starts_with("streams/") { try streams(c, scenario, object(std.os.env("MCP_CONFORMANCE_CONTEXT") ?? "")) } else { try local(c, scenario) }
+    mcp.client.Client.close(move c)
+    ended?
+}
+
+fn run(c: mcp.client.Client, scenario: str, context: std.json.Value)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { mcp.client.Failure }
+{
+    if scenario == "self" { return tour(c)? }
+    if scenario == "auth/crowd" { return crowd(c)? }
+    if scenario == "auth/drive" { return drive(c) }
+    if scenario == "auth/twice" { return two_calls(c) }
+    if scenario.starts_with("streams/") { return streams(c, scenario, context)? }
+    if scenario == "request-metadata" { let _ = c.discover()? }
+    let tools = c.list_tools()?
+    match scenario {
+        "http-standard-headers" => {
+            for r in c.list_resources()? { let _ = c.read(r.uri)? }
+            for p in c.list_prompts()? { let _ = c.get_prompt(p.name)? }
+        }
+        "json-schema-2020-12-preservation" => {
+            for t in tools {
+                if t.name == "json_schema_2020_12_tool" { let _ = c.call_tool("json_schema_echo", object("{\"schema\":${t.input_schema}}"))? }
+            }
+            return
+        }
+        "json-schema-ref-no-deref" => return,
+        _ => (),
+    }
+    // Some scenarios say what to call. The rest want every tool that was let through.
+    if context.get_view("toolCalls") is .Some(calls) {
+        for i in 0..calls.len() {
+            if calls.at_view(i) is .Some(k) {
+                let args: std.json.Value = if k.get_view("arguments") is .Some(v) { v.to_owned() } else { object("{}") }
+                let _ = c.call_tool(mcp.text_field(k, "name") ?? "", args)?
+            }
+        }
+        return
+    }
+    for t in tools { let _ = c.call_tool(t.name, object("{\"a\":5,\"b\":3}"))? }
+}

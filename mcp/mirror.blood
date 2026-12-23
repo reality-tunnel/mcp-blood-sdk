@@ -1,0 +1,112 @@
+/// `x-mcp-header`: which tool arguments a client repeats as HTTP headers.
+namespace mcp
+
+/// An argument to repeat: where it is, and the header's name.
+pub struct Mirror {
+    pub path: Vec<str>,
+    pub name: str,
+}
+
+/// Why a tool's `x-mcp-header` annotations break the rules. Such a tool must not be used over HTTP.
+pub struct BadMirror { pub reason: str }
+
+/// The mirrored arguments of a tool with this input schema.
+pub fn mirrors_of(schema: std.json.Value) -> Vec<Mirror> fails { BadMirror } {
+    let found: Vec<Mirror> = []
+    find_mirrors(schema, [], true, mut found)?
+    for i in 0..found.len() {
+        for j in 0..i {
+            if std.text.eq_ignore_ascii_case(found[i].name, found[j].name) { fail BadMirror { reason: "two arguments share the header ${found[i].name}" } }
+        }
+    }
+    found
+}
+
+/// `reachable` is whether only `properties` keys lead here from the root.
+priv fn find_mirrors(schema: std.json.Value, path: Vec<str>, reachable: bool, mut found: Vec<Mirror>) fails { BadMirror } {
+    let .Object { keys, values } = schema else { return }
+    for i in 0..keys.len() {
+        match keys[i] {
+            "x-mcp-header" => {
+                if !reachable || path.is_empty() { fail BadMirror { reason: "x-mcp-header is on something that is not a plain argument" } }
+                let name = values[i].as_str() ?? ""
+                if !is_token(name) { fail BadMirror { reason: "x-mcp-header is not a valid header name" } }
+                if !is_mirrorable(schema) { fail BadMirror { reason: "x-mcp-header $name is not on a string, an integer or a boolean" } }
+                found.push(Mirror { path: path.clone(), name })
+            }
+            "properties" => for_each_named(values[i], path, reachable, mut found)?,
+            "$$defs" | "definitions" | "patternProperties" | "dependentSchemas" => for_each_named(values[i], path, false, mut found)?,
+            // Plain data, which may contain anything.
+            "enum" | "const" | "default" | "examples" => (),
+            _ => {
+                if values[i].is_object() { find_mirrors(values[i], path, false, mut found)? } else {
+                    for at in 0..values[i].len() {
+                        if values[i].at_view(at) is .Some(m) { find_mirrors(m, path, false, mut found)? }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `named` maps names to schemas, so its keys are not keywords.
+priv fn for_each_named(named: std.json.Value, path: Vec<str>, reachable: bool, mut found: Vec<Mirror>) fails { BadMirror } {
+    let .Object { keys, values } = named else { return }
+    for i in 0..keys.len() {
+        let below = path.clone()
+        below.push(keys[i].clone())
+        find_mirrors(values[i], below, reachable, mut found)?
+    }
+}
+
+priv fn is_mirrorable(schema: std.json.Value) -> bool {
+    match text_or(schema, "type") {
+        "string" | "integer" | "boolean" => true,
+        _ => false,
+    }
+}
+
+/// RFC 9110 `token`.
+priv fn is_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || std.bytes.find_byte("!#$$%&'*+-.^_`|~", 0, 15, c) < 15
+        if !ok { return false }
+    }
+    true
+}
+
+/// The headers for a call with `args`. Fails if an integer is too large to survive the trip.
+pub fn mirror_headers(all: Vec<Mirror>, args: std.json.Value) -> Vec<(str, str)> fails { BadMirror } {
+    let out: Vec<(str, str)> = []
+    for m in all {
+        let .Some(v) = value_at(args, m.path) else { continue }
+        let text: str = if v.as_str() is .Some(s) { s } else if v.as_bool() is .Some(b) { if b { "true" } else { "false" } } else if v.as_i64() is .Some(n) {
+            if n > 9_007_199_254_740_991 || n < -9_007_199_254_740_991 { fail BadMirror { reason: "the value for ${m.name} is too large" } }
+            "$n"
+        } else if v.is_null() { continue } else { fail BadMirror { reason: "the value for ${m.name} has the wrong type" } }
+        out.push(("Mcp-Param-${m.name}", encode_header_value(text)))
+    }
+    out
+}
+
+priv fn value_at(args: std.json.Value, path: Vec<str>) -> Option<std.json.Value> {
+    let at = args.clone()
+    for key in path {
+        let below: Option<std.json.Value> = if at.get_view(key) is .Some(m) { .Some(m.to_owned()) } else { .None }
+        let .Some(next) = below else { return .None }
+        at = next
+    }
+    .Some(at)
+}
+
+/// `v` as it goes into a header: unchanged if that is safe, and marked base64 otherwise.
+pub fn encode_header_value(v: str) -> str {
+    let plain = v.trim() == v && !(v.starts_with("=?base64?") && v.ends_with("?="))
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c < ' ' || c > '~' { plain = false }
+    }
+    if plain { v.clone() } else { "=?base64?${base64(v)}?=" }
+}

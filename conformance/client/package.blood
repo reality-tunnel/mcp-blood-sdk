@@ -1,0 +1,9 @@
+/// The client the MCP conformance suite runs, once per scenario.
+Package {
+    name: "conformance-client"
+    entry: "conformance.client.main"
+    deps: [
+        Dep { name: "mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

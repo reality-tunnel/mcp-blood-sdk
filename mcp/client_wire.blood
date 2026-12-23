@@ -1,0 +1,305 @@
+/// Sends one JSON-RPC request, and reads its answer. This file does so over HTTP, `client_stdio.blood` over pipes.
+namespace mcp.client
+
+/// What came back from one POST.
+priv enum Reply {
+    /// The response's `result`.
+    Result(std.json.Value),
+    Error(mcp.RpcError),
+    /// `401` or `403`, with the `WWW-Authenticate` values and the nonce for a proof, if it came with one.
+    Denied { status: u16, challenges: Vec<str>, nonce: str },
+    /// The caller had enough.
+    Stopped,
+}
+
+/// How often one request may lead to signing in before it fails for good.
+priv const MAX_SIGN_INS: u64 = 2
+/// How often it may find that another thread got a new token meanwhile. Short-lived ones can run out
+/// again before this request gets to use them.
+priv const MAX_BORROWED: u64 = 16
+
+/// Sends a request and returns its result. Notifications go to the app.
+priv fn send(c: Client, method: str, params: str, headers: Vec<(str, str)>) -> std.json.Value
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let got = follow(c, method, params, headers) { name, v =>
+        App.notified(name, v)
+        true
+    }?
+    // It is only ever stopped by the closure above.
+    got ?? .Null
+}
+
+/// How long a request may take. `0` is no limit.
+@derive(Copy)
+priv struct Patience {
+    /// Between two reads. Anything ends a silence, a keep-alive comment too.
+    quiet_ms: u64,
+    total_ms: u64,
+    /// Until the first message on a stream. Comments do not count.
+    first_ms: u64 = 0,
+}
+
+/// Sends a request, signing in and correcting the version as needed. `each` gets every notification
+/// that comes before the result, and ends the request by returning false; then there is no result.
+priv fn follow(c: Client, method: str, params: str, headers: Vec<(str, str)>, each: |str, std.json.Value| -> bool) -> Option<std.json.Value>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let usual = Patience { quiet_ms: c.config.quiet_ms, total_ms: c.config.total_ms }
+    follow_for(c, method, params, headers, usual) { _id, name, v => each(name, v) }?
+}
+
+/// `follow` for requests that stay open. `each` also gets the request's id, as raw JSON, which is what
+/// notifications name their subscription by.
+priv fn follow_for(c: Client, method: str, params: str, headers: Vec<(str, str)>, patience: Patience, each: |str, str, std.json.Value| -> bool) -> Option<std.json.Value>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let tries: u64 = 0
+    let borrowed: u64 = 0
+    let corrected = false
+    // The nonce to try again with. Another thread may have been given a newer one, but this one is ours.
+    let nonce: str = ""
+    if c.config.dpop && c.config.sign_in is .Token(_) { fail .Invalid("Config.dpop needs a way of signing in, since a token cannot be bound to a key afterwards") }
+    loop {
+        let pass = if c.local { Pass {} } else { pass_of(c) }
+        match move c.post(method, params, headers, pass, nonce, patience, each)? {
+            .Result(v) => return .Some(v),
+            .Stopped => return .None,
+            .Error(e) => {
+                // This client knows one version. A server that lists it gets it once more.
+                if e.code != mcp.UNSUPPORTED_VERSION || corrected || !lists_version(e.data) { fail .Rpc(e) }
+                corrected = true
+                nonce = ""
+            }
+            .Denied { status, challenges, nonce: given } => {
+                if c.config.sign_in is .None { fail .SignIn("the server wants a token, and there is none") }
+                if c.config.sign_in is .Token(_) { fail .SignIn("the server refused the token") }
+                let ch = challenge_in(challenges, c.config.dpop)
+                if pass.key is .Some(_) && ch.error == "use_dpop_nonce" {
+                    // Nothing is wrong with the token, so this is no reason to sign in.
+                    if given.is_empty() || !nonce.is_empty() { fail .SignIn("the server keeps asking for another nonce") }
+                    nonce = given
+                    continue
+                }
+                if pass.key is .Some(_) { keep_nonce(c, c.config.url, given) }
+                nonce = ""
+                if ch.error == "invalid_dpop_proof" { fail .SignIn("the server did not accept the proof that the token is ours. Perhaps this machine's clock is wrong") }
+                // Other reasons for 403 are not about scopes, and signing in again would not help.
+                if status == 403 && ch.error != "insufficient_scope" { fail .SignIn("the server refused access") }
+                if tries >= MAX_SIGN_INS || borrowed >= MAX_BORROWED { fail .SignIn("the server keeps refusing access") }
+                if sign_in(c, ch, status == 403, pass.token)? { tries += 1 } else { borrowed += 1 }
+            }
+        }
+    }
+}
+
+priv fn lists_version(data: str) -> bool {
+    let v = std.json.Value.parse(data) ?? .Null
+    let .Some(all) = v.get_view("supported") else { return false }
+    for i in 0..all.len() {
+        if all.at_view(i) is .Some(s) { if s.as_str() == .Some(mcp.PROTOCOL_VERSION) { return true } }
+    }
+    false
+}
+
+/// `params` with the `_meta` every request needs.
+priv fn with_meta(c: Client, id: str, method: str, params: str) -> str needs { App } {
+    let can = App.abilities()
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("io.modelcontextprotocol/protocolVersion", mcp.PROTOCOL_VERSION)
+        o.field_object("io.modelcontextprotocol/clientInfo") { mut i => mcp.put_implementation(mut i, c.config.info) }
+        o.field_object("io.modelcontextprotocol/clientCapabilities") { mut k =>
+            if can.forms || can.pages {
+                k.field_object("elicitation") { mut e =>
+                    if can.forms { e.field_object("form") { mut _f => () } }
+                    if can.pages { e.field_object("url") { mut _u => () } }
+                }
+            }
+            if can.sampling { k.field_object("sampling") { mut _s => () } }
+            if can.roots { k.field_object("roots") { mut _r => () } }
+            let events = method.starts_with("events/")
+            if c.config.tasks || events {
+                k.field_object("extensions") { mut x =>
+                    if c.config.tasks { x.field_object(mcp.TASKS_EXTENSION) { mut _t => () } }
+                    if events { x.field_object(mcp.EVENTS_EXTENSION) { mut _e => () } }
+                }
+            }
+        }
+        if c.config.log_level is .Some(l) { o.field_str("io.modelcontextprotocol/logLevel", l.text()) }
+        if c.config.progress { o.field_raw("progressToken", id) ?? () }
+    }
+    let comma: str = if params == "{}" { "" } else { "," }
+    "{\"_meta\":${w.finish()}$comma${params[1..]}"
+}
+
+priv fn Client.post(c: Client, method: str, params: str, headers: Vec<(str, str)>, pass: Pass, nonce: str, patience: Patience, each: |str, str, std.json.Value| -> bool) -> Reply
+    needs { http.Client, App, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    if c.local { return post_local(c, method, params, patience, each)? }
+    let id = "${c.next_id.fetch_add(1, .Relaxed)}"
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":${with_meta(c, id, method, params)}}"
+    let limits = http.ClientTimeout { headers_ms: c.config.quiet_ms, idle_ms: patience.quiet_ms, total_ms: patience.total_ms }
+    let req = http.ClientRequest.post(c.config.url).with_json_body(body).with_timeout(limits)
+    req = add_header(move req, "Accept", "application/json, text/event-stream")?
+    req = add_header(move req, "MCP-Protocol-Version", mcp.PROTOCOL_VERSION)?
+    req = add_header(move req, "Mcp-Method", method)?
+    if name_header(method, params) is .Some(name) { req = add_header(move req, "Mcp-Name", mcp.encode_header_value(name))? }
+    for h in headers { req = add_header(move req, h.0, h.1)? }
+    if !pass.token.is_empty() && !is_safe(c.config.url, true) { fail .Invalid("a token may only be sent over https, or to this machine") }
+    let shown: str = if nonce.is_empty() { nonce_for(c, c.config.url) } else { nonce.clone() }
+    if pass.key is .Some(k) {
+        req = add_header(move req, "Authorization", "DPoP ${pass.token}")?
+        req = add_header(move req, "DPoP", prove(k, c.config.url, pass.token, shown)?)?
+    } else if !pass.token.is_empty() { req = add_header(move req, "Authorization", "Bearer ${pass.token}")? }
+    let r = http.Client.open(req) catch { e => fail .Network(e.describe()) }
+    let (status, heads, handle) = http.OpenedResponse.into_parts(move r)
+    let given = nonce_in(heads)
+    if pass.key is .Some(_) && status != 401 { keep_nonce(c, c.config.url, if given.is_empty() { nonce } else { given }) }
+    let got = try c.read_reply(status, heads, given, mut handle, id, patience.first_ms, each)
+    // Closing early is how a client tells the server to stop.
+    let _ = try http.Client.close_body(move handle)
+    match move got {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn add_header(move r: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { Failure } {
+    (move r).with_header(name, value) catch { _ => fail .Invalid("the value for the header $name is not allowed") }
+}
+
+/// The value of `Mcp-Name`, for the methods that have one.
+priv fn name_header(method: str, params: str) -> Option<str> {
+    let member: str = match method {
+        "tools/call" | "prompts/get" => "name",
+        "resources/read" => "uri",
+        "tasks/get" | "tasks/update" | "tasks/cancel" => "taskId",
+        "events/poll" | "events/stream" | "events/subscribe" | "events/unsubscribe" => "name",
+        _ => return .None,
+    }
+    mcp.text_field(std.json.Value.parse(params) ?? .Null, member)
+}
+
+priv fn Client.read_reply(c: Client, status: u16, heads: http.ClientHeaders, nonce: str, mut body: http.BodyHandle, id: str, first_ms: u64, each: |str, str, std.json.Value| -> bool) -> Reply
+    needs { http.Client, App, std.sys.Clock }
+    fails { Failure }
+{
+    if status == 401 || status == 403 {
+        // Read to its end, so that the connection can be used again.
+        let _ = try read_all(mut body, CHUNK)
+        return .Denied { status, challenges: heads.get_all("WWW-Authenticate"), nonce: nonce.clone() }
+    }
+    let kind = std.text.ascii_lower_str(heads.get("Content-Type") ?? "")
+    if status == 200 && kind.starts_with("text/event-stream") { return c.read_stream(mut body, id, first_ms, each)? }
+    let data = read_all(mut body, c.config.max_message)?
+    let v = std.json.Value.parse_bytes(data) catch { _ => fail .Protocol("HTTP status $status without a JSON-RPC answer") }
+    if reply_in(v, id) is .Some(r) { return r }
+    // An error about a message the server could not read has no id.
+    if v.get_view("error") is .Some(e) { return .Error(mcp.read_error(e)) }
+    fail .Protocol("HTTP status $status without a JSON-RPC answer")
+}
+
+/// The answer in `v`, if it is the one to request `id`.
+priv fn reply_in(v: std.json.Value, id: str) -> Option<Reply> {
+    let .Some(got) = v.get_view("id") else { return .None }
+    if got.encode() != id { return .None }
+    if v.get_view("error") is .Some(e) { return .Some(.Error(mcp.read_error(e))) }
+    if v.get_view("result") is .Some(r) { if r.is_object() { return .Some(.Result(r.to_owned())) } }
+    .None
+}
+
+priv const CHUNK: u64 = 65_536
+
+priv fn read_all(mut body: http.BodyHandle, most: u64) -> Vec<u8> needs { http.Client } fails { Failure } {
+    let out: Vec<u8> = []
+    loop {
+        let part = http.Client.read_body(mut body, CHUNK) catch { e => fail .Network(e.describe()) }
+        if out.len() + part.data.len() > most { fail .Protocol("the answer is too large") }
+        out.push_bytes(part.data)
+        if part.done { return out }
+    }
+}
+
+/// Reads server-sent events until the answer to `id`. Hands everything before it to `each`.
+priv fn Client.read_stream(c: Client, mut body: http.BodyHandle, id: str, first_ms: u64, each: |str, str, std.json.Value| -> bool) -> Reply
+    needs { http.Client, App, std.sys.Clock }
+    fails { Failure }
+{
+    let events = Events {}
+    let since = std.time.Timer.start()
+    let heard = false
+    loop {
+        let part = http.Client.read_body(mut body, CHUNK) catch { e => fail .Network(e.describe()) }
+        for data in feed_events(mut events, part.data) {
+            heard = true
+            let v = std.json.Value.parse(data) catch { _ => fail .Protocol("an event is not JSON") }
+            if reply_in(v, id) is .Some(r) { return r }
+            if v.get_view("id") is .None {
+                if mcp.text_field(v, "method") is .Some(method) {
+                    let params: std.json.Value = if v.get_view("params") is .Some(p) { p.to_owned() } else { .Null }
+                    if !each(id, method, params) { return .Stopped }
+                }
+            }
+        }
+        if events.held() > c.config.max_message { fail .Protocol("an event is too large") }
+        if !heard && first_ms > 0 && since.elapsed_ms() > first_ms { fail .Network("the server keeps the stream open but sends nothing") }
+        if part.done { fail .Network("the server closed the stream without an answer") }
+    }
+}
+
+/// Splits a `text/event-stream` body into the data of its events.
+priv struct Events {
+    line: Vec<u8> = [],
+    data: Vec<u8> = [],
+    has_data: bool = false,
+    /// The last byte was a carriage return, which a line feed may complete.
+    cr: bool = false,
+}
+
+priv fn Events.held(e: Events) -> u64 { e.line.len() + e.data.len() }
+
+priv fn feed_events(mut e: Events, bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '\n' && e.cr && i == from {
+            e.cr = false
+            from = i + 1
+            continue
+        }
+        e.cr = false
+        if b == '\n' || b == '\r' {
+            e.line.push_bytes(bytes[from..i])
+            from = i + 1
+            e.cr = b == '\r'
+            if e.end_line() is .Some(event) { out.push(event) }
+        }
+    }
+    e.line.push_bytes(bytes[from..])
+    out
+}
+
+/// Takes in the finished line. An empty one ends an event.
+priv fn Events.end_line(mut e: Events) -> Option<str> {
+    let line = std.mem.replace(mut e.line, [])
+    if line.is_empty() {
+        if !e.has_data { return .None }
+        e.has_data = false
+        let data = std.mem.replace(mut e.data, [])
+        return .Some(std.text.from_utf8_lossy(data))
+    }
+    let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+    if std.text.from_utf8_lossy(line[..colon]) != "data" { return .None }
+    let at = std.num.min(colon + 1, line.len())
+    if at < line.len() && line[at] == ' ' { at += 1 }
+    if e.has_data { e.data.push('\n') }
+    e.has_data = true
+    e.data.push_bytes(line[at..])
+    .None
+}

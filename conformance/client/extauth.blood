@@ -1,0 +1,107 @@
+/// Ways to sign in without a browser, and tokens bound to a key: what the official scenarios give this
+/// program to work with, and what `scripts/client_extauth.py` runs beyond them.
+namespace conformance.client
+
+/// What `Eager` answers when asked for an assertion.
+struct Evidence {
+    /// Always the same one, as the official scenarios have it.
+    fixed: str = "",
+    /// Or a new one each time, from this address.
+    url: str = "",
+}
+
+fn evidence(context: std.json.Value) -> Evidence {
+    Evidence { fixed: mcp.text_field(context, "valid_jwt") ?? field(context, "idp_id_token"), url: field(context, "assertions") }
+}
+
+fn field(v: std.json.Value, key: str) -> str { mcp.text_field(v, key) ?? "" }
+
+fn give_evidence(e: Evidence, w: mcp.client.AssertionRequest) -> str needs { http.Client } fails { mcp.client.NoAssertion } {
+    if e.url.is_empty() {
+        if e.fixed.is_empty() { fail mcp.client.NoAssertion { reason: "the scenario has no assertion" } }
+        return e.fixed.clone()
+    }
+    let kind = match w.kind {
+        .Workload => "workload",
+        .User => "user",
+        .Client => "client",
+    }
+    let url = "${e.url}?kind=$kind"
+    for p in [("audience", w.audience.clone()), ("resource", w.resource.clone()), ("client_id", w.client_id.clone())] {
+        url.push("&")
+        std.url.push_query(mut url, p.0, p.1)
+    }
+    let r = http.Client.execute(http.ClientRequest.get(url)) catch { _ => fail mcp.client.NoAssertion { reason: "the platform gave no assertion" } }
+    r.text() ?? ""
+}
+
+/// The authorization server that `url` names. A real program knows beforehand which one its credentials
+/// are for, but the official scenarios do not say.
+fn issuer_of(url: str) -> str needs { http.Client } {
+    let at = std.url.parse(url) catch { std.Malformed { .. } => return "" }
+    let .Ok(r) = (try http.Client.execute(http.ClientRequest.get("${at.origin()}/.well-known/oauth-protected-resource${at.path}"))) else { return "" }
+    let v = object(r.text() ?? "")
+    let .Some(all) = v.get_view("authorization_servers") else { return "" }
+    let .Some(first) = all.at_view(0) else { return "" }
+    first.as_str() ?? ""
+}
+
+/// How to sign in for `scenario`, or for the `grant` that our own script names.
+fn sign_in_for(scenario: str, context: std.json.Value, url: str) -> mcp.client.SignIn needs { http.Client } {
+    let named = field(context, "grant")
+    let grant = if named.is_empty() { scenario } else { named }
+    let mine = mcp.client.Registered {
+        issuer: mcp.text_field(context, "issuer") ?? "", client_id: field(context, "client_id"), client_secret: field(context, "client_secret"),
+        key: field(context, "private_key_pem"), key_id: field(context, "key_id"), asserts: context.get_view("asserts") is .Some(_),
+    }
+    match grant {
+        "auth/client-credentials-jwt" | "auth/client-credentials-basic" | "client" => {
+            if mine.issuer.is_empty() { mine.issuer = issuer_of(url) }
+            .ClientCredentials(mine)
+        }
+        "auth/enterprise-managed-authorization" | "enterprise" => {
+            if mine.issuer.is_empty() { mine.issuer = issuer_of(url) }
+            .Enterprise(mcp.client.Enterprise { provider: mcp.client.Registered { issuer: field(context, "idp_issuer"), client_id: field(context, "idp_client_id") }, client: mine })
+        }
+        "auth/wif-jwt-bearer" | "workload" => .Workload(mcp.client.Workload { issuer: mine.issuer.clone(), client_id: mine.client_id.clone() }),
+        "none" => .None,
+        "token" => .Token("fixed"),
+        _ => .OAuth(mcp.client.OAuth { redirect_uri: REDIRECT, metadata_url: "https://conformance-test.local/client-metadata.json", registered: registered(context) }),
+    }
+}
+
+/// Calls a tool twice, and says how each ended.
+fn two_calls(c: mcp.client.Client)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    for _i in 0..2 {
+        match (try c.call_tool("t", object("{}"))) {
+            .Ok(_) => say("called"),
+            .Err(e) => say("failed: ${e.message()}"),
+        }
+    }
+}
+
+/// A vault that lasts as long as the process, and says what goes into it.
+layer Drawer: mcp.client.Vault needs { std.sys.Stdio } {
+    let all: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new(Map.new<str, str>())
+    fn load(key: str) -> Option<str> { all.with { mut m => m.lookup(key) } }
+    fn save(key: str, secret: str) {
+        say("kept $key ${secret.contains("\"key\"")}")
+        all.with { mut m => { let _ = m.insert(key.clone(), secret.clone()) } }
+    }
+}
+
+/// The same program run three times with one vault: twice alike, then with `dpop` the other way.
+fn three_runs(config: mcp.client.Config)
+    needs { std.sys.Process, http.Client, mcp.client.App, mcp.client.Browser, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    provide { Drawer } {
+        for dpop in [config.dpop, config.dpop, !config.dpop] {
+            say("run dpop=$dpop")
+            let c = mcp.client.Client.new(mcp.client.Config { url: config.url.clone(), info: config.info.clone(), sign_in: config.sign_in.clone(), dpop })
+            two_calls(c)
+            mcp.client.Client.close(move c)
+        }
+    }
+}

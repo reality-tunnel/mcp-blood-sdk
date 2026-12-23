@@ -1,0 +1,242 @@
+/// The stdio transport: one JSON-RPC message per line, on standard input and output.
+///
+/// Requests run concurrently and their answers interleave. Log to standard error, never to
+/// standard output.
+namespace mcp.stdio
+
+pub struct Config {
+    /// The longest line accepted.
+    pub max_message: u64 = 16_777_216,
+    /// Requests that may run at once. Another 1,024 wait in line, and what comes on top of that is
+    /// refused: reading has to go on, because a cancellation may be what lets the others finish.
+    pub max_requests: u64 = 64,
+    pub options: mcp.Options = mcp.Options {},
+}
+
+/// A request that has not been answered, or a subscription that is still open.
+priv linear struct Running {
+    id: str,
+    gone: std.sync.Shared<std.sync.Atomic<bool>>,
+    held: Option<mcp.Held>,
+}
+
+priv struct Table { all: Vec<Running> }
+
+priv fn Running.close(move r: Running) {
+    let Running { gone, .. } = move r
+    std.sync.Shared.release_atomic(move gone)
+}
+
+/// A request waiting for a worker.
+priv linear struct Job {
+    call: mcp.Call,
+    gone: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv fn Job.close(move j: Job) {
+    let Job { gone, .. } = move j
+    std.sync.Shared.release_atomic(move gone)
+}
+
+/// Serves until standard input closes, then waits for running requests.
+pub fn serve(move config: Config)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    config.options = mcp.Options.ready(move config.options)?
+    let out: std.sync.Channel<mcp.Frame> = std.sync.Channel.new<mcp.Frame>(1024)
+    // Releasing a channel's last sink closes it, and requests come and go.
+    let held = out.sink()
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new<Job>(1024)
+    let table: std.sync.Mutex<Table> = std.sync.Mutex.new(Table { all: Vec.new_linear<Running>() })
+    let parking = mcp.Parking.new()
+    let failed: Option<std.sys.IoError> = scope {
+        let writer = fork { write_frames(out) }
+        let helpers = fork { mcp.background(config.options, parking, over) }
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _i in 0..std.num.max(config.max_requests, 1) {
+            workers.push_linear(fork { work(jobs, table, out, parking, config.options) })
+        }
+        let r = read_messages(config, out, jobs, table, parking)
+        jobs.close()
+        for w in move workers { w.join_ok() }
+        mcp.TaskStore.cancel_all()
+        parking.drain(config.options.drain_ms)
+        over.store(true, .Release)
+        helpers.join_ok()
+        mcp.Hub.close_all()
+        mcp.Events.close_all()
+        out.close()
+        writer.join_ok()
+        r
+    }
+    mcp.Parking.close(move parking)
+    std.sync.Sink.release(move held)
+    std.sync.Channel.release(move out)
+    std.sync.Channel.close_drain(move jobs) { move j => Job.close(move j) }
+    let Table { all } = std.sync.Mutex.into_inner(move table)
+    for r in move all { Running.close(move r) }
+    if failed is .Some(e) { fail e }
+}
+
+priv fn write_frames(out: std.sync.Channel<mcp.Frame>) needs { std.sys.Stdio } {
+    while (try out.recv()).ok() is .Some(frame) {
+        let line: str = match frame {
+            .Notify(text) => text.clone(),
+            .Final { body, .. } => body.clone(),
+            .Open(_) => continue,
+        }
+        line.push("\n")
+        std.sys.Stdio.write_out(line) catch {
+            std.sys.IoError { .. } => {
+                // Nobody is reading. Refusing further frames lets blocked handlers finish.
+                out.close()
+                return
+            }
+        }
+    }
+}
+
+priv fn work(jobs: std.sync.Channel<Job>, table: std.sync.Mutex<Table>, out: std.sync.Channel<mcp.Frame>, parking: mcp.Parking, options: mcp.Options)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, std.sys.Random, std.sys.Clock }
+{
+    while (try jobs.recv()).ok() is .Some(job) {
+        let Job { call, gone } = move job
+        let key = mcp.answer(call, options, parking, out.sink(), std.sync.Shared.share(gone))
+        if key is .Some(k) {
+            let cancelled = table.with { mut t =>
+                for i in 0..t.all.len_linear() {
+                    if t.all[i].id == call.id { t.all[i].held = .Some(k) }
+                }
+                std.sync.Shared.with(gone, { g => g.load(.Acquire) })
+            }
+            if cancelled { k.release(parking) }
+            // It may have been answered before it got here.
+            let over = if k is .Waiting(n) { !parking.holds(n) } else { false }
+            if cancelled || over { forget(table, call.id) }
+        } else {
+            forget(table, call.id)
+        }
+        std.sync.Shared.release_atomic(move gone)
+    }
+}
+
+/// Drops the request `id` from the table, and returns what it holds open.
+priv fn forget(table: std.sync.Mutex<Table>, id: str) -> Option<mcp.Held> {
+    table.with { mut t =>
+        let key: Option<mcp.Held> = .None
+        let at = t.all.len_linear()
+        for i in 0..t.all.len_linear() {
+            if t.all[i].id == id { at = i }
+        }
+        if move t.all.try_remove(at) is .Some(r) {
+            key = r.held
+            Running.close(move r)
+        }
+        key
+    }
+}
+
+/// Drops the request whose wait had `key`, now that it has been answered.
+priv fn forget_waiting(table: std.sync.Mutex<Table>, key: u64) {
+    table.with { mut t =>
+        for i in 0..t.all.len_linear() {
+            let mine = if t.all[i].held is .Some(.Waiting(k)) { k == key } else { false }
+            if mine {
+                if move t.all.try_remove(i) is .Some(r) { Running.close(move r) }
+                return
+            }
+        }
+    }
+}
+
+priv fn cancel(table: std.sync.Mutex<Table>, params: std.json.Value, parking: mcp.Parking) needs { mcp.Hub, mcp.Events } {
+    let .Some(raw) = params.get_view("requestId") else { return }
+    let .Some(id) = mcp.token_json(raw) else { return }
+    table.with { mut t =>
+        for i in 0..t.all.len_linear() {
+            if t.all[i].id == id { std.sync.Shared.with(t.all[i].gone, { g => g.store(true, .Release) }) }
+        }
+    }
+    if held_by(table, id) is .Some(key) {
+        forget(table, id)
+        key.release(parking)
+    }
+}
+
+priv fn held_by(table: std.sync.Mutex<Table>, id: str) -> Option<mcp.Held> {
+    table.with { mut t =>
+        let key: Option<mcp.Held> = .None
+        for i in 0..t.all.len_linear() {
+            if t.all[i].id == id { key = t.all[i].held }
+        }
+        key
+    }
+}
+
+priv fn read_messages(config: Config, out: std.sync.Channel<mcp.Frame>, jobs: std.sync.Channel<Job>, table: std.sync.Mutex<Table>, parking: mcp.Parking) -> Option<std.sys.IoError>
+    needs { mcp.Hub, mcp.Events, std.sys.Stdio }
+{
+    let buf = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf) catch { e => return .Some(e) }
+        if n == 0 { return .None }
+        let from: u64 = 0
+        loop {
+            let nl = std.bytes.find_byte(buf, std.num.max(from, scanned), buf.len(), '\n')
+            if nl == buf.len() { break }
+            let line = buf.view_of()[from..nl]
+            from = nl + 1
+            if !is_blank(line) { take_message(line, out, jobs, table, parking) }
+        }
+        buf.consume(from)
+        scanned = buf.len()
+        if buf.len() > config.max_message { return .Some(std.sys.io(.Invalid, "message too long")) }
+    }
+}
+
+priv fn is_blank(line: [u8]) -> bool {
+    for c in line {
+        if c != ' ' && c != '\t' && c != '\r' { return false }
+    }
+    true
+}
+
+priv fn refuse(out: std.sync.Channel<mcp.Frame>, id: Option<str>, error: mcp.RpcError) {
+    let _ = out.send(.Final { status: 400, body: mcp.encode_error(id, error) })
+}
+
+priv fn take_message(line: [u8], out: std.sync.Channel<mcp.Frame>, jobs: std.sync.Channel<Job>, table: std.sync.Mutex<Table>, parking: mcp.Parking) needs { mcp.Hub, mcp.Events } {
+    match (try mcp.parse_message(line)) {
+        .Err(bad) => refuse(out, bad.id, bad.error),
+        .Ok(.Notification { method, params }) => if method == "notifications/cancelled" { cancel(table, params, parking) },
+        .Ok(.Request { id, method, params }) => {
+            while parking.settled() is .Some(key) { forget_waiting(table, key) }
+            let gone = std.sync.Shared.new_atomic<bool>(false)
+            let added = table.with { mut t =>
+                let taken = false
+                for i in 0..t.all.len_linear() {
+                    if t.all[i].id == id { taken = true }
+                }
+                if !taken { t.all.push_linear(Running { id: id.clone(), gone: std.sync.Shared.share(gone), held: .None }) }
+                !taken
+            }
+            if !added {
+                std.sync.Shared.release_atomic(move gone)
+                refuse(out, .Some(id), mcp.RpcError { code: mcp.INVALID_REQUEST, message: "A request with this id is still running" })
+                return
+            }
+            match move jobs.try_send(Job { call: mcp.Call { id: id.clone(), method, params }, gone: move gone }) {
+                .Ok(_) => (),
+                .Err(.Closed { item }) => Job.close(move item),
+                .Err(.Full { item }) => {
+                    Job.close(move item)
+                    forget(table, id)
+                    refuse(out, .Some(id), mcp.RpcError.internal("Too many requests are waiting"))
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,151 @@
+/// JSON-RPC 2.0 envelopes: reading one message, and writing results, errors and notifications.
+namespace mcp
+
+pub const PROTOCOL_VERSION: str = "2026-07-28"
+
+pub const PARSE_ERROR: i64 = -32700
+pub const INVALID_REQUEST: i64 = -32600
+pub const METHOD_NOT_FOUND: i64 = -32601
+pub const INVALID_PARAMS: i64 = -32602
+pub const INTERNAL_ERROR: i64 = -32603
+pub const HEADER_MISMATCH: i64 = -32020
+pub const MISSING_CLIENT_CAPABILITY: i64 = -32021
+pub const UNSUPPORTED_VERSION: i64 = -32022
+
+/// A protocol error.
+pub struct RpcError {
+    pub code: i64,
+    pub message: str,
+    /// Raw JSON. Empty leaves the member out.
+    pub data: str = "",
+    /// The HTTP status to send, unless a stream has already started. `0` follows from `code`.
+    pub status: u16 = 0,
+}
+
+pub fn RpcError.invalid_params(message: str) -> RpcError {
+    RpcError { code: INVALID_PARAMS, message: message.clone() }
+}
+
+pub fn RpcError.internal(message: str) -> RpcError {
+    RpcError { code: INTERNAL_ERROR, message: message.clone() }
+}
+
+/// The error for a URI no resource answers to.
+pub fn RpcError.resource_not_found(uri: str) -> RpcError {
+    let w = std.json.Writer.new()
+    w.object { mut o => o.field_str("uri", uri) }
+    RpcError { code: INVALID_PARAMS, message: "Resource not found", data: w.finish() }
+}
+
+pub fn http_status_of(e: RpcError) -> u16 {
+    if e.status != 0 { return e.status }
+    let code = e.code
+    if code == METHOD_NOT_FOUND { return 404 }
+    if code == PARSE_ERROR || code == INVALID_REQUEST { return 400 }
+    if code == HEADER_MISMATCH || code == MISSING_CLIENT_CAPABILITY || code == UNSUPPORTED_VERSION { return 400 }
+    200
+}
+
+/// One message from a client. `id` is the raw JSON of the request id.
+pub enum Incoming {
+    Request { id: str, method: str, params: std.json.Value },
+    Notification { method: str, params: std.json.Value },
+}
+
+/// Why a message could not be read, with its id when that much was legible.
+pub struct BadMessage {
+    pub id: Option<str>,
+    pub error: RpcError,
+}
+
+/// The raw JSON of a request id or progress token: a string or an integer, else nothing.
+pub fn token_json(v: std.json.Value) -> Option<str> {
+    if v.is_str() || v.as_i64() is .Some(_) { return .Some(v.encode()) }
+    .None
+}
+
+pub fn parse_message(bytes: [u8]) -> Incoming fails { BadMessage } {
+    let root = std.json.Value.parse_bytes(bytes) catch {
+        _ => fail BadMessage { id: .None, error: RpcError { code: PARSE_ERROR, message: "Parse error" } },
+    }
+    if !root.is_object() {
+        fail BadMessage { id: .None, error: RpcError { code: INVALID_REQUEST, message: "Expected a single JSON-RPC object" } }
+    }
+    let has_id = root.get_view("id") is .Some(_)
+    let id: Option<str> = if root.get_view("id") is .Some(raw) { token_json(raw) } else { .None }
+    if has_id && id is .None {
+        fail BadMessage { id: .None, error: RpcError { code: INVALID_REQUEST, message: "id must be a string or an integer" } }
+    }
+    let version = text_field(root, "jsonrpc") ?? ""
+    if version != "2.0" {
+        fail BadMessage { id, error: RpcError { code: INVALID_REQUEST, message: "jsonrpc must be \"2.0\"" } }
+    }
+    let .Some(method) = text_field(root, "method") else {
+        fail BadMessage { id, error: RpcError { code: INVALID_REQUEST, message: "method must be a string" } }
+    }
+    let params: std.json.Value = if root.get_view("params") is .Some(p) { p.to_owned() } else { .Null }
+    if !params.is_null() && !params.is_object() {
+        fail BadMessage { id, error: RpcError { code: INVALID_PARAMS, message: "params must be an object" } }
+    }
+    match id {
+        .Some(raw) => .Request { id: raw.clone(), method, params },
+        .None => .Notification { method, params },
+    }
+}
+
+/// The string member `key` of object `v`.
+pub fn text_field(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(m) { m.as_str() } else { .None }
+}
+
+/// Both transports end a message at a line break, and raw JSON from a server may contain some.
+/// JSON strings cannot, so outside them a space means the same.
+priv fn one_line(move s: str) -> str {
+    if s.contains("\n") || s.contains("\r") { return s.replace("\n", " ").replace("\r", " ") }
+    s
+}
+
+/// `result` is a complete raw JSON object.
+pub fn encode_result(id: str, result: str) -> str {
+    let s: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    s.push(id)
+    s.push(",\"result\":")
+    s.push(result)
+    s.push("}")
+    one_line(move s)
+}
+
+/// `e` as a raw JSON-RPC error object.
+pub fn error_object(e: RpcError) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_i64("code", e.code)
+        o.field_str("message", e.message)
+        if !e.data.is_empty() { o.field_raw("data", e.data) ?? () }
+    }
+    w.finish()
+}
+
+pub fn encode_error(id: Option<str>, e: RpcError) -> str {
+    let s: str = "{\"jsonrpc\":\"2.0\""
+    if id is .Some(raw) {
+        s.push(",\"id\":")
+        s.push(raw)
+    }
+    s.push(",\"error\":")
+    s.push(error_object(e))
+    s.push("}")
+    one_line(move s)
+}
+
+/// `params` is a complete raw JSON object.
+pub fn encode_notification(method: str, params: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(method)
+    let s: str = "{\"jsonrpc\":\"2.0\",\"method\":"
+    s.push(w.finish())
+    s.push(",\"params\":")
+    s.push(params)
+    s.push("}")
+    one_line(move s)
+}

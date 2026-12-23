@@ -1,0 +1,8 @@
+Package {
+    name: "tools"
+    entry: "tools.main"
+    deps: [
+        Dep { name: "mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

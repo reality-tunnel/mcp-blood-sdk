@@ -1,0 +1,12 @@
+/// `mcp`: a Model Context Protocol server SDK for protocol revision 2026-07-28, over
+/// Streamable HTTP and stdio.
+Package {
+    name: "mcp"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        // Already underneath `http`. Used directly for the client's signatures.
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

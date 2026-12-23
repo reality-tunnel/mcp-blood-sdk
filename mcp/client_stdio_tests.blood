@@ -1,0 +1,232 @@
+namespace mcp.client
+
+/// A client of a server written in shell. `quiet_ms` is short, because these servers are quick.
+priv fn shell(script: str, quiet_ms: u64 = 5_000, max_message: u64 = 10_000) -> Client needs { std.sys.Process, std.sys.Env } fails { Failure } {
+    let config = Config { info: mcp.Implementation { name: "test", version: "1" }, quiet_ms, max_message }
+    Client.start(move config, Program { argv: ["/bin/sh", "-c", script.clone()], grace_ms: 100 })?
+}
+
+test "stopping early cancels by id, and the late answer is not mistaken for another" {
+    provide { std.sys.Host, Offline, App.Quiet } {
+        let c = shell(r#"read a
+            echo '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}'
+            read b
+            echo '{"jsonrpc":"2.0","id":1,"result":{"late":true}}'
+            read c
+            echo '{"jsonrpc":"2.0","id":2,"result":{"got":'"$b"'}}'
+            read d"#)?
+        let seen: Vec<str> = []
+        let first = try follow(c, "x", "{}", []) { name, _v =>
+            seen.push(name.clone())
+            false
+        }
+        let second = try send(c, "x", "{}", [])
+        Client.close(move c)
+        assert first? is .None
+        assert seen == ["notifications/progress"]
+        let r = second?
+        let .Some(got) = r.get_view("got") else { fail Failure.Protocol("nothing came") }
+        assert mcp.text_field(got, "method") == .Some("notifications/cancelled")
+        assert got.encode().contains("\"requestId\":1")
+    }
+}
+
+test "a subscription may be silent for longer than other requests" {
+    provide { std.sys.Host, Offline, App.Quiet } {
+        let c = shell(r#"read a
+            echo '{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":1}}}'
+            sleep 0.6
+            echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+            read b
+            sleep 5"#, 300)?
+        let notes: u64 = 0
+        let feed = try follow(c, "subscriptions/listen", "{}", []) { _name, _v =>
+            notes += 1
+            true
+        }
+        let other = try send(c, "x", "{}", [])
+        Client.close(move c)
+        assert feed.is_ok() && notes == 1
+        assert if other is .Err(e) { e.message().contains("300 ms") } else { false }
+    }
+}
+
+priv fn answered(c: Client, running: std.sync.Latch) -> bool needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random } {
+    let got = try follow(c, "x", "{}", []) { _name, _v =>
+        running.count_down()
+        true
+    }
+    got.is_ok()
+}
+
+test "a cancelled task stops waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Offline, App.Quiet } {
+        let c = shell(r#"read a
+            echo '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1}}'
+            read b
+            sleep 5"#)?
+        let running = std.sync.Latch.new(1)
+        let began = std.sys.Clock.now()
+        scope {
+            let t: std.tasks.Task<bool, std.tasks.NoError> = fork { answered(c, running) }
+            running.wait()
+            t.cancel()
+        }
+        let took = std.sys.Clock.now() - began
+        Client.close(move c)
+        assert took < 2_000 * MS
+    }
+}
+
+test "a line may be as long as max_message, and no longer" {
+    provide { std.sys.Host, Offline, App.Quiet } {
+        for size in [900u64, 1_100] {
+            let c = shell("read a; printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"x\":\"%0${size}d\"}}\\n' 0; read b", 5_000, 1_000)?
+            let r = try send(c, "x", "{}", [])
+            Client.close(move c)
+            assert r.is_ok() == (size == 900)
+        }
+    }
+}
+
+test "the environment is what the program asks for" {
+    provide { std.sys.Host } {
+        let all = environment(Program { argv: ["x"], env: [("PATH", "/mine"), ("KEY", "a=b")], inherit: ["NOT_SET_ANYWHERE"] })
+        assert all.contains("PATH=/mine") && all.contains("KEY=a=b")
+        assert !all.any(|e| e.starts_with("NOT_SET_ANYWHERE"))
+        let paths: u64 = 0
+        for e in all { if e.starts_with("PATH=") { paths += 1 } }
+        assert paths == 1
+    }
+}
+
+test "programs that cannot start say so" {
+    provide { std.sys.Host } {
+        let all: Vec<Vec<str>> = [["/nonexistent"], [""], []]
+        let refused: u64 = 0
+        for argv in all {
+            match move (try Client.start(Config { info: mcp.Implementation { name: "t", version: "1" } }, Program { argv: argv.clone() })) {
+                .Ok(c) => Client.close(move c),
+                .Err(_) => refused += 1,
+            }
+        }
+        assert refused == 3
+    }
+}
+
+/// Opens the requests `1` to `n`, of which `feed` is a subscription, routes `lines`, and lists what is in the boxes.
+priv fn sorted(n: u64, feed: str, lines: Vec<str>, most: u64 = 1_000) -> str needs { std.sys.Process } {
+    let p = pipe_new()
+    let bell = std.sync.Channel.new<bool>(1)
+    for i in 1..n + 1 {
+        let _ = p.table.with { mut t => pipe_enter(mut t, "$i", "line\n", "$i" == feed, bell.sink()) }
+    }
+    for l in lines { p.table.with { mut t => pipe_route(mut t, std.json.Value.parse(l) ?? .Null, l.len(), most) } }
+    let out: str = ""
+    for i in 1..n + 1 {
+        if move p.table.with({ mut t => pipe_turn(mut t, "$i", true) }) is .Take(mails) {
+            for m in mails {
+                out.push(match m {
+                    .Note { method, .. } => "$i:$method ",
+                    .Answer(.Result(_)) => "$i:result ",
+                    .Answer(_) => "$i:error ",
+                    .Over(_) => "$i:over ",
+                })
+            }
+        }
+    }
+    pipe_close(move p)
+    std.sync.Channel.release(move bell)
+    out
+}
+
+priv fn about_feed(id: str) -> str { "{\"method\":\"n\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$id}}}" }
+priv fn progress_of(id: str) -> str { "{\"method\":\"p\",\"params\":{\"progressToken\":$id}}" }
+priv fn cancelled(id: str) -> str { "{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id}}" }
+
+const LOG: str = "{\"method\":\"log\",\"params\":{}}"
+const LOST: str = "{\"id\":null,\"error\":{\"code\":-32700,\"message\":\"m\"}}"
+
+test "every message finds its request" {
+    provide { std.sys.SystemProcess } {
+        assert sorted(3, "1", [about_feed("1"), progress_of("3"), LOG]) == "1:n 2:log 3:p "
+        // Unknown, finished, and of the wrong type.
+        assert sorted(2, "1", [about_feed("9"), progress_of("9"), about_feed("\"1\""), "{\"id\":2,\"result\":{}}", progress_of("2"), LOG]) == "2:result "
+        assert sorted(2, "1", ["{\"id\":2,\"error\":{\"code\":1,\"message\":\"m\"}}", "{\"id\":2,\"result\":{}}"]) == "2:error "
+        // A server ends subscriptions, and nothing else.
+        assert sorted(2, "1", [cancelled("1"), cancelled("2"), about_feed("1")]) == "1:result "
+        // An error without an id is clear only when one request is running.
+        assert sorted(1, "", [LOST]) == "1:error " && sorted(2, "", [LOST]) == ""
+        // A box holds so much and no more.
+        assert sorted(1, "", [LOG, LOG, LOG, LOG], 2 * LOG.len()) == "1:log 1:log 1:over "
+    }
+}
+
+test "a request the server never saw is not cancelled" {
+    provide { std.sys.SystemProcess } {
+        let p = pipe_new()
+        let bell = std.sync.Channel.new<bool>(1)
+        for id in ["1", "2"] { let _ = p.table.with { mut t => pipe_enter(mut t, id, "line\n", false, bell.sink()) } }
+        let _ = p.table.with { mut t => pipe_next_line(mut t) }
+        let lines = p.table.with { mut t =>
+            let _ = pipe_drop(mut t, "2", "x")
+            let _ = pipe_drop(mut t, "1", "x")
+            let out: str = ""
+            for l in t.outbox { out.push(l.text) }
+            out
+        }
+        pipe_close(move p)
+        std.sync.Channel.release(move bell)
+        assert lines.contains("\"requestId\":1") && !lines.contains("\"requestId\":2")
+    }
+}
+
+/// Writes rubbish, so that `restart` replaces it. Once its input closes it takes 300 ms to shut down, and then says that it did.
+priv fn slow_to_end(mark: str) -> Client needs { std.sys.Process, std.sys.Env } fails { Failure } {
+    let config = Config { info: mcp.Implementation { name: "test", version: "1" } }
+    Client.start(move config, Program { argv: ["/bin/sh", "-c", "echo hi; cat > /dev/null; sleep 0.3; touch $mark"], grace_ms: 2_000 })?
+}
+
+priv fn pause(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+
+priv fn restart_it(c: Client, wait: bool) needs { http.Client, App, Browser, Vault, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let _ = try send(c, "x", "{}", [])
+    while wait && !std.tasks.scope_cancelled() { std.time.sleep(std.time.millis(1)) }
+    let _ = try c.restart()
+}
+
+test "a replaced server gets its grace" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Offline, App.Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mark = dir.join("ended")?
+        let c = slow_to_end(mark)?
+        restart_it(c, false)
+        let there = std.sys.Fs.exists(mark) ?? false
+        Client.close(move c)
+        assert there
+    }
+}
+
+test "a server replaced by a cancelled task gets its grace" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Offline, App.Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mark = dir.join("ended")?
+        let c = slow_to_end(mark)?
+        let first = c.pipe.io.with { mut io => io.child[0].pid() }
+        scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { restart_it(c, true) }
+            pause(200)
+            t.cancel()
+        }
+        pause(600)
+        let there = std.sys.Fs.exists(mark) ?? false
+        let second = c.pipe.io.with { mut io => io.child[0].pid() }
+        Client.close(move c)
+        // It was replaced,
+        assert first != second
+        // and had the time to end by itself.
+        assert there
+    }
+}

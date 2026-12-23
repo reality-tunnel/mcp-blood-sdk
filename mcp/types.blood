@@ -1,0 +1,259 @@
+/// What a server describes and returns. Text fields left empty are omitted from the wire, and
+/// fields documented as raw JSON are checked when they are encoded.
+namespace mcp
+
+pub struct Icon {
+    pub src: str,
+    pub mime_type: str = "",
+    pub sizes: Vec<str> = [],
+    /// `"light"` or `"dark"`.
+    pub theme: str = "",
+}
+
+pub struct Implementation {
+    pub name: str,
+    pub version: str,
+    pub title: str = "",
+    pub description: str = "",
+    pub website_url: str = "",
+    pub icons: Vec<Icon> = [],
+}
+
+/// What the server offers. A method whose capability is off answers "method not found".
+@derive(Copy)
+pub struct Capabilities {
+    pub tools: bool = false,
+    pub tools_changed: bool = false,
+    pub prompts: bool = false,
+    pub prompts_changed: bool = false,
+    pub resources: bool = false,
+    pub resources_changed: bool = false,
+    pub resources_subscribe: bool = false,
+    pub completions: bool = false,
+    /// Deprecated by the 2026-07-28 revision, still required to send log messages.
+    pub logging: bool = false,
+    /// Tools may run as tasks. See `Tool.task`.
+    pub tasks: bool = false,
+    pub events: bool = false,
+    pub events_changed: bool = false,
+}
+
+@derive(Copy)
+pub enum Role { User, Assistant }
+
+pub struct Annotations {
+    pub audience: Vec<Role> = [],
+    pub priority: Option<f64> = .None,
+    pub last_modified: str = "",
+}
+
+pub struct ToolAnnotations {
+    pub title: str = "",
+    pub read_only: Option<bool> = .None,
+    pub destructive: Option<bool> = .None,
+    pub idempotent: Option<bool> = .None,
+    pub open_world: Option<bool> = .None,
+}
+
+pub struct Tool {
+    pub name: str,
+    pub title: str = "",
+    pub description: str = "",
+    /// Raw JSON Schema (2020-12) with `"type": "object"` at its root.
+    pub input_schema: str = "{\"type\":\"object\",\"additionalProperties\":false}",
+    /// Raw JSON Schema for `ToolResult.structured`.
+    pub output_schema: str = "",
+    pub annotations: Option<ToolAnnotations> = .None,
+    /// Whether calls run as tasks. Needs `Capabilities.tasks`.
+    pub task: TaskSupport = .Never,
+    pub icons: Vec<Icon> = [],
+    /// Raw JSON object.
+    pub meta: str = "",
+}
+
+pub struct Resource {
+    pub uri: str,
+    pub name: str,
+    pub title: str = "",
+    pub description: str = "",
+    pub mime_type: str = "",
+    pub size: Option<u64> = .None,
+    pub annotations: Option<Annotations> = .None,
+    pub icons: Vec<Icon> = [],
+    pub meta: str = "",
+}
+
+pub struct ResourceTemplate {
+    pub uri_template: str,
+    pub name: str,
+    pub title: str = "",
+    pub description: str = "",
+    pub mime_type: str = "",
+    pub annotations: Option<Annotations> = .None,
+    pub icons: Vec<Icon> = [],
+    pub meta: str = "",
+}
+
+pub struct PromptArgument {
+    pub name: str,
+    pub title: str = "",
+    pub description: str = "",
+    pub required: bool = false,
+}
+
+pub struct Prompt {
+    pub name: str,
+    pub title: str = "",
+    pub description: str = "",
+    pub arguments: Vec<PromptArgument> = [],
+    pub icons: Vec<Icon> = [],
+    pub meta: str = "",
+}
+
+pub enum Body {
+    Text(str),
+    /// Sent base64-encoded.
+    Blob(Vec<u8>),
+}
+
+pub struct ResourceContents {
+    pub uri: str,
+    pub mime_type: str = "",
+    pub body: Body,
+    pub meta: str = "",
+}
+
+pub enum ContentKind {
+    Text(str),
+    Image { data: Vec<u8>, mime_type: str },
+    Audio { data: Vec<u8>, mime_type: str },
+    Link(Resource),
+    Embedded(ResourceContents),
+}
+
+pub struct Content {
+    pub kind: ContentKind,
+    pub annotations: Option<Annotations> = .None,
+    pub meta: str = "",
+}
+
+pub fn Content.text(text: str) -> Content { Content { kind: .Text(text.clone()) } }
+
+pub fn Content.image(move data: Vec<u8>, mime_type: str) -> Content {
+    Content { kind: .Image { data, mime_type: mime_type.clone() } }
+}
+
+pub fn Content.audio(move data: Vec<u8>, mime_type: str) -> Content {
+    Content { kind: .Audio { data, mime_type: mime_type.clone() } }
+}
+
+pub fn Content.link(move resource: Resource) -> Content { Content { kind: .Link(move resource) } }
+
+pub fn Content.embedded(move contents: ResourceContents) -> Content { Content { kind: .Embedded(move contents) } }
+
+pub struct ToolResult {
+    pub content: Vec<Content>,
+    /// Raw JSON matching the tool's `output_schema`.
+    pub structured: str = "",
+    pub is_error: bool = false,
+    pub meta: str = "",
+}
+
+pub fn ToolResult.text(text: str) -> ToolResult { ToolResult { content: [Content.text(text)] } }
+
+/// A failure the model can read and recover from.
+pub fn ToolResult.error(text: str) -> ToolResult { ToolResult { content: [Content.text(text)], is_error: true } }
+
+/// Structured output, repeated as text for clients that only read `content`.
+pub fn ToolResult.json(json: str) -> ToolResult {
+    ToolResult { content: [Content.text(json)], structured: json.clone() }
+}
+
+pub struct PromptMessage {
+    pub role: Role,
+    pub content: Content,
+}
+
+pub struct PromptResult {
+    pub description: str = "",
+    pub messages: Vec<PromptMessage>,
+    pub meta: str = "",
+}
+
+pub struct ReadResult {
+    pub contents: Vec<ResourceContents>,
+    pub meta: str = "",
+}
+
+/// Asks the client for more before the request can finish. The SDK signs `state` and gives it
+/// back, verified, as `Context.state` when the client retries.
+pub struct InputRequired {
+    pub requests: Vec<InputRequest> = [],
+    pub state: Option<str> = .None,
+}
+
+pub enum InputKind {
+    /// `schema` is a raw JSON Schema object with primitive properties.
+    Form { message: str, schema: str },
+    Url { message: str, url: str },
+    /// `params` is raw JSON for `sampling/createMessage`. Deprecated by the 2026-07-28 revision.
+    Sampling { params: str },
+    /// Deprecated by the 2026-07-28 revision.
+    Roots,
+}
+
+/// `key` names the answer in `Context.input`.
+pub struct InputRequest {
+    pub key: str,
+    pub kind: InputKind,
+}
+
+/// `Wait` lets go of the thread, and runs the handler again once the wait is over.
+pub enum ToolReply { Done(ToolResult), NeedInput(InputRequired), Wait(Wait) }
+pub enum PromptReply { Done(PromptResult), NeedInput(InputRequired), Wait(Wait) }
+pub enum ReadReply { Done(ReadResult), NeedInput(InputRequired), Wait(Wait) }
+
+pub enum CompletionRef {
+    Prompt(str),
+    /// A resource URI or URI template.
+    Resource(str),
+}
+
+pub struct CompletionRequest {
+    pub target: CompletionRef,
+    pub argument: str,
+    pub value: str,
+    /// The arguments already filled in: an object, or null.
+    pub resolved: std.json.Value,
+}
+
+/// At most 100 values are sent.
+pub struct Completion {
+    pub values: Vec<str> = [],
+    pub total: Option<u64> = .None,
+    pub has_more: bool = false,
+}
+
+@derive(Copy, Eq, Ord)
+pub enum LogLevel { Debug, Info, Notice, Warning, Error, Critical, Alert, Emergency }
+
+pub fn LogLevel.text(l: LogLevel) -> str {
+    match l {
+        .Debug => "debug",
+        .Info => "info",
+        .Notice => "notice",
+        .Warning => "warning",
+        .Error => "error",
+        .Critical => "critical",
+        .Alert => "alert",
+        .Emergency => "emergency",
+    }
+}
+
+pub fn LogLevel.parse(s: str) -> Option<LogLevel> {
+    let all: Vec<LogLevel> = [.Debug, .Info, .Notice, .Warning, .Error, .Critical, .Alert, .Emergency]
+    for l in all {
+        if l.text() == s { return .Some(l) }
+    }
+    .None
+}

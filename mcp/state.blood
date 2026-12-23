@@ -1,0 +1,42 @@
+/// Signed request state. A client carries it between rounds, so it is untrusted: it is bound to
+/// the caller, the request and an expiry with HMAC-SHA256. It is readable by the client.
+namespace mcp
+
+/// Hashes parts with their lengths, so no two lists of parts collide.
+pub fn digest(parts: [str]) -> str {
+    let h = std.crypto.Sha256.new()
+    for p in parts {
+        h.update("${p.len()}:")
+        h.update(p)
+    }
+    let sum = h.finish()
+    std.enc.base64_str(sum, std.enc.Base64.UrlNoPad)
+}
+
+priv fn mac_of(key: [u8], expires_s: u64, binding: str, state: str) -> str {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update("$expires_s.$binding.")
+    m.update(state)
+    let sum = m.finish()
+    std.enc.base64_str(sum, std.enc.Base64.UrlNoPad)
+}
+
+/// `<expiry>.<state, base64url>.<mac>`
+pub fn seal_state(key: [u8], state: str, binding: str, expires_s: u64) -> str {
+    let body = std.enc.base64_str(state, std.enc.Base64.UrlNoPad)
+    let mac = mac_of(key, expires_s, binding, state)
+    "$expires_s.$body.$mac"
+}
+
+/// The state inside `sealed`, or nothing if it was altered, has expired, or belongs to another
+/// caller or request.
+pub fn open_state(key: [u8], sealed: str, binding: str, now_s: u64) -> Option<str> {
+    let parts = sealed.split(".")
+    if parts.len() != 3 { return .None }
+    let expires_s = std.num.parse_u64(parts[0]) ?? 0
+    let raw = std.enc.base64_decode_vec(parts[1], std.enc.Base64.UrlNoPad) ?? []
+    let state = std.text.from_utf8(raw) ?? ""
+    let want = mac_of(key, expires_s, binding, state)
+    if !std.crypto.ct_eq(want, parts[2]) || now_s >= expires_s { return .None }
+    .Some(state)
+}

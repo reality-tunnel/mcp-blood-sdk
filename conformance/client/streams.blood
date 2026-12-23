@@ -1,0 +1,203 @@
+/// What `scripts/client_streams.py` runs: change notifications, tasks and events. The context says
+/// what to do, and every line printed is something the script checks.
+namespace conformance.client
+
+fn text(v: std.json.Value, key: str) -> str { mcp.text_field(v, key) ?? "" }
+
+fn count(v: std.json.Value, key: str, usual: u64) -> u64 { if v.get_view(key) is .Some(n) { n.as_u64() ?? usual } else { usual } }
+
+fn on(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(b) { b.as_bool() ?? false } else { false } }
+
+fn part(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(m) { m.to_owned() } else { object("{}") } }
+
+fn strings(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(all) {
+        for i in 0..all.len() { if all.at_view(i) is .Some(s) { out.push(s.as_str() ?? "") } }
+    }
+    out
+}
+
+fn ending(e: mcp.client.Ending) -> str { if e is .Stopped { "stopped" } else { "by server" } }
+
+fn state_of(t: mcp.client.Task) -> str {
+    match t.state {
+        .Working => "working",
+        .InputRequired => "input_required",
+        .Completed(r) => "completed ${first_text(r)}",
+        .Failed(e) => "failed ${e.code}",
+        .Cancelled => "cancelled",
+        .Unknown(s) => "unknown $s",
+    }
+}
+
+fn streams(c: mcp.client.Client, scenario: str, x: std.json.Value)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { mcp.client.Failure }
+{
+    match scenario {
+        "streams/listen" => listen(c, x)?,
+        "streams/leave" => leave(c, x),
+        "streams/task" => task(c, x)?,
+        "streams/poll" => poll(c, x)?,
+        "streams/events" => events(c, x)?,
+        "streams/hook" => hook(c, x)?,
+        "streams/receive" => receive(x),
+        _ => fail mcp.client.Failure.Invalid("no such scenario"),
+    }
+    // A connection that is closed only because this program ends must not look right.
+    std.time.sleep(std.time.millis(count(x, "linger", 0).to_i64()))
+    say("bye")
+}
+
+fn listen(c: mcp.client.Client, x: std.json.Value)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { mcp.client.Failure }
+{
+    let want = mcp.Filter {
+        tools: on(x, "tools"), prompts: on(x, "prompts"), resources: on(x, "resources"), events: on(x, "events"),
+        uris: strings(x, "uris"), tasks: strings(x, "tasks"),
+    }
+    let options = mcp.client.Listen { quiet_ms: count(x, "quiet", 60_000), reconnects: count(x, "reconnects", 0) }
+    let left = count(x, "stop", 1_000_000)
+    let end = c.listen(want, options) { change =>
+        match change {
+            .Agreed(f) => {
+                say("agreed tools=${f.tools} prompts=${f.prompts} resources=${f.resources} events=${f.events} uris=${f.uris.len()} tasks=${f.tasks.len()}")
+                // Using the client from in here is what the documentation tells people to do.
+                for name in strings(x, "calls") { let _ = try c.call_tool(name, object("{}")) }
+            }
+            .Tools => say("change tools"),
+            .Prompts => say("change prompts"),
+            .Resources => say("change resources"),
+            .Events => say("change events"),
+            .Resource(uri) => say("change resource $uri"),
+            .Task(t) => say("change task ${state_of(t)}"),
+        }
+        left -= 1
+        left > 0
+    }?
+    say("ended ${ending(end)}")
+}
+
+/// Leaves a quiet stream from outside.
+fn leave(c: mcp.client.Client, x: std.json.Value)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+{
+    scope {
+        let t = fork { try listen(c, x) }
+        std.tasks.sleep(std.time.millis(700)) ?? ()
+        say("leaving")
+        t.cancel()
+    }
+    say("left")
+}
+
+fn task(c: mcp.client.Client, x: std.json.Value)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { mcp.client.Failure }
+{
+    let name = text(x, "tool")
+    let args = part(x, "args")
+    if text(x, "how") == "call" { return say("result ${first_text(c.call_tool(name, args)?)}") }
+    let t = match c.start_tool(name, args)? {
+        .Done(r) => return say("done ${first_text(r)}"),
+        .Task(t) => t.clone(),
+    }
+    say("started ${state_of(t)}")
+    if text(x, "how") == "cancel" {
+        c.cancel_task(t.id)?
+        say("looked ${state_of(c.get_task(t.id)?)}")
+    }
+    let how = mcp.client.Waiting { most_ms: count(x, "most", 0), listen: !on(x, "deaf") }
+    match (try c.wait_task(t.id, how)) {
+        .Ok(r) => say("result ${first_text(r)}"),
+        .Err(.NoResult { task: id, why }) => say("no result, same task ${id == t.id}: ${why.message()}"),
+        .Err(e) => fail e,
+    }
+}
+
+fn poll(c: mcp.client.Client, x: std.json.Value)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { mcp.client.Failure }
+{
+    if on(x, "list") { for t in c.list_events()? { say("type ${t.name} ${t.poll} ${t.push} ${t.webhook}") } }
+    let since = mcp.client.Since { cursor: mcp.text_field(x, "cursor") }
+    for _i in 0..count(x, "times", 1) {
+        let page = c.poll_events(text(x, "name"), part(x, "args"), since, count(x, "max", 0))?
+        for e in page.events { say("event ${e.name} ${e.data}") }
+        say("page ${page.events.len()} gap=${page.gap} wait=${page.wait_ms} moved=${page.cursor != since.cursor}")
+        since = mcp.client.Since { cursor: page.cursor.clone() }
+        std.time.sleep(std.time.millis(std.num.min(page.wait_ms, 2_000).to_i64()))
+    }
+}
+
+fn events(c: mcp.client.Client, x: std.json.Value)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { mcp.client.Failure }
+{
+    let since = mcp.client.Since { cursor: mcp.text_field(x, "cursor") }
+    let newest = since.cursor.clone()
+    for _i in 0..count(x, "rounds", 1) {
+        let left = count(x, "stop", 1_000_000)
+        let ended = try c.stream_events(text(x, "name"), part(x, "args"), since, count(x, "beat", 15_000)) { a =>
+            match a {
+                .Active { cursor, gap } => {
+                    say("active gap=$gap cursor=${cursor is .Some(_)}")
+                    newest = cursor.clone()
+                    if x.get_view("control") is .Some(k) { let _ = try c.call_tool(text(k, "tool"), part(k, "args")) }
+                }
+                .Event { event, cursor } => {
+                    say("event ${event.name} ${event.data} at=${event.at is .Some(_)} meta=${event.meta}")
+                    newest = cursor.clone()
+                }
+                .Quiet { cursor } => {
+                    say("quiet")
+                    newest = cursor.clone()
+                }
+                .Trouble(e) => say("trouble ${e.code}"),
+            }
+            left -= 1
+            left > 0
+        }
+        match ended {
+            .Ok(end) => say("ended ${ending(end)}"),
+            .Err(e) => say("broke: ${e.message()}"),
+        }
+        since = mcp.client.Since { cursor: newest.clone() }
+    }
+    say("cursor ${newest ?? "none"}")
+}
+
+fn hook(c: mcp.client.Client, x: std.json.Value)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { mcp.client.Failure }
+{
+    if on(x, "secret_only") { return say(mcp.client.new_secret()?) }
+    let name = text(x, "name")
+    let args = part(x, "args")
+    if x.get_view("control") is .Some(k) { let _ = c.call_tool(text(k, "tool"), part(k, "args"))? }
+    if !on(x, "drop") {
+        let s = c.subscribe_webhook(name, args, mcp.client.Hook { url: text(x, "url"), secret: text(x, "secret"), lasts: .For(120_000) })?
+        say("subscribed ${s.id} ends=${s.refresh_before is .Some(_)} gap=${s.gap} status=${s.status is .Some(_)}")
+        return
+    }
+    c.unsubscribe_webhook(name, args, text(x, "url"))?
+    say("unsubscribed")
+}
+
+/// Judges one delivery, as a receiver would.
+fn receive(x: std.json.Value) needs { std.sys.Clock, std.sys.Stdio } {
+    let headers: Vec<(str, str)> = []
+    if part(x, "headers") is .Object { keys, values } { for i in 0..keys.len() { headers.push((keys[i].clone(), values[i].as_str() ?? "")) } }
+    match (try mcp.client.receive(strings(x, "secrets"), headers, text(x, "body"))) {
+        .Err(r) => say("refused ${r.status} ${r.reason}"),
+        .Ok(r) => match r.news {
+            .Event { event, cursor } => say("got event ${event.name} ${event.data} cursor=${cursor is .Some(_)} by=${r.secret}"),
+            .Gap { cursor } => say("got gap cursor=${cursor is .Some(_)}"),
+            .Terminated(e) => say("got terminated ${e.code}"),
+            .Challenge { reply } => say("reply $reply"),
+            .Other(kind) => say("got other $kind"),
+        },
+    }
+}

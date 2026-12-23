@@ -1,0 +1,103 @@
+namespace mcp.client
+
+priv fn events_of(parts: Vec<str>) -> Vec<str> {
+    let e = Events {}
+    let out: Vec<str> = []
+    for p in parts { for got in feed_events(mut e, p) { out.push(got.clone()) } }
+    out
+}
+
+test "events survive any way of cutting the stream up" {
+    let whole = ": hello\r\n\r\nevent: message\r\ndata: {\"a\":\r\ndata:1}\r\n\r\nid: 7\ndata: two\n\ndata: lost"
+    assert events_of([whole.clone()]) == ["{\"a\":\n1}", "two"]
+    let bytes: Vec<str> = []
+    for i in 0..whole.len() { bytes.push(whole[i..i + 1].clone()) }
+    assert events_of(bytes) == ["{\"a\":\n1}", "two"]
+    assert events_of(["data: a\r", "\n\r", "\ndata: b\r\r"]) == ["a", "b"]
+}
+
+test "the bearer challenge is found among others" {
+    let c = read_challenge([r#"Basic realm="x, scope=no", Bearer error="insufficient_scope", scope="a b" , resource_metadata=https://h/x?y=1"#], "bearer")
+    assert c.error == "insufficient_scope" && c.scope == "a b" && c.metadata == "https://h/x?y=1"
+    let q = read_challenge([r#"DPoP scope="other""#, r#"bearer error_description="say \"hi\"", SCOPE="s""#], "bearer")
+    assert q.scope == "s" && q.error == ""
+    let none = read_challenge(["", "Bearer", "Bearer a=\"unclosed"], "bearer")
+    assert none.scope == "" && none.metadata == ""
+}
+
+test "secrets go nowhere unsafe" {
+    for url in ["http://auth.example/", "https://user@auth.example/", "https://auth.example/#x", "file:///etc/passwd", "javascript:alert(1)", "http://127.0.0.1/", "http://localhost/", "nonsense"] {
+        assert !is_safe(url, false)
+    }
+    assert is_safe("https://auth.example/t", false) && is_safe("http://127.0.0.1:9/", true) && is_safe("http://localhost:9/", true)
+    assert !is_safe("http://10.0.0.1/", true) && !is_safe("http://127.0.0.1.evil.example/", true) && !is_safe("http://localhost.evil.example/", true)
+    assert !is_local_url("https://127.0.0.1.evil.example/mcp") && !is_local_url("https://example.com/mcp")
+}
+
+priv fn stands_for(resource: str, url: str) -> bool {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return false }
+    covers(resource, u)
+}
+
+test "metadata about another server is not believed" {
+    let url = "https://mcp.example/team/mcp"
+    for ok in ["https://mcp.example/team/mcp", "https://mcp.example/team", "https://mcp.example", "https://mcp.example/", "https://MCP.example:443/team/"] { assert stands_for(ok, url) }
+    for bad in ["https://evil.example/team/mcp", "http://mcp.example/team/mcp", "https://mcp.example:8443/", "https://mcp.example/te", "https://mcp.example/team/mcp/x", "https://mcp.example/?a=b", "", "team"] {
+        assert !stands_for(bad, url)
+    }
+}
+
+priv fn land(query: str, sends_issuer: bool) -> Result<str, Failure> {
+    let a = Authority { issuer: "https://a.example", authorize: "", token: "", register: "", auth_methods: [], scopes: [], takes_metadata_url: false, sends_issuer }
+    try read_landing(a, "http://localhost/cb?$query", "st")
+}
+
+test "only the right answer from the right place is accepted" {
+    assert land("code=c%2B1&state=st&iss=https%3A%2F%2Fa.example", true) .ok() == .Some("c+1")
+    assert land("code=c&state=st", false) .ok() == .Some("c")
+    for q in ["code=c&state=st", "code=c&state=other&iss=https://a.example", "code=c&iss=https://a.example", "code=c&state=st&iss=https://a.example/", "code=c&state=st&iss=https://A.example", "state=st&iss=https://a.example"] {
+        assert land(q, true).is_err()
+    }
+    // What another server says about the failure is not repeated.
+    let told = land("error=x&error_description=call+this+number&state=st&iss=https://evil.example", false)
+    assert if told is .Err(e) { !e.message().contains("number") } else { false }
+}
+
+test "what a server writes cannot steer a terminal" {
+    assert printable("a\u{1b}[2J\rb\u{7f}\u{9b}31m\tc\né世") == "a?[2J?b??31m\tc\né世"
+    assert printable("a\u{202e}b\u{2066}c\u{200f}d\u{61c}e\u{2028}") == "a?b?c?d?e?" && printable("“a” – 1€ ؛") == "“a” – 1€ ؛"
+    assert printable("") == "" && printable("\u{0}") == "?"
+    assert Failure.Rpc(mcp.RpcError { code: 1, message: "\u{1b}]0;x" }).message() == "the server answered with error 1: ?]0;x"
+}
+
+priv fn grant_of(a: str) -> Grant { Grant { issuer: "i", access: a.clone(), refresh: "r-$a", scopes: [] } }
+
+/// A vault that another program can write to, and that can refuse to save.
+priv shareable service Shared { fn put(text: str); fn lock(); }
+priv layer SharedVault: Vault, Shared {
+    let held: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    let locked: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn load(_key: str) -> Option<str> { .Some(held.with { mut h => h.clone() }) }
+    fn save(_key: str, secret: str) { if !locked.with({ mut l => l }) { held.with { mut h => h = secret.clone() } } }
+    fn put(text: str) { held.with { mut h => h = text.clone() } }
+    fn lock() { locked.with { mut l => l = true } }
+}
+
+test "a token that another program refreshed is taken over, and an old one is not" {
+    provide { SharedVault, std.sys.SystemProcess } {
+        let oauth: SignIn = .OAuth(OAuth { redirect_uri: "http://localhost:1/" })
+        let c = Client.new(Config { url: "https://h/mcp", info: mcp.Implementation { name: "n", version: "1" }, sign_in: oauth })
+        keep_grant(c, grant_of("one"))
+        adopt_grant(c)
+        assert pass_of(c).token == "one"
+        Shared.put("{\"issuer\":\"i\",\"access\":\"two\",\"refresh\":\"r\",\"scopes\":\"\"}")
+        adopt_grant(c)
+        assert pass_of(c).token == "two"
+        // A vault that no longer saves holds something older, which must not come back.
+        Shared.lock()
+        keep_grant(c, grant_of("three"))
+        adopt_grant(c)
+        assert pass_of(c).token == "three"
+        Client.close(move c)
+    }
+}

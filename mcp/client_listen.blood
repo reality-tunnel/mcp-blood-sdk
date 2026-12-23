@@ -1,0 +1,183 @@
+/// Change notifications: `subscriptions/listen`.
+namespace mcp.client
+
+@derive(Copy)
+pub struct Listen {
+    /// How long the server may send nothing at all before the connection counts as lost. A server
+    /// with no news should send a comment now and then, and one built with this SDK does so every 15
+    /// seconds, so by default four in a row must go missing. The protocol only encourages this: for a
+    /// server that sends no comments, allow more, or `0` to wait forever. Then a connection that
+    /// died without a word is never noticed.
+    pub quiet_ms: u64 = 60_000,
+    /// How many attempts to connect again may fail in a row. Each new connection starts with another
+    /// `Change.Agreed`, because changes were missed in between.
+    pub reconnects: u64 = 0,
+}
+
+pub enum Change {
+    /// Always the first, with the part of your wishes that the server will honor. It reports changes
+    /// from here on, so fetch what you keep a copy of now, and not before. When it comes again, the
+    /// connection was lost: fetch everything again.
+    Agreed(mcp.Filter),
+    Tools,
+    Prompts,
+    Resources,
+    /// This resource changed. It may be part of the one you named.
+    Resource(str),
+    Events,
+    Task(Task),
+}
+
+/// How a stream ended, if nothing went wrong.
+@derive(Copy, Eq)
+pub enum Ending {
+    /// Your closure returned false.
+    Stopped,
+    /// The server is done, perhaps because it is shutting down.
+    ByServer,
+}
+
+/// Listens for changes, and calls `each` with every one until it returns false. Blocks meanwhile.
+///
+/// `each` runs only when there is news. To stop a quiet stream, cancel the task that this runs in.
+/// Either way the connection closes, and the server forgets the subscription. `each` may use the
+/// client.
+///
+/// A connection that breaks is `Failure.Network`, and nothing tells what changed after that. Call
+/// `listen` again, and fetch everything again once `Agreed` arrives. `Listen.reconnects` does the
+/// first half for you.
+pub fn Client.listen(c: Client, want: mcp.Filter, options: Listen = Listen {}, each: |Change| -> bool) -> Ending
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    if !(want.tools || want.prompts || want.resources || want.events || want.uris.len() > 0 || want.tasks.len() > 0) { fail .Invalid("there is nothing to listen for") }
+    if want.tasks.len() > 0 { check_tasks_on(c)? }
+    let patience = Patience { quiet_ms: options.quiet_ms, total_ms: 0, first_ms: c.config.quiet_ms }
+    let failed: u64 = 0
+    loop {
+        let since = std.time.Timer.start()
+        match (try listen_once(c, want, patience) { change => each(change) }) {
+            .Ok(end) => return end,
+            .Err(.Network(why)) => {
+                if since.elapsed_ms() >= STEADY_MS { failed = 0 }
+                if failed >= options.reconnects { fail .Network(why.clone()) }
+                failed += 1
+                nap(backoff_ms(failed))?
+            }
+            .Err(e) => fail e,
+        }
+    }
+}
+
+/// A connection that lasted this long was a good one.
+priv const STEADY_MS: u64 = 30_000
+
+/// Doubles from one second to a minute. Up to half is taken off at random, so that a server that
+/// restarts does not meet all its clients at once.
+priv fn backoff_ms(failed: u64) -> u64 needs { std.sys.Random } {
+    let full = std.num.min(1_000 << std.num.clamp(failed, 1, 7) - 1, 60_000)
+    let raw = std.sys.Random.bytes(1) catch { std.os.Errno { .. } => return full }
+    full - full / 2 * raw[0].to_u64() / 255
+}
+
+/// Sleeps in short steps, so that cancelling the task ends it.
+priv fn nap(ms: u64) needs { std.sys.Clock } fails { Failure } {
+    let left = ms
+    loop {
+        if std.tasks.scope_cancelled() { fail .Network("cancelled") }
+        if left == 0 { return }
+        let step = std.num.min(left, 200)
+        std.time.sleep(std.time.millis(step.to_i64()))
+        left -= step
+    }
+}
+
+/// One connection's worth of listening.
+priv fn listen_once(c: Client, want: mcp.Filter, patience: Patience, each: |Change| -> bool) -> Ending
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let since = std.time.Timer.start()
+    let agreed = false
+    let late = false
+    let warned = false
+    let got = follow_for(c, "subscriptions/listen", listen_params(want), [], patience) { id, method, p =>
+        // Other messages must not hide that this one is missing.
+        if !agreed && patience.first_ms > 0 && since.elapsed_ms() > patience.first_ms {
+            late = true
+            return false
+        }
+        if !is_about(p, id) {
+            if !warned && method != "notifications/cancelled" { App.warn("ignored a notification that is not about this subscription") }
+            warned = warned || method != "notifications/cancelled"
+            return true
+        }
+        if method == "notifications/subscriptions/acknowledged" {
+            if agreed { return true }
+            agreed = true
+            return each(.Agreed(honored(want, p)))
+        }
+        if !agreed { return true }
+        if read_change(want, method, p) is .Some(change) { each(change) } else { true }
+    }?
+    if late || (got is .Some(_) && !agreed) { fail .Protocol("it never acknowledged the subscription") }
+    if got is .Some(_) { .ByServer } else { .Stopped }
+}
+
+priv fn listen_params(want: mcp.Filter) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_object("notifications") { mut n =>
+            if want.tools { n.field_bool("toolsListChanged", true) }
+            if want.prompts { n.field_bool("promptsListChanged", true) }
+            if want.resources { n.field_bool("resourcesListChanged", true) }
+            if want.events { n.field_bool("eventsListChanged", true) }
+            if want.uris.len() > 0 { n.field_array("resourceSubscriptions") { mut a => for u in want.uris { a.str(u) } } }
+            if want.tasks.len() > 0 { n.field_array("taskIds") { mut a => for t in want.tasks { a.str(t) } } }
+        }
+    }
+    w.finish()
+}
+
+/// Whether a notification belongs to the request `id`, given as raw JSON.
+priv fn is_about(params: std.json.Value, id: str) -> bool {
+    let .Some(meta) = params.get_view("_meta") else { return false }
+    let .Some(got) = meta.get_view("io.modelcontextprotocol/subscriptionId") else { return false }
+    got.encode() == id
+}
+
+/// What was asked for and granted. Anything else a server claims to grant was never asked for.
+priv fn honored(want: mcp.Filter, ack: std.json.Value) -> mcp.Filter {
+    let f = mcp.Filter {}
+    let .Some(n) = ack.get_view("notifications") else { return f }
+    f.tools = want.tools && is_true(n, "toolsListChanged")
+    f.prompts = want.prompts && is_true(n, "promptsListChanged")
+    f.resources = want.resources && is_true(n, "resourcesListChanged")
+    f.events = want.events && is_true(n, "eventsListChanged")
+    let uris = texts(n, "resourceSubscriptions")
+    for u in want.uris { if uris.contains(u) { f.uris.push(u.clone()) } }
+    let tasks = texts(n, "taskIds")
+    for t in want.tasks { if tasks.contains(t) { f.tasks.push(t.clone()) } }
+    f
+}
+
+/// Nothing for a change that nobody asked about, or that cannot be read.
+priv fn read_change(want: mcp.Filter, method: str, p: std.json.Value) -> Option<Change> needs { App } {
+    match method {
+        "notifications/tools/list_changed" => if want.tools { .Some(.Tools) } else { .None },
+        "notifications/prompts/list_changed" => if want.prompts { .Some(.Prompts) } else { .None },
+        "notifications/resources/list_changed" => if want.resources { .Some(.Resources) } else { .None },
+        "notifications/events/list_changed" => if want.events { .Some(.Events) } else { .None },
+        "notifications/resources/updated" => {
+            if want.uris.is_empty() { return .None }
+            if mcp.text_field(p, "uri") is .Some(uri) { .Some(.Resource(uri)) } else { .None }
+        }
+        "notifications/tasks" => {
+            if !want.tasks.contains(mcp.text_field(p, "taskId") ?? "") { return .None }
+            let t = read_task(p)
+            if t is .None { App.warn("ignored a notification about a task that makes no sense") }
+            if t is .Some(task) { .Some(.Task(task.clone())) } else { .None }
+        }
+        _ => .None,
+    }
+}

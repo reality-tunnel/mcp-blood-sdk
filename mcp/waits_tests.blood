@@ -1,0 +1,40 @@
+namespace mcp
+
+priv fn refused(url: str) -> bool needs { Waits } { (try Waits.prepare(http.ClientRequest.get(url))).is_err() }
+
+test "tools cannot fetch from this machine or its network unless allowed" {
+    provide { std.sys.Clock.Test, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Waits.Memory } {
+        for url in ["http://example.com/", "https://127.0.0.1/", "https://10.0.0.1/", "https://169.254.169.254/latest", "https://[::1]/", "https://unknown.example/", "nonsense"] {
+            assert refused(url)
+        }
+    }
+    let open = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Clock.Test, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Waits.With(open) } {
+        assert !refused("http://127.0.0.1:1/")
+    }
+}
+
+test "a signal is claimed once, and not kept forever" {
+    provide { std.sys.Clock.Test, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Waits.Memory } {
+        assert Waits.signal("a", "1") && Waits.signal("a", "2")
+        assert Waits.take("a") == .Some("2") && Waits.take("a") is .None
+        assert Waits.signal("old", "1")
+        std.time.sleep(std.time.seconds(61))
+        assert Waits.signal("new", "1")
+        assert Waits.take("old") is .None && Waits.take("new") is .Some(_)
+        assert Waits.ticket() != Waits.ticket()
+        for i in 0..MAX_UNCLAIMED { let _ = Waits.signal("n$i", "") }
+        assert !Waits.signal("one too many", "")
+    }
+}
+
+test "a call keeps its place while it waits again, and none are taken while closing" {
+    let p = Parking.new()
+    let key = reserve(p, .None) ?? 0
+    assert p.holds(key) && reserve(p, .Some(key)) == .Some(key)
+    p.live.with { mut l => l.closing = true }
+    assert reserve(p, .None) is .None && reserve(p, .Some(key)) is .None
+    leave(p, key)
+    assert !p.holds(key)
+    Parking.close(move p)
+}

@@ -1,0 +1,144 @@
+/// The receiving end of a webhook: tells real deliveries from forged ones, and reads them.
+///
+/// Give `receive` each POST to your endpoint. If it fails, answer with the failure's status. If not,
+/// answer a `Challenge` with status 200 and its `reply`, and anything else with any 2xx once the
+/// event is safe with you. The server sends again what you do not accept, except after 410 or 413.
+namespace mcp.client
+
+/// A delivery that really comes from a server that has one of your secrets.
+pub struct Received {
+    /// Names the message. It is the same when the server sends it again, so drop repeats by it.
+    pub message: str,
+    /// `Subscription.id`.
+    pub subscription: str,
+    /// Which of the secrets signed it, counting from zero.
+    pub secret: u64,
+    pub news: News,
+}
+
+pub enum News {
+    /// Store the cursor, and use it to renew the subscription.
+    Event { event: mcp.Event, cursor: Option<str> },
+    /// Events were missed and will not come. Go on from this cursor.
+    Gap { cursor: Option<str> },
+    /// The subscription is over, because of this.
+    Terminated(mcp.RpcError),
+    /// The server asks whether this endpoint wants events. Send `reply` back as JSON, with status 200.
+    Challenge { reply: str },
+    /// Something newer than this SDK. Accept it, and ignore it.
+    Other(str),
+}
+
+/// Why a delivery must not be believed.
+pub struct Refused {
+    /// The HTTP status to answer with.
+    pub status: u16,
+    /// For your log. Contains nothing the sender wrote.
+    pub reason: str,
+}
+
+/// How far a delivery's time may be off, in seconds.
+priv const WINDOW_S: i64 = 300
+/// The largest delivery accepted. Servers should stay below a quarter of it.
+priv const MAX_DELIVERY: u64 = 1_048_576
+/// Two would do while a secret changes.
+priv const MAX_SIGNATURES: u64 = 16
+
+/// A new random secret for `Hook`. Make one for each subscription, and keep it where the receiver finds it.
+pub fn new_secret() -> str needs { std.sys.Random } fails { Failure } {
+    let raw = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail .Invalid("this machine gives no random bytes") }
+    "whsec_${std.enc.base64_str(raw, std.enc.Base64.Standard)}"
+}
+
+/// The subscription a delivery says it is for, to look its secret up by. Not checked yet, so trust only
+/// what `receive` returns.
+pub fn subscription_of(headers: Vec<(str, str)>) -> Option<str> { (try only(headers, "x-mcp-subscription-id")).ok() }
+
+/// Checks and reads one delivery. `body` must be the bytes as they came.
+///
+/// The signature does not cover the subscription's id. What it proves is that the sender knows
+/// `Received.secret`, so use a secret of its own for each subscription, and go by that.
+///
+/// `secrets` are those the delivery may be signed with: the subscription's, and its previous one just
+/// after a change. The first challenge comes while `subscribe_webhook` still runs, for an id you do
+/// not know yet. Then pass the secrets that have no id so far, and `Received.secret` tells whose it is.
+pub fn receive(secrets: Vec<str>, headers: Vec<(str, str)>, body: [u8]) -> Received needs { std.sys.Clock } fails { Refused } {
+    if body.len() > MAX_DELIVERY { fail Refused { status: 413, reason: "the delivery is too large" } }
+    let message = only(headers, "webhook-id")?
+    let at = only(headers, "webhook-timestamp")?
+    let marks = only(headers, "webhook-signature")?
+    let subscription = only(headers, "x-mcp-subscription-id")?
+    if !is_plain_id(message) { fail bad("webhook-id is not an id") }
+    let sent = read_seconds(at) ?? -1
+    let now = std.time.wall_ns() / 1_000_000_000
+    if sent < now - WINDOW_S || sent > now + WINDOW_S { fail Refused { status: 401, reason: "webhook-timestamp is too far from the time here" } }
+    let .Some(secret) = signer_of(secrets, message, at, marks, body) else { fail Refused { status: 401, reason: "no signature fits" } }
+    let v = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail bad("the delivery is not JSON") }
+    Received { message, subscription, secret, news: read_news(v)? }
+}
+
+priv fn bad(reason: str) -> Refused { Refused { status: 400, reason: reason.clone() } }
+
+/// The value of a header that must be there exactly once.
+priv fn only(headers: Vec<(str, str)>, name: str) -> str fails { Refused } {
+    let hit: Option<str> = .None
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) {
+            if hit is .Some(_) { fail bad("$name is repeated") }
+            hit = .Some(h.1.trim())
+        }
+    }
+    let .Some(v) = hit else { fail bad("$name is missing") }
+    if v.is_empty() { fail bad("$name is empty") }
+    v
+}
+
+/// A dot in an id would make it unclear what was signed.
+priv fn is_plain_id(s: str) -> bool {
+    if s.len() > 256 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn read_seconds(s: str) -> Option<i64> {
+    if s.len() > 12 { return .None }
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return .None } }
+    (try std.text.parse_i64(s)).ok()
+}
+
+/// The first secret that made one of the signatures. Compares every pair, in constant time.
+priv fn signer_of(secrets: Vec<str>, message: str, at: str, marks: str, body: [u8]) -> Option<u64> {
+    let given = marks.split(" ")
+    let hit: Option<u64> = .None
+    for i in 0..secrets.len() {
+        if mcp.webhook_key(secrets[i]) is .Some(key) {
+            let want = mcp.webhook_signature(key, message, at, body)
+            for j in 0..std.num.min(given.len(), MAX_SIGNATURES) {
+                if std.crypto.ct_eq(given[j], want) && hit is .None { hit = .Some(i) }
+            }
+        }
+    }
+    hit
+}
+
+priv fn read_news(v: std.json.Value) -> News fails { Refused } {
+    let cursor = mcp.text_field(v, "cursor")
+    if v.get_view("type") is .None {
+        let .Some(event) = event_of(v) else { fail bad("the delivery is not an event") }
+        return .Event { event, cursor }
+    }
+    match mcp.text_field(v, "type") ?? "" {
+        "gap" => .Gap { cursor },
+        "terminated" => .Terminated(error_in(v)),
+        "verification" => {
+            let .Some(nonce) = mcp.text_field(v, "challenge") else { fail bad("the challenge is missing") }
+            let w = std.json.Writer.new()
+            w.object { mut o => o.field_str("challenge", nonce) }
+            .Challenge { reply: w.finish() }
+        }
+        other => .Other(other.clone()),
+    }
+}

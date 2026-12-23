@@ -1,0 +1,436 @@
+/// Every fixture the MCP conformance suite asks a server for.
+namespace conformance.server
+
+const PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
+const WAV: str = "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAAB9AAACABAAZGF0YQIAAAA="
+
+fn png() -> Vec<u8> { std.enc.base64_decode_vec(PNG, std.enc.Base64.Standard) ?? [] }
+fn wav() -> Vec<u8> { std.enc.base64_decode_vec(WAV, std.enc.Base64.Standard) ?? [] }
+
+const SCHEMA_2020_12: str = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "$defs": {"address": {"$anchor": "addressDef", "type": "object",
+    "properties": {"street": {"type": "string"}, "city": {"type": "string"}}}},
+  "properties": {
+    "name": {"type": "string"},
+    "address": {"$ref": "#/$defs/address"},
+    "contactMethod": {"type": "string", "enum": ["phone", "email"]},
+    "phone": {"type": "string"},
+    "email": {"type": "string"}
+  },
+  "allOf": [{"anyOf": [{"required": ["phone"]}, {"required": ["email"]}]}],
+  "if": {"properties": {"contactMethod": {"const": "phone"}}, "required": ["contactMethod"]},
+  "then": {"required": ["phone"]},
+  "else": {"required": ["email"]},
+  "additionalProperties": false
+}"##
+
+const HEADER_SCHEMA: str = r#"{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}},"required":["region"]}"#
+
+fn tool(name: str, description: str) -> mcp.Tool {
+    mcp.Tool { name: name.clone(), description: description.clone() }
+}
+
+fn form(key: str, message: str, field: str, kind: str) -> mcp.InputRequest {
+    let schema = "{\"type\":\"object\",\"properties\":{\"$field\":{\"type\":\"$kind\"}},\"required\":[\"$field\"]}"
+    mcp.InputRequest { key: key.clone(), kind: .Form { message: message.clone(), schema } }
+}
+
+fn sampling(key: str, text: str, max_tokens: u64) -> mcp.InputRequest {
+    let params = "{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"$text\"}}],\"maxTokens\":$max_tokens}"
+    mcp.InputRequest { key: key.clone(), kind: .Sampling { params } }
+}
+
+fn roots(key: str) -> mcp.InputRequest { mcp.InputRequest { key: key.clone(), kind: .Roots } }
+
+fn say(text: str) -> mcp.ToolReply { .Done(mcp.ToolResult.text(text)) }
+
+fn ask(move requests: Vec<mcp.InputRequest>) -> mcp.ToolReply { .NeedInput(mcp.InputRequired { requests }) }
+
+fn ask_with(move requests: Vec<mcp.InputRequest>, state: str) -> mcp.ToolReply {
+    .NeedInput(mcp.InputRequired { requests, state: .Some(state.clone()) })
+}
+
+fn embedded(uri: str, mime_type: str, text: str) -> mcp.Content {
+    mcp.Content.embedded(mcp.ResourceContents { uri: uri.clone(), mime_type: mime_type.clone(), body: .Text(text.clone()) })
+}
+
+fn message(move content: mcp.Content) -> mcp.PromptMessage { mcp.PromptMessage { role: .User, content } }
+
+fn pause() needs { std.sys.Clock } { std.time.sleep(std.time.millis(50)) }
+
+const NAME: str = r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#
+const SLEEP: str = r#"{"type":"object","properties":{"seconds":{"type":"integer","minimum":0},"label":{"type":"string"}},"required":["seconds"]}"#
+
+fn task_tool(name: str, description: str, task: mcp.TaskSupport) -> mcp.Tool {
+    mcp.Tool { name: name.clone(), description: description.clone(), task, input_schema: "{\"type\":\"object\"}" }
+}
+
+/// The tools of the Tasks suite.
+fn task_tools() -> Vec<mcp.Tool> {
+    let slow = task_tool("slow_compute", "Sleeps, then answers", .Optional)
+    slow.input_schema = SLEEP
+    [
+        mcp.Tool { name: "greet", description: "Greets someone", input_schema: NAME },
+        slow,
+        task_tool("failing_job", "Runs for a while and reports an error", .Required),
+        task_tool("protocol_error_job", "Fails with a protocol error", .Optional),
+        task_tool("confirm_delete", "Asks for confirmation while it runs", .Optional),
+        task_tool("multi_input", "Asks two things at once while it runs", .Optional),
+        task_tool("test_tool_with_task", "Asks for a name, then runs as a task", .Required),
+    ]
+}
+
+layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Waits, Fixture, std.sys.Clock } {
+    fn info() -> mcp.Implementation {
+        mcp.Implementation { name: "mcp-blood-conformance", version: "0.1.0", title: "MCP Blood SDK conformance server" }
+    }
+
+    fn capabilities() -> mcp.Capabilities {
+        mcp.Capabilities {
+            tools: true, tools_changed: true,
+            prompts: true, prompts_changed: true,
+            resources: true, resources_changed: true, resources_subscribe: true,
+            completions: true, logging: true,
+            tasks: true, events: true, events_changed: true,
+        }
+    }
+
+    fn tools(_cx: mcp.Context) -> Vec<mcp.Tool> {
+        let all: Vec<mcp.Tool> = [
+            tool("test_simple_text", "Returns simple text"),
+            tool("test_image_content", "Returns an image"),
+            tool("test_audio_content", "Returns audio"),
+            tool("test_embedded_resource", "Returns an embedded resource"),
+            tool("test_multiple_content_types", "Returns text, an image and a resource"),
+            tool("test_error_handling", "Always fails"),
+            tool("test_tool_with_progress", "Reports progress"),
+            tool("test_tool_with_logging", "Sends log messages"),
+            tool("test_logging_tool", "Sends a log message"),
+            tool("test_missing_capability", "Needs the sampling capability"),
+            tool("test_streaming_elicitation", "Reports progress, then asks for input"),
+            tool("test_wait_for_cancel", "Runs until the client gives up, then updates test://cancelled"),
+            tool("test_trigger_tool_change", "Announces a change to the tool list"),
+            tool("test_trigger_prompt_change", "Announces a change to the prompt list"),
+            tool("test_input_required_result_elicitation", "Asks for a name"),
+            tool("test_input_required_result_sampling", "Asks for a completion"),
+            tool("test_input_required_result_list_roots", "Asks for roots"),
+            tool("test_input_required_result_request_state", "Asks for confirmation, with state"),
+            tool("test_input_required_result_multiple_inputs", "Asks for three things at once"),
+            tool("test_input_required_result_multi_round", "Asks twice"),
+            tool("test_input_required_result_tampered_state", "Rejects altered state"),
+            tool("test_input_required_result_capabilities", "Asks only for what the client supports"),
+            mcp.Tool { name: "json_schema_2020_12_tool", description: "Tool with JSON Schema 2020-12 features", input_schema: SCHEMA_2020_12 },
+            mcp.Tool { name: "test_custom_header", description: "Mirrors an argument into a header", input_schema: HEADER_SCHEMA },
+        ]
+        for t in task_tools() { all.push(t.clone()) }
+        for t in event_tools() { all.push(t.clone()) }
+        for t in wait_tools() { all.push(t.clone()) }
+        all
+    }
+
+    fn before_task(cx: mcp.Context, name: str, _args: std.json.Value) -> Option<mcp.InputRequired> fails { mcp.RpcError } {
+        if name != "test_tool_with_task" || cx.accepted("user_name") is .Some(_) { return .None }
+        .Some(mcp.InputRequired { requests: [form("user_name", "What is your name?", "name", "string")] })
+    }
+
+    fn events(_principal: str) -> Vec<mcp.EventType> { all_events() }
+
+    fn event_for(_principal: str, args: std.json.Value, e: mcp.Event) -> Option<mcp.Event> {
+        let every = number(args, "every")
+        let count = number(std.json.Value.parse(e.data) ?? .Null, "count")
+        if every > 1 && count % every != 0 { return .None }
+        .Some(e.clone())
+    }
+
+    fn call_tool(cx: mcp.Context, name: str, args: std.json.Value) -> mcp.ToolReply fails { mcp.RpcError } {
+        if name.starts_with("events_conformance_") { return event_control(name[19..].clone(), args) }
+        if call_wait_tool(cx, name, args) is .Some(r) { return r }
+        match name {
+            "greet" => say("Hello, ${mcp.text_field(args, "name") ?? ""}!"),
+            "slow_compute" => {
+                let turns = number(args, "seconds") * 20
+                for i in 0..turns {
+                    if cx.cancelled() { break }
+                    cx.progress(i.to_f64(), .Some(turns.to_f64()))
+                    pause()
+                }
+                say("Computed ${mcp.text_field(args, "label") ?? ""}")
+            }
+            "failing_job" => {
+                std.time.sleep(std.time.seconds(1))
+                .Done(mcp.ToolResult.error("The job failed"))
+            }
+            "protocol_error_job" => fail mcp.RpcError.internal("The job crashed"),
+            "confirm_delete" => {
+                if cx.accepted("confirm") is .Some(_) { return say("Deleted ${mcp.text_field(args, "filename") ?? ""}") }
+                ask([form("confirm", "Really delete it?", "confirm", "boolean")])
+            }
+            "multi_input" => {
+                if cx.accepted("first") is .Some(_) && cx.accepted("second") is .Some(_) { return say("Both answered") }
+                ask([form("first", "First?", "name", "string"), form("second", "Second?", "name", "string")])
+            }
+            "test_tool_with_task" => {
+                let .Some(who) = cx.accepted("user_name") else { return ask([form("user_name", "What is your name?", "name", "string")]) }
+                say("Hello, ${mcp.text_field(who, "name") ?? ""}!")
+            }
+            "test_simple_text" => say("This is a simple text response for testing."),
+            "test_image_content" => .Done(mcp.ToolResult { content: [mcp.Content.image(png(), "image/png")] }),
+            "test_audio_content" => .Done(mcp.ToolResult { content: [mcp.Content.audio(wav(), "audio/wav")] }),
+            "test_embedded_resource" => .Done(mcp.ToolResult {
+                content: [embedded("test://embedded-resource", "text/plain", "This is an embedded resource content.")],
+            }),
+            "test_multiple_content_types" => .Done(mcp.ToolResult {
+                content: [
+                    mcp.Content.text("Multiple content types test:"),
+                    mcp.Content.image(png(), "image/png"),
+                    embedded("test://mixed-content-resource", "application/json", "{\"test\":\"data\",\"value\":123}"),
+                ],
+            }),
+            "test_error_handling" => .Done(mcp.ToolResult.error("This tool intentionally returns an error for testing")),
+            "test_tool_with_progress" => {
+                cx.progress(0.0, .Some(100.0))
+                pause()
+                cx.progress(50.0, .Some(100.0))
+                pause()
+                cx.progress(100.0, .Some(100.0))
+                say("Progress complete")
+            }
+            "test_tool_with_logging" => {
+                cx.log(.Info, "\"Tool execution started\"")
+                pause()
+                cx.log(.Info, "\"Tool processing data\"")
+                pause()
+                cx.log(.Info, "\"Tool execution completed\"")
+                say("Logging complete")
+            }
+            "test_logging_tool" => {
+                cx.log(.Info, "\"A log message\"")
+                say("Logged")
+            }
+            "test_missing_capability" => {
+                if cx.input("completion") is .Some(_) { say("Sampled") } else { ask([sampling("completion", "Say hello", 10)]) }
+            }
+            "test_streaming_elicitation" => {
+                if cx.accepted("answer") is .Some(_) { return say("Thank you") }
+                cx.progress(0.0)
+                ask([form("answer", "Please answer", "answer", "string")])
+            }
+            "test_wait_for_cancel" => {
+                for _i in 0u64..200 {
+                    if cx.cancelled() {
+                        mcp.Hub.publish(.ResourceUpdated("test://cancelled"))
+                        break
+                    }
+                    pause()
+                }
+                say("Done waiting")
+            }
+            "test_trigger_tool_change" => {
+                mcp.Hub.publish(.ToolsChanged)
+                say("Tool list changed")
+            }
+            "test_trigger_prompt_change" => {
+                mcp.Hub.publish(.PromptsChanged)
+                say("Prompt list changed")
+            }
+            "test_input_required_result_elicitation" => {
+                if cx.accepted("user_name") is .Some(form_data) { return say("Hello, ${mcp.text_field(form_data, "name") ?? "stranger"}!") }
+                ask([form("user_name", "What is your name?", "name", "string")])
+            }
+            "test_input_required_result_sampling" => {
+                if cx.input("capital_question") is .Some(answer) { return say("The model said: ${answer.encode()}") }
+                ask([sampling("capital_question", "What is the capital of France?", 100)])
+            }
+            "test_input_required_result_list_roots" => {
+                if cx.input("client_roots") is .Some(answer) { return say("Roots: ${answer.encode()}") }
+                ask([roots("client_roots")])
+            }
+            "test_input_required_result_request_state" | "test_input_required_result_tampered_state" => {
+                if cx.accepted("confirm") is .Some(_) {
+                    if cx.state == .Some("awaiting-confirmation") { return say("state-ok") }
+                }
+                ask_with([form("confirm", "Please confirm", "ok", "boolean")], "awaiting-confirmation")
+            }
+            "test_input_required_result_multiple_inputs" => {
+                let ready = cx.accepted("user_name") is .Some(_) && cx.input("greeting") is .Some(_) && cx.input("client_roots") is .Some(_)
+                if ready { return say("Received every input") }
+                let wanted: Vec<mcp.InputRequest> = [
+                    form("user_name", "What is your name?", "name", "string"),
+                    sampling("greeting", "Generate a greeting", 50),
+                    roots("client_roots"),
+                ]
+                ask_with(move wanted, "multiple")
+            }
+            "test_input_required_result_multi_round" => {
+                let state = cx.state ?? ""
+                if state.starts_with("name=") && cx.accepted("step2") is .Some(answer) {
+                    return say("${state[5..]} likes ${mcp.text_field(answer, "color") ?? "no color"}")
+                }
+                if state == "start" {
+                    if cx.accepted("step1") is .Some(answer) {
+                        let who = mcp.text_field(answer, "name") ?? "Someone"
+                        return ask_with([form("step2", "Step 2: What is your favorite color?", "color", "string")], "name=$who")
+                    }
+                }
+                ask_with([form("step1", "Step 1: What is your name?", "name", "string")], "start")
+            }
+            "test_input_required_result_capabilities" => {
+                let wanted: Vec<mcp.InputRequest> = []
+                if cx.client_supports("elicitation") { wanted.push(form("name", "What is your name?", "name", "string")) }
+                if cx.client_supports("sampling") { wanted.push(sampling("greeting", "Generate a greeting", 50)) }
+                if wanted.is_empty() { return say("The client supports no input requests") }
+                ask(move wanted)
+            }
+            "json_schema_2020_12_tool" => say("Valid arguments: ${args.encode()}"),
+            "test_custom_header" => say("Region: ${mcp.text_field(args, "region") ?? ""}"),
+            _ => fail mcp.RpcError.invalid_params("Unknown tool: $name"),
+        }
+    }
+
+    fn resources(_cx: mcp.Context) -> Vec<mcp.Resource> {
+        [
+            mcp.Resource { uri: "test://static-text", name: "Static text", description: "A static text resource", mime_type: "text/plain" },
+            mcp.Resource { uri: "test://static-binary", name: "Static binary", description: "A static image", mime_type: "image/png" },
+            mcp.Resource { uri: "test://watched-resource", name: "Watched", description: "A resource that can be watched", mime_type: "text/plain" },
+        ]
+    }
+
+    fn resource_templates(_cx: mcp.Context) -> Vec<mcp.ResourceTemplate> {
+        [mcp.ResourceTemplate { uri_template: "test://template/{id}/data", name: "Template", description: "Data for an id", mime_type: "application/json" }]
+    }
+
+    fn read_resource(cx: mcp.Context, uri: str) -> mcp.ReadReply fails { mcp.RpcError } {
+        if uri == "test://waited" && cx.woken() is .None { return .Wait(mcp.Wait { on: [.Sleep(50)] }) }
+        let (mime_type, body): (str, mcp.Body) = match uri {
+            "test://static-text" => ("text/plain", .Text("This is the content of the static text resource.")),
+            "test://static-binary" => ("image/png", .Blob(png())),
+            "test://waited" => ("text/plain", .Text("Worth the wait")),
+            "test://watched-resource" => ("text/plain", .Text("Watched resource content")),
+            _ => {
+                if !uri.starts_with("test://template/") || !uri.ends_with("/data") || uri.len() <= 21 {
+                    fail mcp.RpcError.resource_not_found(uri)
+                }
+                let id = uri[16..uri.len() - 5]
+                let w = std.json.Writer.new()
+                w.object { mut o =>
+                    o.field_str("id", id)
+                    o.field_bool("templateTest", true)
+                    o.field_str("data", "Data for ID: $id")
+                }
+                ("application/json", .Text(w.finish()))
+            }
+        }
+        .Done(mcp.ReadResult { contents: [mcp.ResourceContents { uri: uri.clone(), mime_type, body }] })
+    }
+
+    fn prompts(_cx: mcp.Context) -> Vec<mcp.Prompt> {
+        [
+            mcp.Prompt { name: "test_simple_prompt", description: "A simple prompt" },
+            mcp.Prompt {
+                name: "test_prompt_with_arguments",
+                description: "A prompt with arguments",
+                arguments: [
+                    mcp.PromptArgument { name: "arg1", description: "First test argument", required: true },
+                    mcp.PromptArgument { name: "arg2", description: "Second test argument", required: true },
+                ],
+            },
+            mcp.Prompt {
+                name: "test_prompt_with_embedded_resource",
+                description: "A prompt with an embedded resource",
+                arguments: [mcp.PromptArgument { name: "resourceUri", description: "URI of the resource to embed", required: true }],
+            },
+            mcp.Prompt { name: "test_prompt_with_image", description: "A prompt with an image" },
+            mcp.Prompt { name: "test_input_required_result_prompt", description: "A prompt that asks for input" },
+        ]
+    }
+
+    fn get_prompt(cx: mcp.Context, name: str, args: std.json.Value) -> mcp.PromptReply fails { mcp.RpcError } {
+        let messages: Vec<mcp.PromptMessage> = match name {
+            "test_simple_prompt" => [message(mcp.Content.text("This is a simple prompt for testing."))],
+            "test_prompt_with_arguments" => {
+                let a = mcp.text_field(args, "arg1") ?? ""
+                let b = mcp.text_field(args, "arg2") ?? ""
+                [message(mcp.Content.text("Prompt with arguments: arg1='$a', arg2='$b'"))]
+            }
+            "test_prompt_with_embedded_resource" => [
+                message(embedded(mcp.text_field(args, "resourceUri") ?? "", "text/plain", "Embedded resource content for testing.")),
+                message(mcp.Content.text("Please process the embedded resource above.")),
+            ],
+            "test_prompt_with_image" => [
+                message(mcp.Content.image(png(), "image/png")),
+                message(mcp.Content.text("Please analyze the image above.")),
+            ],
+            "test_input_required_result_prompt" => {
+                let .Some(answer) = cx.accepted("user_context") else {
+                    return .NeedInput(mcp.InputRequired { requests: [form("user_context", "What context should the prompt use?", "context", "string")] })
+                }
+                [message(mcp.Content.text("Context: ${mcp.text_field(answer, "context") ?? ""}"))]
+            }
+            _ => fail mcp.RpcError.invalid_params("Unknown prompt: $name"),
+        }
+        .Done(mcp.PromptResult { messages })
+    }
+
+    fn complete(request: mcp.CompletionRequest) -> mcp.Completion fails { mcp.RpcError } {
+        let all: Vec<str> = ["test", "testing", "testValue1", "testValue2"]
+        let c = mcp.Completion {}
+        for v in all {
+            if v.starts_with(request.value) { c.values.push(v.clone()) }
+        }
+        c
+    }
+}
+
+/// The tests fetch from this machine. A real server should not be able to.
+const LOCAL_FETCHES: http.ClientReactorConfig = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 256, max_idle_total: 1024 }
+
+/// `conformance-server [PORT]`, or `conformance-server --stdio`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, mcp.LocalWithWebhooks, SuiteAuth, Fixture.Memory } {
+        let args = std.os.args()
+        let first: str = if args.len() > 0 { args[0].clone() } else { "3000" }
+        provide { mcp.Waits.With(LOCAL_FETCHES), SuiteCallbacks } { provide { Everything } {
+            let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+            // Some tests hurry it.
+            let every = std.num.parse_u64(std.os.env("MCP_TICK_MS") ?? "") ?? 1_500
+            scope {
+                let ticker = fork { make_events(over, every) }
+                let code = serve_as(first)
+                over.store(true, .Release)
+                ticker.join_ok()
+                code
+            }
+        } }
+    }
+}
+
+fn serve_as(first: str) -> u8
+    needs {
+        mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, mcp.http.Auth,
+        std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+    }
+{
+    let options = mcp.Options { event_poll_ms: 1_000, webhook_workers: 16, drain_ms: 2_000, task_ttl_ms: std.num.parse_u64(std.os.env("MCP_TASK_TTL_MS") ?? "") ?? 3_600_000 }
+    try {
+        if first == "--stdio" {
+            mcp.stdio.serve(mcp.stdio.Config { options })?
+        } else {
+            let port = std.num.parse_u64(first)?.to_u16()
+            std.sys.Stdio.eprintln("listening on http://127.0.0.1:$port/mcp")
+            mcp.http.serve(mcp.http.Config { port, options })?
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("conformance-server: ${kind.message()}")
+            1
+        }
+        std.os.Errno { .. } => 1,
+        std.Malformed { .. } | std.Overflow => {
+            std.sys.Stdio.eprintln("usage: conformance-server [PORT | --stdio]")
+            2
+        }
+    }
+}

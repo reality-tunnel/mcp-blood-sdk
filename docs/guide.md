@@ -1,0 +1,493 @@
+# Guide
+
+A server is a layer for the `mcp.Handler` service. Only `info` is required. Every other operation has a default, and `capabilities` says which ones to offer: a method whose capability is off answers "method not found". By default only tools are on.
+
+[`examples/notes`](../examples/notes/main.blood) shows most of what follows working together.
+
+## State
+
+Requests run at the same time on several threads, one for each. A process can run about 210 handlers at once, and thousands more can [wait](#waiting-without-a-thread). Keep anything that changes in a `std.sync.Mutex` inside the layer:
+
+```blood
+layer Notes: mcp.Handler needs { mcp.Hub } {
+    let all: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new(Map.new<str, str>())
+    // ...
+}
+```
+
+The protocol has no sessions. Do not infer anything from earlier requests, even on the same connection. If calls must share something, return an identifier from one tool and accept it in the next.
+
+## Tools
+
+`tools` lists them and `call_tool` runs one. `input_schema` is JSON Schema text. The SDK checks arguments against it first and tells the model what is wrong, so `call_tool` only sees valid arguments.
+
+| To say | Return |
+|---|---|
+| Here is some text | `.Done(mcp.ToolResult.text("..."))` |
+| Here is data matching `output_schema` | `.Done(mcp.ToolResult.json("{...}"))` |
+| That failed, and the model could fix it | `.Done(mcp.ToolResult.error("..."))` |
+| The request itself was wrong | `fail mcp.RpcError.invalid_params("...")` |
+| I need something from the user first | `.NeedInput(...)`, see [Asking for input](#asking-for-input) |
+
+If a tool has an `output_schema`, a result that does not match it becomes an internal error.
+
+Results can mix kinds of content. Images and audio take raw bytes:
+
+```blood
+.Done(mcp.ToolResult { content: [
+    mcp.Content.text("A chart:"),
+    mcp.Content.image(png_bytes, "image/png"),
+    mcp.Content.audio(wav_bytes, "audio/wav"),
+    mcp.Content.link(mcp.Resource { uri: "file:///data.csv", name: "data.csv" }),
+    mcp.Content.embedded(mcp.ResourceContents { uri: "note:///a", body: .Text("...") }),
+] })
+```
+
+### Schemas
+
+The validator covers JSON Schema 2020-12, the only dialect supported. A schema that names another dialect, or refers to anything outside itself, is an error, and nothing is ever downloaded. `format` is not checked. `$dynamicRef` is treated as `$ref`, and `$id` does not change how references resolve.
+
+### Header parameters
+
+Mark a property with `"x-mcp-header": "Region"` and HTTP clients repeat it in the `Mcp-Param-Region` header, where a proxy can see it. The SDK refuses requests whose headers and body disagree.
+
+## Resources
+
+Turn on `resources`. `resources` lists what exists, `resource_templates` describes families of URIs, and `read_resource` answers for both. For a URI you do not know, `fail mcp.RpcError.resource_not_found(uri)`.
+
+## Prompts
+
+Turn on `prompts`. The SDK checks that required arguments are present before calling `get_prompt`.
+
+## Completions
+
+Turn on `completions`. `complete` suggests values for a prompt argument or a template variable. `request.resolved` holds the arguments already filled in. At most 100 values are sent.
+
+## Asking for input
+
+A handler cannot wait for the user. It returns what it needs, and the client sends the whole request again with the answers. Look for the answer first, and ask if it is missing:
+
+```blood
+let .Some(form) = cx.accepted("confirm") else {
+    return .NeedInput(mcp.InputRequired {
+        requests: [mcp.InputRequest { key: "confirm", kind: .Form { message: "Really?", schema: CONFIRM } }],
+        state: .Some("step-1"),
+    })
+}
+```
+
+- `cx.accepted(key)` is the submitted form, or nothing if the user declined. `cx.input(key)` is the whole answer, including a refusal, so use it when you must tell "no" from "not asked yet".
+- `.Url` sends the user to a web page. `.Sampling` asks for a completion and `.Roots` for the client's folders. The protocol has deprecated the last two.
+- If the client never declared the capability a request needs, the SDK reports that instead of asking. Check with `cx.client_supports("sampling")` to offer an alternative.
+- Check the answers. They come from the client.
+
+`state` comes back as `cx.state` on the retry. It is signed, so the client cannot change it or use it for another caller, tool or set of arguments, and it expires after `Options.state_ttl_s`. The client can read it, and can send it twice, so keep secrets out and do not rely on it for one-time actions. If several processes serve the same clients, give them all the same `Options.state_key`.
+
+Prompts and resources can ask for input too.
+
+## Waiting without a thread
+
+A handler that sleeps or calls a slow service keeps a thread the whole time, and there are only about 210. Return `.Wait` instead. The SDK does the waiting, and then runs the handler again from the top with the results in `cx.woken()`:
+
+```blood
+let .Some(ends) = cx.woken() else {
+    return .Wait(mcp.Wait { on: [.Fetch(http.ClientRequest.get("https://api.example.com/weather"))] })
+}
+match ends[0] {
+    .Fetched(r) => .Done(mcp.ToolResult.text(r.text())),
+    _ => .Done(mcp.ToolResult.error("The weather service did not answer")),
+}
+```
+
+`on` can hold several things. They run at the same time, and `cx.woken()` has one entry for each, in the same order:
+
+| Wait for | Ends as |
+|---|---|
+| `.Fetch(request)` | `.Fetched` with `status`, `headers` and `body`, whatever the status |
+| `.Sleep(ms)` | `.Slept` |
+| `.Signal(name)` | `.Signaled(value)`, once something calls `mcp.Waits.signal(name, value)` |
+
+Anything can end as `.Failed(reason)` instead, and does if it takes longer than `timeout_ms`, which is a minute unless you say otherwise. The reason can contain the URL, so log it rather than showing it to a model.
+
+- To wait again, return another `.Wait`. Set its `state` to remember which step you are on: it comes back as `cx.state`.
+- Code before the check for `cx.woken()` runs on every pass, so put anything that must happen once after it.
+- If the client leaves or cancels, the request is dropped and the handler does not run again.
+- Tools, prompts, resources and tasks can all wait, over HTTP and stdio. A waiting task does not count against `Options.task_workers`.
+- A server that is stopping gives waits `Options.drain_ms` to finish. After that they end as `.Failed`.
+
+To build requests, add Blood's `http` package to your dependencies next to `mcp`. Fetches do not follow redirects, need TLS 1.3, and by default reach only `https` addresses outside your network, so that a model cannot steer a tool into it. To change that, provide `mcp.Waits.With(config)` in a `provide` inside the one with `mcp.Local`.
+
+### Databases and other blocking libraries
+
+Blood's database clients block their thread, and so does any library that waits by itself. If about 210 at once is enough, call them directly. For more, give the work to a few threads of your own, and let each call wait for a signal:
+
+```blood
+let .Some(ends) = cx.woken() else {
+    let ticket = mcp.Waits.ticket()
+    Jobs.add(ticket, query)  // your own queue: a worker runs the query and calls mcp.Waits.signal
+    return .Wait(mcp.Wait { on: [.Signal(ticket)] })
+}
+```
+
+A signal may come before the wait starts. One that nobody waits for is dropped after a minute.
+
+## Progress, logs and cancellation
+
+```blood
+cx.progress(3.0, .Some(10.0), "Reading files")
+if cx.cancelled() { return .Done(mcp.ToolResult.error("Cancelled")) }
+```
+
+`progress` does nothing unless the client asked for it, and must only go up. `cancelled` becomes true when an HTTP client disconnects or a stdio client cancels, and `Options.drain_ms` after an HTTP server was told to stop. A client that closes only its sending side counts as disconnected. Nothing stops a handler that never looks.
+
+`cx.log` sends log messages to clients that request them, if you turn on `logging`. The protocol has deprecated it in favor of stderr.
+
+## Tasks
+
+A [task](https://github.com/modelcontextprotocol/ext-tasks) is a tool call that outlives its request. Turn on `tasks`, and mark the tool:
+
+```blood
+mcp.Tool { name: "count_words", description: "Counts the words in every note", task: .Optional }
+```
+
+With `.Optional`, clients that support tasks get one, and others get the answer directly. With `.Required`, the others get an error. `call_tool` is the same either way:
+
+- `cx.progress` sets the task's status message.
+- Returning `.NeedInput` makes the task wait. When the answers arrive, `call_tool` runs again from the top with them and with your `state`, as it would for a retried request.
+- `cx.cancelled` becomes true when the task is cancelled or its time is up.
+
+To ask something before the work is accepted at all, return it from `before_task`.
+
+A task belongs to the caller who started it, and is kept for `Options.task_ttl_ms`. A caller with a name can have `Options.max_tasks_per_caller` of them. At most `Options.task_workers` run at once. `TaskStore.Memory` loses tasks when the process stops, and clients must reach the process that started their task. Over HTTP the task's id is in the `Mcp-Name` header, so a proxy can route by it.
+
+## Events
+
+[Events](https://github.com/modelcontextprotocol/ext-events) let clients subscribe to things that happen elsewhere. The extension is in beta. Turn on `events`, describe your event types, and emit:
+
+```blood
+fn events(_principal: str) -> Vec<mcp.EventType> {
+    [mcp.EventType { name: "note.saved", description: "A note was saved", input_schema: PREFIX, payload_schema: TITLE }]
+}
+
+mcp.Events.emit(mcp.Event { name: "note.saved", data: "{\"title\":\"shopping\"}" })
+```
+
+You can emit from any task that `needs { mcp.Events }`. Keep `data` small, and let clients fetch the rest with a tool. If the upstream gives events ids, pass them as `id` so that clients can drop duplicates.
+
+- `event_for` decides what one subscription gets: the event, a changed copy, or nothing.
+- `authorize_event` decides who may subscribe. It is asked again before each delivery, so access that you take away ends the subscription.
+- `mcp.Events.end` ends subscriptions yourself, `report_gap` says that events were missed, and `report_error` says that the upstream is failing for now.
+- Set `replay: false` for events that cannot be caught up on. They cannot be polled.
+
+`EventLog.Memory` keeps the newest few thousand events. A client that reconnects after a restart is told that it may have missed some. To avoid that, write an `EventLog` layer over a database or message bus. It has three operations.
+
+### Webhooks
+
+Set `webhook: true` on the event type, provide `mcp.LocalWithWebhooks` in place of `mcp.Local`, and use an `Auth` layer that names callers. Callers without a name cannot subscribe.
+
+The SDK makes an endpoint prove that it wants events before it sends any, signs each delivery as [Standard Webhooks](https://www.standardwebhooks.com), retries with growing delays, and refuses addresses inside your network. To accept known endpoints without the proof, wrap the sender:
+
+```blood
+layer OurCallbacks: mcp.Webhooks needs { mcp.Webhooks } {
+    fn rule(_principal: str, url: str) -> mcp.CallbackRule {
+        mcp.CallbackRule { trust: if url.starts_with("https://hooks.example.com/") { .Trust } else { .Verify } }
+    }
+    ..
+}
+```
+
+Subscriptions live in memory for at most `Options.webhook_max_ttl_ms`, and clients renew them. The first renewal after a restart brings a subscription back.
+
+Not implemented, and optional in the extension: subscriptions that never expire, `v1a` signatures, and the well-known receiver document.
+
+## Telling clients about changes
+
+Clients can listen for changes. Turn on `tools_changed`, `prompts_changed`, `resources_changed`, `events_changed` or `resources_subscribe`, add `mcp.Hub` to the layer's `needs`, and publish:
+
+```blood
+mcp.Hub.publish(.ToolsChanged)
+mcp.Hub.publish(.ResourceUpdated("note:///shopping"))
+```
+
+If some callers cannot read every resource, implement `authorize_resource` too. Otherwise anyone who knows a URI can watch when it changes.
+
+`mcp.Hub.Memory` reaches the clients of this process. To reach those of other processes, write a `Hub` layer over your message bus.
+
+## Options
+
+`mcp.http.Config` and `mcp.stdio.Config` both take `options: mcp.Options`: how long clients may cache lists and resources (`cache`), how many entries a page has (`page_size`), and the state settings above. By default nothing is cached. Only set `cache.shared` if every user sees the same thing.
+
+## HTTP
+
+`mcp.http.serve(config)` runs until SIGINT or SIGTERM, then ends subscriptions and waits for running requests. Calls that have returned `.Wait` get `Options.drain_ms`. To control it yourself, use `Server.bind`, `Server.run` and `Stop`.
+
+The server listens on `127.0.0.1` and accepts only local `Host` and `Origin` values, which stops web pages from reaching it through DNS rebinding. To serve others, set `address`, and list your public names in `allowed_hosts` and any web clients in `allowed_origins`.
+
+### Authorization
+
+Provide your own `mcp.http.Auth` layer in place of `Auth.Open`:
+
+```blood
+layer TokenAuth(token: str): mcp.http.Auth {
+    fn check(authorization: Option<str>) -> str fails { mcp.http.Denied } {
+        if !std.crypto.ct_eq(authorization ?? "", "Bearer $token") {
+            fail mcp.http.Denied { status: 401, challenge: "Bearer" }
+        }
+        "owner"
+    }
+}
+```
+
+What `check` returns becomes `cx.principal`. For OAuth, validate the access token and its audience here, name your metadata URL in `challenge`, and return the metadata document from `resource_metadata`. The SDK does not validate tokens for you.
+
+## Stdio
+
+`mcp.stdio.serve(config)` runs until standard input closes. Never write to standard output yourself: it carries the protocol. Use `std.sys.Stdio.eprintln` for logs.
+
+# Client
+
+`mcp.client` talks to MCP servers over HTTP, and to [programs on this machine](#local-servers). [`examples/tools`](../examples/tools/main.blood) is a whole program. The heart of it:
+
+```blood
+provide { http.Client.Reactor(mcp.client.reach(url)), mcp.client.App.Quiet, mcp.client.Browser.None, mcp.client.Vault.Forget } {
+    let c = mcp.client.Client.new(mcp.client.Config { url, info: mcp.Implementation { name: "my-app", version: "1.0.0" } })
+    for t in c.list_tools()? { ... }
+    let r = c.call_tool("add", args)?
+    mcp.client.Client.close(move c)
+}
+```
+
+- One `Client` can be shared by many threads. Make one for each server.
+- `list_tools`, `list_resources`, `list_templates` and `list_prompts` fetch every page. `call_tool`, `read`, `get_prompt`, `complete` and `discover` do what they say.
+- A tool that fails returns a result with `is_error`, for the model to read. Everything else that goes wrong is a `mcp.client.Failure`.
+- `reach(url)` allows `https` to public addresses, or this machine if that is where the server is. Servers tell clients where to sign in, so do not replace it with something looser.
+- What a server says about itself and its tools is not to be trusted. Ask the user before calling tools that change things.
+
+## Local servers
+
+A server can also be a program that the client starts and talks to over its standard input and output:
+
+```blood
+provide { mcp.client.Offline, mcp.client.App.Quiet } {
+    let c = mcp.client.Client.start(
+        mcp.client.Config { info: mcp.Implementation { name: "my-app", version: "1.0.0" } },
+        mcp.client.Program { argv: ["npx", "-y", "some-server", "/data"] },
+    )?
+    let ended = try use_it(c)
+    mcp.client.Client.close(move c)
+    ended?
+}
+```
+
+Everything else works as it does over HTTP, from many threads too. `Offline` stands in for the HTTP client, the browser and the vault, which are not needed.
+
+- **It runs with your user's rights.** Start only programs the user chose. No shell reads `argv`.
+- **Environment.** The program sees `HOME`, `LANG`, `LC_ALL`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `TMPDIR` and `USER`, and nothing else, because the rest may hold secrets. Name others in `inherit`, or set them in `env`: `env: [("API_KEY", key)]`.
+- **Logs.** What it writes to standard error goes to yours, unless you set `show_errors: false`.
+- **Ending.** Always call `close`. It closes the program's input, waits `grace_ms`, sends `SIGTERM`, waits again, and then kills the program and what it left in its process group.
+- **Crashes.** If the program exits, or writes something that is not JSON-RPC, the requests that were running fail, and so do later ones. `c.restart()` starts it again. Nothing is repeated for you, since the server may already have acted on a request.
+- **Limits.** `quiet_ms`, `total_ms` and `max_message` count for each request as over HTTP. A request that gives up is cancelled at the server. A `subscriptions/listen` that has been acknowledged may stay silent.
+- **Log messages** from the protocol do not say which request they are about. Each one goes to the oldest request that is running.
+
+## Answering the server
+
+Servers may ask for input in the middle of a request. Say what you can do, and answer, in an `App` layer:
+
+```blood
+layer MyApp: mcp.client.App {
+    fn abilities() -> mcp.client.Abilities { mcp.client.Abilities { forms: true } }
+    fn answer(q: mcp.InputRequest) -> Option<str> {
+        match q.kind {
+            .Form { message, schema } => .Some(show_form(message, schema)),  // accept(json), decline() or cancel()
+            _ => .None,
+        }
+    }
+}
+```
+
+The SDK repeats the request with the answers. `notified` gets progress reports, if `Config.progress` is on, and log messages.
+
+## Listening for changes
+
+`listen` blocks and calls your closure with each change until it returns false:
+
+```blood
+let want = mcp.Filter { tools: true, uris: ["note:///shopping"] }
+c.listen(want) { change =>
+    match change {
+        .Agreed(f) => fetch_everything(c, f),  // f is what the server will really report
+        .Tools => fetch_tools(c),
+        .Resource(uri) => fetch_note(c, uri),
+        _ => (),
+    }
+    true
+}?
+```
+
+- `Agreed` always comes first. Servers leave out what they do not support, so look at it. Changes are reported from then on, so that is the moment to fetch what you keep a copy of. You can use the client inside the closure.
+- `listen` returns `.Stopped` or `.ByServer`. A connection that breaks is `Failure.Network`. Nothing tells you what changed after that, so call `listen` again and fetch everything again at `Agreed`. With `mcp.client.Listen { reconnects: 5 }` the SDK connects again itself, with growing delays, and `Agreed` comes once more each time. It gives up after that many failures in a row.
+- The closure only runs when there is news. To stop a quiet stream, cancel the task it runs in. Stopping either way closes the connection, which ends the subscription.
+- A stream may be quiet for as long as it likes, provided that something arrives every `quiet_ms`, 60 seconds by default. Servers built with this SDK send a comment every 15. The protocol encourages that but does not demand it. If yours sends none, raise `quiet_ms`, or set it to `0` and accept that a connection that died without a word goes unnoticed.
+
+## Tasks
+
+A server can turn a slow tool call into a [task](https://github.com/modelcontextprotocol/ext-tasks), but only if you set `Config.tasks`. Then `call_tool` still returns the tool's result, however long it takes: it waits for the task, passes its questions to `App.answer`, and its status to `App.notified` as `notifications/tasks`. If a question goes unanswered, it cancels the task.
+
+To do something else meanwhile, or to come back after a restart, take the task yourself:
+
+```blood
+match c.start_tool("count_words", args)? {
+    .Done(r) => show(r),              // the server answered directly
+    .Task(t) => {
+        store(t.id)
+        show(c.wait_task(t.id)?)      // or get_task to look, cancel_task to stop it
+    }
+}
+```
+
+- `wait_task` asks as often as the server suggests, but between twice a second and once a minute. For slow tasks it listens for changes instead, if the server can do that. `Waiting { most_ms: 5_000 }` limits the wait.
+- A task that gives no result is `Failure.NoResult`, whose `why` is `.Cancelled`, `.Vanished` or `.StillRunning`. A request that failed inside the task is `Failure.Rpc`, as it would be without one.
+- If `wait_task` fails for any other reason, the task goes on. Wait for it again with the same id.
+- Some servers let anyone who knows a task's id use the task. Store ids like secrets.
+
+## Events
+
+[Events](https://github.com/modelcontextprotocol/ext-events) are things that happen elsewhere. `list_events` tells what a server has, and there are three ways to get them. In each, a cursor marks how far you are. Store the newest one, and pass it as `Since { cursor }` to go on from there. The same event can come twice, so recognize it by its `id`. Where there is no cursor, whatever happens while you are away is lost. `gap` says that events were missed and will not come, so fetch the current state some other way.
+
+Treat events like the results of tools: anyone may have written what is in them.
+
+```blood
+// Ask now and then. Wait `page.wait_ms` before the next time.
+let page = c.poll_events("note.saved", args, mcp.client.Since { cursor: last.clone() })?
+
+// Or keep a stream open.
+c.stream_events("note.saved", args, mcp.client.Since { cursor: last.clone() }) { a =>
+    match a {
+        .Event { event, cursor } => {
+            handle(event)
+            store(cursor)
+        }
+        .Active { cursor, gap } => {
+            if gap { catch_up() }
+            store(cursor)
+        }
+        .Quiet { cursor } => store(cursor),
+        .Trouble(e) => log(e.message),
+    }
+    true
+}?
+```
+
+A stream that breaks is `Failure.Network`. Wait a moment, and call `stream_events` again with the newest cursor. If the server takes your access away, that is `Failure.Rpc`.
+
+### Webhooks
+
+`subscribe_webhook` has the server send events to a URL of yours. Make the secret with `new_secret`, and give it to the receiver first, because the server checks the URL before the call returns:
+
+```blood
+let secret = mcp.client.new_secret()?
+store_secret(secret)
+let s = c.subscribe_webhook("note.saved", args, mcp.client.Hook { url: "https://my-app.example/hook", secret })?
+```
+
+Subscribe again with the same name, arguments and URL well before `s.refresh_before`, with the newest cursor. `unsubscribe_webhook` ends it.
+
+The receiver can be any HTTP server. Pass each POST to `mcp.client.receive`, with the headers and the bytes of the body as they came:
+
+```blood
+let r = mcp.client.receive(secrets, headers, body) catch {
+    mcp.client.Refused { status, reason } => return respond(status, reason),
+}
+match r.news {
+    .Challenge { reply } => respond(200, reply),
+    .Event { event, cursor } => keep(r.message, event, cursor),
+    .Gap { cursor } => catch_up(cursor),
+    .Terminated(_) => forget(r.subscription),
+    .Other(_) => (),
+}
+// respond(204, "") to everything but the challenge
+```
+
+It checks the signature in constant time, against every secret you pass, and refuses deliveries that are more than five minutes off. `subscription_of(headers)` tells which secret to look up. For the first challenge the id is still unknown to you, so pass the secrets that have no id yet. Dropping repeats is up to you: `r.message` is the same each time a delivery is sent.
+
+## Signing in
+
+Give a token you already have as `sign_in: .Token(token)`. For servers that use OAuth, describe your program instead, and the SDK does the rest when a server asks for it:
+
+```blood
+sign_in: .OAuth(mcp.client.OAuth { redirect_uri: "http://localhost:3118/callback", metadata_url: "https://my-app.example/client.json" })
+```
+
+You provide two layers, next to your `App`:
+
+```blood
+provide { http.Client.Reactor(mcp.client.reach(url)), MyApp, mcp.client.Browser.System, mcp.client.Vault.File("$home/.local/state/my-app/secrets.json") } { ... }
+```
+
+`Browser.System` opens the user's default browser on macOS and Linux, and catches the redirect on this machine.
+
+- `redirect_uri` must be `http` on `localhost`, `127.0.0.1` or `[::1]`, with a port that is free. Pick a fixed one: port `0` is refused, because the address is registered before the port is opened.
+- If no browser opens, the address is printed to standard error, for the user to open on the same machine.
+- The user has five minutes. To change that, or the program that opens the page, use `Browser.With(mcp.client.BrowserOptions { timeout_ms: 60_000, opener: ["firefox"] })`.
+- To show the page in another way, write your own layer. `visit(url, redirect_uri)` returns the whole address the user was sent to.
+
+`Vault.File(path)` keeps tokens and registrations between runs, in a file that only its owner can read.
+
+- They are not encrypted. With `dpop`, the tokens' private key is among them. To use the system's keychain, write your own layer with `load` and `save`. If several programs share it, add `take_turn` and `yield_turn`, so that two never use one refresh token or both ask the user. With `Vault.Forget` the user signs in every time.
+- If the file is missing or damaged, the user signs in again. If others can read it, it is left alone. Problems go to `App.warn`, so do show those.
+- Several programs can share the file without losing each other's secrets. If two of them refresh the token for one server at the same moment, one may have to sign in again.
+
+The SDK finds the authorization server, registers with it unless you set `registered` or it accepts your `metadata_url`, uses PKCE, asks for the scopes the server names, asks for more when a tool needs them, and refreshes tokens. It refuses to go on if the issuer, the `state`, or the server the metadata is about does not match.
+
+### Without a browser
+
+Three more kinds of `sign_in` need no user at the keyboard:
+
+| Your program acts | Use | It needs |
+|---|---|---|
+| As itself | `.ClientCredentials(registered)` | Credentials from the authorization server's owner |
+| As a workload, such as a job in a cluster | `.Workload(workload)` | A signed token that the platform makes for it |
+| For an employee who signed in to their company | `.Enterprise(enterprise)` | The user's ID token, and credentials at both servers |
+
+```blood
+sign_in: .ClientCredentials(mcp.client.Registered { issuer: "https://auth.example", client_id: "nightly-report", key: pem })
+sign_in: .Workload(mcp.client.Workload { issuer: "https://auth.example" })
+sign_in: .Enterprise(mcp.client.Enterprise {
+    provider: mcp.client.Registered { issuer: "https://login.company.example", client_id: "my-app" },
+    client: mcp.client.Registered { issuer: "https://auth.example", client_id: "my-app", client_secret: secret },
+})
+```
+
+`Registered` is also what `OAuth.registered` takes. It proves who your program is in one of three ways:
+
+- `client_secret` is sent to the authorization server.
+- `key` is a private key in PEM, and only signatures made with it are sent. P-256, P-384, Ed25519 and RSA keys work, for `ES256`, `ES384`, `EdDSA` and `PS256`. `RS256` does not.
+- `asserts: true` leaves the signing to your program, for a key in a hardware module or a cloud service.
+
+`issuer` is required, because the MCP server says where to sign in, and it must not be able to send your credentials somewhere else.
+
+Workload tokens and ID tokens expire, so you do not pass them in. The SDK asks for one each time it needs it:
+
+```blood
+layer MyJob: mcp.client.App needs { Platform } {
+    fn assertion(w: mcp.client.AssertionRequest) -> str fails { mcp.client.NoAssertion } {
+        match w.kind {
+            .Workload => Platform.token_for(w.audience)?,  // a JWT whose `aud` is exactly w.audience
+            _ => fail mcp.client.NoAssertion { reason: "only workload tokens here" },
+        }
+    }
+}
+```
+
+`.User` asks for the ID token, and `.Client` for the signature that `asserts` promises. A workload or client assertion made for another audience is not sent. If the authorization server refuses, the call fails at once with its reason. The SDK does not send the assertion again or try another grant. The next call asks for a new one.
+
+Nothing from these three goes into the `Vault`, and secrets, keys and assertions never appear in a `Failure`. Keep them out of the `reason` you give, too, because that does.
+
+### Tokens bound to a key
+
+Whoever steals an ordinary token can use it. Set `dpop: true` in `Config` to have tokens bound to a key that only this `Client` holds ([DPoP](https://www.rfc-editor.org/rfc/rfc9449)). It works with every kind of `sign_in` except `.Token`. The SDK makes the key, signs a new proof for each request, and handles nonces.
+
+- Both servers must support it with `ES256`. If they do not, or an ordinary token comes back, the call fails. It never falls back to an ordinary token.
+- A bound token is useless without its key, so with `.OAuth` the `Vault` keeps the private key next to the token. Whoever can read the vault can use both. With `Vault.Forget`, the key never leaves memory, and the user signs in on every run.
+- Turning `dpop` on or off makes the user sign in again.
+- Proofs carry the time, so the machine's clock must be right to within a few minutes.

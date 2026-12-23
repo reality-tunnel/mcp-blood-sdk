@@ -1,0 +1,31 @@
+namespace mcp
+
+priv fn names(schema: str) -> str {
+    let all = mirrors_of(std.json.Value.parse(schema) ?? .Null) catch { BadMirror { .. } => return "bad" }
+    let out: Vec<str> = []
+    for m in all { out.push("${std.text.join(m.path, ".")}=${m.name}") }
+    std.text.join(out, " ")
+}
+
+test "header annotations count only on plain arguments" {
+    assert names(r#"{"properties":{"a":{"type":"string","x-mcp-header":"A"},"o":{"properties":{"b":{"type":"integer","x-mcp-header":"B"}}}}}"#) == "a=A o.b=B"
+    // An argument may have that name, and data may contain anything.
+    assert names(r#"{"properties":{"x-mcp-header":{"type":"string"},"c":{"enum":[{"x-mcp-header":"no"}],"default":{"x-mcp-header":""}}}}"#) == ""
+    for bad in [
+        r#"{"properties":{"a":{"items":{"type":"string","x-mcp-header":"A"}}}}"#,
+        r#"{"anyOf":[{"properties":{"a":{"type":"string","x-mcp-header":"A"}}}]}"#,
+        r#"{"$defs":{"a":{"type":"string","x-mcp-header":"A"}}}"#,
+        r#"{"type":"string","x-mcp-header":"A"}"#,
+        r#"{"properties":{"a":{"type":"string","x-mcp-header":7}}}"#,
+        r#"{"properties":{"a":{"type":"number","x-mcp-header":"A"}}}"#,
+        r#"{"properties":{"a":{"type":"string","x-mcp-header":"X"},"b":{"type":"string","x-mcp-header":"x"}}}"#,
+    ] { assert names(bad) == "bad" }
+}
+
+test "header values survive the trip" {
+    for v in ["plain", "", "a b", "é", " x", "x ", "a\nb", "\t", "=?base64?eA==?="] {
+        let sent = encode_header_value(v)
+        assert (try decode_value("h", sent)).ok() == .Some(v.clone())
+        for i in 0..sent.len() { assert sent.byte(i) >= ' ' && sent.byte(i) <= '~' }
+    }
+}

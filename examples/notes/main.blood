@@ -1,0 +1,175 @@
+/// A notebook over Streamable HTTP. Shows shared state, resources, subscriptions, prompts,
+/// completions, asking the user, tasks, events, progress, cancellation and bearer tokens.
+///
+///   NOTES_TOKEN=secret blood run notes.main
+namespace notes
+
+
+const SAVE: str = r#"{
+  "type": "object",
+  "properties": {"title": {"type": "string", "minLength": 1, "pattern": "^[a-z0-9-]+$"}, "text": {"type": "string"}},
+  "required": ["title", "text"],
+  "additionalProperties": false
+}"#
+const TITLE: str = r#"{"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}"#
+const COUNT: str = r#"{"type": "object", "properties": {"words": {"type": "integer"}}, "required": ["words"]}"#
+const CONFIRM: str = r#"{"type": "object", "properties": {"sure": {"type": "boolean", "title": "Delete it?"}}, "required": ["sure"]}"#
+
+const PREFIX: str = r#"{"type": "object", "properties": {"prefix": {"type": "string", "description": "Only titles that start with this"}}}"#
+
+fn title_of(uri: str) -> str { if uri.starts_with("note:///") { uri[8..].clone() } else { "" } }
+
+fn no_such(title: str) -> mcp.ToolReply { .Done(mcp.ToolResult.error("There is no note called $title")) }
+
+/// `Hub` announces changes, and `Clock` is only here to make `count_words` slow.
+layer Notes: mcp.Handler needs { mcp.Hub, mcp.Events, std.sys.Clock } {
+    let all: std.sync.Mutex<std.OrderedMap<str, str>> = std.sync.Mutex.new(std.OrderedMap.new<str, str>())
+
+    fn info() -> mcp.Implementation { mcp.Implementation { name: "notes", version: "1.0.0", title: "Notes" } }
+
+    fn instructions() -> str { "Save a note with save_note, then read it back as note:///<title>." }
+
+    fn capabilities() -> mcp.Capabilities {
+        mcp.Capabilities { tools: true, resources: true, resources_changed: true, resources_subscribe: true, prompts: true, completions: true, tasks: true, events: true }
+    }
+
+    fn tools(_cx: mcp.Context) -> Vec<mcp.Tool> {
+        [
+            mcp.Tool { name: "save_note", description: "Saves a note, replacing any with the same title", input_schema: SAVE },
+            mcp.Tool {
+                name: "delete_note",
+                description: "Deletes a note, once the user confirms",
+                input_schema: TITLE,
+                annotations: .Some(mcp.ToolAnnotations { destructive: .Some(true) }),
+            },
+            mcp.Tool { name: "count_words", description: "Counts the words in every note", output_schema: COUNT, task: .Optional },
+        ]
+    }
+
+    fn call_tool(cx: mcp.Context, name: str, args: std.json.Value) -> mcp.ToolReply fails { mcp.RpcError } {
+        let title = mcp.text_field(args, "title") ?? ""
+        match name {
+            "save_note" => {
+                let text = mcp.text_field(args, "text") ?? ""
+                let is_new = all.with { mut m =>
+                    let fresh = !m.contains(title)
+                    m.insert(title.clone(), text.clone())
+                    fresh
+                }
+                if is_new { mcp.Hub.publish(.ResourcesChanged) }
+                mcp.Hub.publish(.ResourceUpdated("note:///$title"))
+                mcp.Events.emit(mcp.Event { name: "note.saved", data: "{\"title\":\"$title\"}" })
+                .Done(mcp.ToolResult.text("Saved $title"))
+            }
+            "delete_note" => {
+                if all.with({ mut m => !m.contains(title) }) { return no_such(title) }
+                let .Some(_) = cx.input("confirm") else {
+                    return .NeedInput(mcp.InputRequired {
+                        requests: [mcp.InputRequest { key: "confirm", kind: .Form { message: "Delete the note $title?", schema: CONFIRM } }],
+                    })
+                }
+                let sure = if cx.accepted("confirm") is .Some(form) {
+                    if form.get_view("sure") is .Some(v) { v.as_bool() ?? false } else { false }
+                } else { false }
+                if !sure { return .Done(mcp.ToolResult.text("Kept $title")) }
+                all.with { mut m => let _ = m.remove(title) }
+                mcp.Hub.publish(.ResourcesChanged)
+                .Done(mcp.ToolResult.text("Deleted $title"))
+            }
+            "count_words" => {
+                let texts = all.with { mut m => m.values() }
+                let words: u64 = 0
+                for i in 0..texts.len() {
+                    if cx.cancelled() { break }
+                    for part in texts[i].split(" ") {
+                        if !part.trim().is_empty() { words += 1 }
+                    }
+                    cx.progress((i + 1).to_f64(), .Some(texts.len().to_f64()))
+                    std.time.sleep(std.time.millis(20))
+                }
+                .Done(mcp.ToolResult.json("{\"words\":$words}"))
+            }
+            _ => fail mcp.RpcError.invalid_params("Unknown tool: $name"),
+        }
+    }
+
+    fn events(_principal: str) -> Vec<mcp.EventType> {
+        [mcp.EventType { name: "note.saved", description: "A note was saved", input_schema: PREFIX, payload_schema: TITLE }]
+    }
+
+    fn event_for(_principal: str, args: std.json.Value, e: mcp.Event) -> Option<mcp.Event> {
+        let title = mcp.text_field(std.json.Value.parse(e.data) ?? .Null, "title") ?? ""
+        if title.starts_with(mcp.text_field(args, "prefix") ?? "") { .Some(e.clone()) } else { .None }
+    }
+
+    fn resources(_cx: mcp.Context) -> Vec<mcp.Resource> {
+        let titles = all.with { mut m => m.keys() }
+        let out: Vec<mcp.Resource> = []
+        for t in titles { out.push(mcp.Resource { uri: "note:///$t", name: t.clone(), mime_type: "text/plain" }) }
+        out
+    }
+
+    fn resource_templates(_cx: mcp.Context) -> Vec<mcp.ResourceTemplate> {
+        [mcp.ResourceTemplate { uri_template: "note:///{title}", name: "note", description: "A note by title", mime_type: "text/plain" }]
+    }
+
+    fn read_resource(_cx: mcp.Context, uri: str) -> mcp.ReadReply fails { mcp.RpcError } {
+        let .Some(text) = all.with({ mut m => m.get_cloned(title_of(uri)) }) else { fail mcp.RpcError.resource_not_found(uri) }
+        .Done(mcp.ReadResult { contents: [mcp.ResourceContents { uri: uri.clone(), mime_type: "text/plain", body: .Text(text) }] })
+    }
+
+    fn prompts(_cx: mcp.Context) -> Vec<mcp.Prompt> {
+        [mcp.Prompt {
+            name: "summarize",
+            description: "Summarizes a note",
+            arguments: [mcp.PromptArgument { name: "title", description: "The note to summarize", required: true }],
+        }]
+    }
+
+    fn get_prompt(_cx: mcp.Context, _name: str, args: std.json.Value) -> mcp.PromptReply fails { mcp.RpcError } {
+        let title = mcp.text_field(args, "title") ?? ""
+        let .Some(text) = all.with({ mut m => m.get_cloned(title) }) else {
+            fail mcp.RpcError.invalid_params("There is no note called $title")
+        }
+        .Done(mcp.PromptResult { messages: [mcp.PromptMessage { role: .User, content: mcp.Content.text("Summarize this note:\n\n$text") }] })
+    }
+
+    fn complete(request: mcp.CompletionRequest) -> mcp.Completion fails { mcp.RpcError } {
+        let titles = all.with { mut m => m.keys() }
+        let c = mcp.Completion {}
+        for t in titles {
+            if t.starts_with(request.value) { c.values.push(t.clone()) }
+        }
+        c
+    }
+}
+
+/// Lets in whoever presents `token`.
+layer TokenAuth(token: str): mcp.http.Auth {
+    fn check(authorization: Option<str>) -> str fails { mcp.http.Denied } {
+        if !std.crypto.ct_eq(authorization ?? "", "Bearer $token") {
+            fail mcp.http.Denied { status: 401, challenge: "Bearer" }
+        }
+        "owner"
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, mcp.Local } {
+        let .Some(token) = std.sys.Env.var("NOTES_TOKEN") else {
+            std.sys.Stdio.eprintln("Set NOTES_TOKEN to the bearer token clients must send.")
+            return 2
+        }
+        let port = (std.num.parse_u64(std.sys.Env.var("PORT") ?? "3000") ?? 3000).to_u16()
+        std.sys.Stdio.eprintln("Serving notes at http://127.0.0.1:$port/mcp")
+        provide { Notes, TokenAuth(token) } {
+            mcp.http.serve(mcp.http.Config { port }) catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("notes: ${kind.message()}")
+                    return 1
+                }
+            }
+        }
+        0
+    }
+}

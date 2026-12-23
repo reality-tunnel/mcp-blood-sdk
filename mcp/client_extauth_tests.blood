@@ -1,0 +1,78 @@
+namespace mcp.client
+
+/// The key of RFC 7515, appendix A.3.
+priv const RFC_KEY: str = "jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI"
+
+priv fn part(jwt: str, i: u64) -> Vec<u8> { std.enc.base64_decode_vec(jwt.split(".")[i], std.enc.Base64.UrlNoPad) ?? [] }
+
+priv fn json_part(jwt: str, i: u64) -> std.json.Value { std.json.Value.parse_bytes(part(jwt, i)) ?? .Null }
+
+test "a key's public half and thumbprint are as in the RFCs" {
+    let .Some(k) = read_proof_key(RFC_KEY) else { assert false }
+    assert k.jwk == r#"{"crv":"P-256","kty":"EC","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}"#
+    assert write_proof_key(k) == RFC_KEY
+    // RFC 9449, sections 4.1, 6.1 and 7.1.
+    assert thumbprint(r#"{"crv":"P-256","kty":"EC","x":"l8tFrhx-34tV3hRICRDY9zCkDlpBhF42UQUfWVAWBFs","y":"9VE4jf_Ok_o64zbTTlcuNJajHmt6v9TDVrU0CdvGRDA"}"#) == "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I"
+    assert hash_text("Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU") == "fUHyO2r2Z3DZ53EsNrWBb0xWXoaNy59IiKCAqksmQEo"
+    for bad in ["", "AAAA", "not base64!", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "_____________________________________________"] { assert read_proof_key(bad) is .None }
+}
+
+test "a proof names the request and nothing more" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live } {
+        let .Some(k) = read_proof_key(RFC_KEY) else { assert false }
+        let a = prove(k, "https://MCP.example:443/mcp?q=1#f", "tok", "n1")?
+        let b = prove(k, "https://mcp.example", "", "")?
+        let c = json_part(a, 1)
+        assert mcp.text_field(c, "htu") == .Some("https://mcp.example/mcp") && mcp.text_field(c, "htm") == .Some("POST")
+        assert mcp.text_field(c, "ath") == .Some(hash_text("tok")) && mcp.text_field(c, "nonce") == .Some("n1")
+        let d = json_part(b, 1)
+        assert mcp.text_field(d, "htu") == .Some("https://mcp.example/")
+        assert d.get_view("ath") is .None && d.get_view("nonce") is .None
+        assert mcp.text_field(c, "jti") != mcp.text_field(d, "jti")
+        // Only the public half is in it.
+        assert if json_part(a, 0).get_view("jwk") is .Some(jwk) { jwk.encode() == k.jwk } else { false }
+        assert part(a, 2).len() == 64 && part(b, 2).len() == 64
+    }
+}
+
+test "short numbers in a signature are padded, and broken ones refused" {
+    assert fixed_signature([0x30, 0x07, 0x02, 0x01, 0x05, 0x02, 0x02, 0x00, 0x80], 2)? == [0, 5, 0, 0x80]
+    let too_long: Vec<u8> = [0x30, 0x08, 0x02, 0x03, 0x01, 0x01, 0x01, 0x02, 0x01, 0x01]
+    let cut: Vec<u8> = [0x30, 0x07, 0x02, 0x01]
+    assert (try fixed_signature(too_long, 2)).is_err() && (try fixed_signature(cut, 2)).is_err() && (try fixed_signature([], 2)).is_err()
+}
+
+test "a nonce is taken only if it is one" {
+    assert is_nonce("eyJ7S_zG.eyJH0-Z.HX4w-7v") && is_nonce("!")
+    for bad in ["", "a b", "a\"b", "a\\b", "é", "a\n"] { assert !is_nonce(bad) }
+}
+
+test "the DPoP challenge comes first, and the Bearer one fills its gaps" {
+    let values: Vec<str> = [r#"Bearer error="invalid_token", scope="a", resource_metadata="https://h/m", DPoP algs="ES256 PS256", error="use_dpop_nonce""#]
+    let c = challenge_in(values, true)
+    assert c.error == "use_dpop_nonce" && c.scope == "a" && c.metadata == "https://h/m"
+    assert challenge_in(values, false).error == "invalid_token"
+}
+
+priv fn jwt_for(aud: str) -> str { "e30.${std.enc.base64_str("{\"aud\":$aud}", std.enc.Base64.UrlNoPad)}.c2ln" }
+
+test "an assertion goes only to its audience" {
+    let readers: Vec<str> = ["https://a.example"]
+    for ok in [r#""https://a.example""#, r#"["https://b.example","https://a.example"]"#] { assert is_meant_for(jwt_for(ok), readers) }
+    for bad in [r#""https://a.example/""#, r#""https://b.example""#, "[]", "7", "null"] { assert !is_meant_for(jwt_for(bad), readers) }
+    for bad in ["", "a.b", "a.b.c.d", "e30.!!.c2ln", "e30..c2ln"] { assert !is_meant_for(bad, readers) }
+}
+
+test "the vault's record keeps a bound token and its key together" {
+    let with_key = read_grant("{\"issuer\":\"i\",\"access\":\"t\",\"key\":\"$RFC_KEY\"}")
+    assert if with_key is .Some(g) { g.key is .Some(_) } else { false }
+    let plain = read_grant(r#"{"issuer":"i","access":"t"}"#)
+    assert if plain is .Some(g) { g.key is .None } else { false }
+    assert read_grant(r#"{"issuer":"i","access":"t","key":"broken"}"#) is .None
+}
+
+test "refusals repeat only known words" {
+    let known = std.json.Value.parse(r#"{"error":"invalid_grant","error_description":"secret"}"#) ?? .Null
+    let odd = std.json.Value.parse(r#"{"error":"secret"}"#) ?? .Null
+    assert refusal(400, known) == "invalid_grant" && refusal(401, odd) == "HTTP status 401 without a known reason"
+}

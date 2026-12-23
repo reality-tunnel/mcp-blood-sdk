@@ -1,0 +1,74 @@
+namespace mcp.client
+
+test "only addresses a browser should see are opened" {
+    for ok in ["https://auth.example/authorize?a=b&c=%20d", "https://auth.example/it's?$$(x);y", "http://127.0.0.1:9/a", "http://localhost/a"] { assert is_page(ok) }
+    for bad in [
+        "", "-a", "--help", "file:///etc/passwd", "javascript:alert(1)", "HTTPS://auth.example/", "http://auth.example/", " https://auth.example/", "https://auth.example/ x",
+        "https://auth.example/\"x", "https://auth.example/\n", "https://auth.example/\u{1b}[2J", "https://auth.example/é", "https://auth.example/`x`", "https://auth.example/\\x",
+        "https://user@auth.example/", "https://auth.example/#x", "https://",
+    ] { assert !is_page(bad) }
+    assert !is_page("https://auth.example/${"a".repeat(MAX_PAGE_URL)}")
+}
+
+test "the redirect must come to this machine, at a port that is known" {
+    let a = read_redirect("http://LOCALHOST:3118/callback?x=1")?
+    assert a.host == "localhost" && a.port == 3118 && a.path == "/callback"
+    assert read_redirect("http://[::1]:9/")?.host == "[::1]"
+    assert read_redirect("http://127.0.0.1")?.port == 80
+    for bad in [
+        "", "https://localhost:3118/cb", "http://example.com:3118/cb", "http://127.0.0.1.example.com/cb", "http://0.0.0.0:3118/cb", "http://127.0.0.2:3118/cb", "http://10.0.0.1:3118/cb",
+        "http://localhost:0/cb", "http://me@localhost:3118/cb", "http://localhost:3118/cb#x", "app://localhost/cb",
+    ] { assert (try read_redirect(bad)).is_err() }
+}
+
+priv fn judged(uri: str, request: str) -> (u16, str) {
+    let d = read_redirect(uri) catch { NoVisit { .. } => return (0, "") }
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(request)
+    let scan: u64 = 0
+    match http.next_head(rx, mut scan, http.ConnLimits { max_head: MAX_CALL, max_headers: 200, max_body: 0 }) {
+        .Whole { head, .. } => judge(rx, head, d),
+        .More => (1, ""),
+        .Refused { status, .. } => (status, ""),
+    }
+}
+
+test "only the redirect itself ends the wait" {
+    let at = "http://localhost:3118/cb"
+    assert judged(at, "GET /cb?code=a%2Bb&state=c HTTP/1.1\r\nHost: LocalHost:3118\r\n\r\n") == (200, "/cb?code=a%2Bb&state=c")
+    assert judged(at, "GET /favicon.ico HTTP/1.1\r\nHost: localhost:3118\r\n\r\n").0 == 404
+    for path in ["/cb/", "/cbx?code=a", "/CB", "/", "//cb", "/x/../cb"] { assert judged(at, "GET $path HTTP/1.1\r\nHost: localhost:3118\r\n\r\n").0 == 404 }
+    for method in ["POST", "HEAD", "OPTIONS", "PUT"] { assert judged(at, "$method /cb?code=a HTTP/1.1\r\nHost: localhost:3118\r\n\r\n").0 == 405 }
+    for host in ["evil.example:3118", "evil.example", "localhost", "localhost:3119", "127.0.0.1:3118", "localhost.evil.example:3118", ""] {
+        assert judged(at, "GET /cb?code=a HTTP/1.1\r\nHost: $host\r\n\r\n").0 >= 400
+    }
+    assert judged(at, "GET /cb?code=a HTTP/1.1\r\n\r\n").0 == 400
+    assert judged(at, "GET /cb?code=a HTTP/1.0\r\n\r\n").0 == 403
+    assert judged(at, "GET /cb?code=a HTTP/1.1\r\nHost: localhost:3118\r\nHost: evil.example\r\n\r\n").0 == 400
+    assert judged(at, "GET http://localhost:3118/cb?code=a HTTP/1.1\r\nHost: localhost:3118\r\n\r\n").0 == 400
+    // A browser leaves the usual port out.
+    assert judged("http://localhost/cb", "GET /cb?code=a HTTP/1.1\r\nHost: localhost\r\n\r\n").0 == 200
+}
+
+test "the farewell page repeats nothing and is not kept" {
+    let out = std.bytes.Bytes.new()
+    push_page(mut out, 200)
+    let page = out.to_str()?
+    assert page.contains("no-store") && page.contains("default-src 'none'") && page.ends_with(FAREWELL)
+}
+
+priv fn visit_nobody(redirect_uri: str) -> str needs { Browser } {
+    Browser.visit("https://auth.example/", redirect_uri) catch { NoVisit { reason } => reason }
+}
+
+test "sign-ins that share a port take turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(l) ?? 0
+        std.sys.Net.close_quiet(move l)
+        provide { Browser.With(BrowserOptions { opener: ["true"], timeout_ms: 300 }) } {
+            let (a, b) = all { visit_nobody("http://127.0.0.1:$port/cb"), visit_nobody("http://127.0.0.1:$port/cb") }
+            assert a.contains("nobody signed in") && b.contains("nobody signed in")
+        }
+    }
+}

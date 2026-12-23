@@ -1,0 +1,119 @@
+/// A server with several callers, for the security checks in `tests/security`. Whatever follows
+/// `Bearer ` names the caller, so two tokens are two tenants. Webhooks use the SDK's own sender,
+/// with nothing loosened.
+///
+///   gate PORT
+namespace gate
+
+const ANY: str = r#"{"type": "object"}"#
+const WHO: str = r#"{"type": "object", "properties": {"owner": {"type": "string"}}}"#
+
+layer Gate: mcp.Handler needs { mcp.Hub, mcp.Events, std.sys.Clock } {
+    fn info() -> mcp.Implementation { mcp.Implementation { name: "gate", version: "1.0.0" } }
+
+    fn capabilities() -> mcp.Capabilities {
+        mcp.Capabilities { tools: true, resources: true, resources_subscribe: true, tasks: true, events: true }
+    }
+
+    fn tools(_cx: mcp.Context) -> Vec<mcp.Tool> {
+        [
+            mcp.Tool { name: "whoami", description: "Names the caller", input_schema: ANY },
+            mcp.Tool { name: "secret", description: "A task whose result names the caller", input_schema: ANY, task: .Optional },
+            mcp.Tool { name: "ask", description: "A task that asks before it answers", input_schema: ANY, task: .Optional },
+            mcp.Tool { name: "emit", description: "Emits private.note for one owner", input_schema: WHO },
+            mcp.Tool { name: "fetch", description: "Fetches urls, as a model might ask, and says how each ended", input_schema: ANY },
+            mcp.Tool { name: "touch", description: "Says that a caller's own resource changed", input_schema: ANY },
+        ]
+    }
+
+    fn call_tool(cx: mcp.Context, name: str, args: std.json.Value) -> mcp.ToolReply fails { mcp.RpcError } {
+        match name {
+            "whoami" => .Done(mcp.ToolResult.text(cx.principal)),
+            "secret" => {
+                std.time.sleep(std.time.millis(200))
+                .Done(mcp.ToolResult.text("secret of ${cx.principal}"))
+            }
+            "ask" => {
+                let .Some(form) = cx.accepted("pin") else {
+                    return .NeedInput(mcp.InputRequired {
+                        requests: [mcp.InputRequest { key: "pin", kind: .Form { message: "PIN of ${cx.principal}?", schema: ANY } }],
+                        state: .Some("asked by ${cx.principal}"),
+                    })
+                }
+                .Done(mcp.ToolResult.text("${cx.principal} answered ${form.encode()} with state ${cx.state ?? ""}"))
+            }
+            "emit" => {
+                let owner = mcp.text_field(args, "owner") ?? ""
+                mcp.Events.emit(mcp.Event { name: "private.note", data: "{\"owner\":\"$owner\"}" })
+                .Done(mcp.ToolResult.text("emitted"))
+            }
+            "fetch" => {
+                if cx.woken() is .Some(all) {
+                    let said: str = ""
+                    for w in all {
+                        said.push(match w {
+                            .Fetched(r) => "fetched ${r.status}\n",
+                            .Failed(why) => "failed $why\n",
+                            _ => "other\n",
+                        })
+                    }
+                    return .Done(mcp.ToolResult.text(said))
+                }
+                let on: Vec<mcp.WaitFor> = []
+                if args.get_view("urls") is .Some(v) {
+                    for i in 0..v.len() {
+                        if v.at_view(i) is .Some(u) { on.push(.Fetch(http.ClientRequest.get(u.as_str() ?? ""))) }
+                    }
+                }
+                .Wait(mcp.Wait { on, timeout_ms: 5_000 })
+            }
+            "touch" => {
+                mcp.Hub.publish(.ResourceUpdated("private:///${cx.principal}"))
+                .Done(mcp.ToolResult.text("touched"))
+            }
+            _ => fail mcp.RpcError.invalid_params("Unknown tool: $name"),
+        }
+    }
+
+    fn events(_principal: str) -> Vec<mcp.EventType> {
+        [mcp.EventType { name: "private.note", description: "A note for one owner", input_schema: ANY, payload_schema: WHO, webhook: true }]
+    }
+
+    /// Callers get only their own notes.
+    fn event_for(principal: str, _args: std.json.Value, e: mcp.Event) -> Option<mcp.Event> {
+        let owner = mcp.text_field(std.json.Value.parse(e.data) ?? .Null, "owner") ?? ""
+        if owner == principal { .Some(e.clone()) } else { .None }
+    }
+
+    fn authorize_resource(cx: mcp.Context, uri: str) fails { mcp.RpcError } {
+        if uri != "private:///${cx.principal}" { fail mcp.RpcError.resource_not_found(uri) }
+    }
+    fn read_resource(cx: mcp.Context, uri: str) -> mcp.ReadReply fails { mcp.RpcError } {
+        if uri != "private:///${cx.principal}" { fail mcp.RpcError.resource_not_found(uri) }
+        .Done(mcp.ReadResult { contents: [mcp.ResourceContents { uri: uri.clone(), mime_type: "text/plain", body: .Text("private") }] })
+    }
+}
+
+layer NamedAuth: mcp.http.Auth {
+    fn check(authorization: Option<str>) -> str fails { mcp.http.Denied } {
+        let given = authorization ?? ""
+        if !given.starts_with("Bearer ") || given.len() < 8 { fail mcp.http.Denied { status: 401, challenge: "Bearer" } }
+        given[7..].clone()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, mcp.LocalWithWebhooks } {
+        let args = std.os.args()
+        let port = (std.num.parse_u64(if args.len() > 0 { args[0].clone() } else { "3000" }) ?? 3000).to_u16()
+        provide { Gate, NamedAuth } {
+            mcp.http.serve(mcp.http.Config { port }) catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("gate: ${kind.message()}")
+                    return 1
+                }
+            }
+        }
+        0
+    }
+}

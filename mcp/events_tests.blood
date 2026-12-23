@@ -1,0 +1,438 @@
+namespace mcp
+
+const ODD: str = r#"{"type":"object","properties":{"odd":{"type":"boolean"}},"additionalProperties":false}"#
+
+/// `banned` loses access while subscribed.
+priv layer Feeds: Handler {
+    fn info() -> Implementation { Implementation { name: "feeds", version: "1" } }
+    fn capabilities() -> Capabilities { Capabilities { tools: true, tasks: true, events: true } }
+    fn events(_principal: str) -> Vec<EventType> {
+        [
+            EventType { name: "n", description: "Numbers", webhook: true, input_schema: ODD },
+            EventType { name: "live", description: "No replay", replay: false },
+            EventType { name: "one", description: "One each", max_subscriptions: 1 },
+        ]
+    }
+    fn authorize_event(principal: str, _name: str, _args: std.json.Value) fails { RpcError } {
+        if principal == "banned" { fail RpcError.forbidden("Access revoked") }
+    }
+    fn event_for(_principal: str, args: std.json.Value, e: Event) -> Option<Event> {
+        if args.get_view("odd") is .Some(_) && !(e.data.contains("1") || e.data.contains("3")) { return .None }
+        .Some(e.clone())
+    }
+    fn tools(_cx: Context) -> Vec<Tool> { [Tool { name: "twice", task: .Optional }] }
+    fn call_tool(cx: Context, _name: str, _args: std.json.Value) -> ToolReply fails { RpcError } {
+        cx.progress(1.0, .Some(2.0), "Halfway")
+        let ask = InputRequest { key: "q", kind: .Form { message: "?", schema: "{\"type\":\"object\",\"properties\":{}}" } }
+        if cx.state is .None { return .NeedInput(InputRequired { requests: [ask], state: .Some("second") }) }
+        if cx.state == .Some("second") { return .NeedInput(InputRequired { requests: [ask], state: .Some("done") }) }
+        .Done(ToolResult.text("answer ${(cx.input("q") ?? .Null).encode()}"))
+    }
+}
+
+/// Everything a request sends, final answer included.
+priv fn ask_feeds(method: str, params: str, principal: str = "") -> Vec<str>
+    needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Random, std.sys.Clock }
+{
+    let ch: std.sync.Channel<Frame> = std.sync.Channel.unbounded<Frame>()
+    let _ = open_feed(ch, method, params, principal)
+    let seen = drain(ch)
+    std.sync.Channel.release(move ch)
+    seen
+}
+
+priv fn open_feed(ch: std.sync.Channel<Frame>, method: str, params: str, principal: str) -> Option<Held>
+    needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Random, std.sys.Clock }
+{
+    let lead: str = if params.is_empty() { "" } else { "$params," }
+    let caps = "{\"elicitation\":{},\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}"
+    let text = "{$lead\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":$caps}}"
+    let call = Call { id: "7", method: method.clone(), params: std.json.Value.parse(text) ?? .Null, principal: principal.clone() }
+    let parking = Parking.new()
+    let held = answer(call, Options { state_key: b"secret" }, parking, ch.sink(), std.sync.Shared.new_atomic<bool>(false))
+    Parking.close(move parking)
+    held
+}
+
+priv fn drain(ch: std.sync.Channel<Frame>) -> Vec<str> {
+    let seen: Vec<str> = []
+    while ch.try_recv() is .Ok(f) {
+        match f {
+            .Notify(t) => seen.push(t.clone()),
+            .Final { body, .. } => seen.push(body.clone()),
+            .Open(_) => (),
+        }
+    }
+    seen
+}
+
+priv fn emit_n(n: u64) needs { Events } { Events.emit(Event { name: "n", data: "{\"v\":$n}", id: "e$n" }) }
+
+/// One turn of the delivery loop.
+priv fn turn() needs { Handler, EventLog, Events } {
+    Events.tick()
+    for r in Events.behind(EventLog.head()) { feed(r) }
+}
+
+/// The string or number at `result.<key>`.
+priv fn member(text: str, key: str) -> str {
+    let v = std.json.Value.parse(text) ?? .Null
+    if v.get_view("result") is .Some(r) {
+        if r.get_view(key) is .Some(m) { return m.as_str() ?? m.encode() }
+    }
+    ""
+}
+
+test "polling replays, pages and reports gaps" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        emit_n(0)
+        let first = ask_feeds("events/poll", r#""name":"n","cursor":null"#)[0].clone()
+        assert member(first, "events") == "[]" && member(first, "truncated") == "false"
+        let c = member(first, "cursor")
+        for i in 1u64..=3 { emit_n(i) }
+        let two = ask_feeds("events/poll", "\"name\":\"n\",\"cursor\":\"$c\",\"maxEvents\":2")[0].clone()
+        assert two.contains("e1") && two.contains("e2") && !two.contains("e3") && member(two, "hasMore") == "true"
+        let rest = ask_feeds("events/poll", "\"name\":\"n\",\"cursor\":\"${member(two, "cursor")}\"")[0].clone()
+        assert rest.contains("e3") && !rest.contains("e2") && member(rest, "hasMore") == "false"
+        let odd = ask_feeds("events/poll", "\"name\":\"n\",\"arguments\":{\"odd\":true},\"cursor\":\"$c\"")[0].clone()
+        assert odd.contains("e1") && !odd.contains("e2") && odd.contains("e3")
+
+        let stale = ask_feeds("events/poll", r#""name":"n","cursor":"elsewhere.5""#)[0].clone()
+        assert member(stale, "truncated") == "true" && member(stale, "events") == "[]"
+        assert member(stale, "cursor") == member(rest, "cursor")
+    }
+}
+
+test "an age limit skips what is older and says so" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        let c = EventLog.head()
+        emit_n(1)
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        emit_n(2)
+        let r = ask_feeds("events/poll", "\"name\":\"n\",\"cursor\":\"$c\",\"maxAgeMs\":10000")[0].clone()
+        assert member(r, "truncated") == "true"
+        let next = ask_feeds("events/poll", "\"name\":\"n\",\"cursor\":\"${member(r, "cursor")}\"")[0].clone()
+        assert next.contains("e2") && !next.contains("e1")
+        let all = ask_feeds("events/poll", "\"name\":\"n\",\"cursor\":\"$c\",\"maxAgeMs\":9223372036854775807")[0].clone()
+        assert all.contains("e1") && member(all, "truncated") == "false"
+        assert ask_feeds("events/poll", "\"name\":\"n\",\"cursor\":\"$c\",\"maxAgeMs\":-1")[0].contains("-32602")
+    }
+}
+
+test "a cursor the log has dropped continues from the oldest event" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        let c = EventLog.head()
+        for i in 0..RING_SIZE * 2 { emit_n(i) }
+        let page = EventLog.read(c, 1)
+        assert page.lost && page.items[0].event.id == "e$RING_SIZE"
+    }
+}
+
+test "streams confirm, deliver in order, beat and end" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        let ch: std.sync.Channel<Frame> = std.sync.Channel.unbounded<Frame>()
+        let keep = ch.sink()
+        let held = open_feed(ch, "events/stream", r#""name":"n","heartbeatMs":5"#, "")
+        assert held is .Some(.Streaming(_))
+        let start = drain(ch)
+        assert start.len() == 1 && start[0].contains("events/active") && start[0].contains("\"heartbeatMs\":1000") && start[0].contains("subscriptionId\":7")
+        emit_n(1)
+        emit_n(2)
+        turn()
+        let got = drain(ch)
+        assert got.len() == 2 && got[0].contains("e1") && got[1].contains("e2") && got[1].contains("\"cursor\":\"${EventLog.head()}\"")
+        Events.emit(Event { name: "other", data: "{}" })
+        turn()
+        assert drain(ch).is_empty()
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        turn()
+        let beat = drain(ch)
+        assert beat.len() == 1 && beat[0].contains("events/heartbeat") && beat[0].contains(EventLog.head())
+        Events.end(Select { name: "n" }, RpcError.event_not_found("n"))
+        let last = drain(ch)
+        assert last.len() == 2 && last[0].contains("events/terminated") && last[0].contains("-32023") && last[1].contains("\"resultType\":\"complete\"")
+        assert Events.list().is_empty()
+        std.sync.Sink.release(move keep)
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "a slow stream keeps its place" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        let ch: std.sync.Channel<Frame> = std.sync.Channel.new<Frame>(2)
+        let keep = ch.sink()
+        let _ = open_feed(ch, "events/stream", r#""name":"n""#, "")
+        for i in 1u64..=5 { emit_n(i) }
+        let seen: Vec<str> = []
+        for _i in 0u64..6 {
+            turn()
+            for f in drain(ch) { seen.push(f.clone()) }
+        }
+        assert seen.len() == 6
+        for i in 1u64..=5 { assert seen[i].contains("\"e$i\"") }
+        std.sync.Sink.release(move keep)
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "types without replay carry no cursor" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        assert ask_feeds("events/poll", r#""name":"live""#)[0].contains("-32026")
+        let s = ask_feeds("events/stream", r#""name":"live","cursor":"x""#)
+        assert s[0].contains("\"cursor\":null") && s[0].contains("\"truncated\":false")
+    }
+}
+
+test "subscriptions are checked before they open" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        assert ask_feeds("events/stream", r#""name":"nope""#)[0].contains("-32023")
+        assert ask_feeds("events/stream", r#""name":"n","arguments":{"odd":1}"#)[0].contains("-32602")
+        assert ask_feeds("events/stream", r#""name":"n""#, "banned")[0].contains("-32024")
+        assert ask_feeds("events/stream", r#""name":"one""#, "a")[0].contains("events/active")
+        assert ask_feeds("events/stream", r#""name":"one""#, "a")[0].contains("-32025")
+        assert ask_feeds("events/stream", r#""name":"one""#, "b")[0].contains("events/active")
+    }
+}
+
+priv fn hook(principal: str, cursor: str) -> NewWebhook {
+    NewWebhook {
+        interest: Interest { principal: principal.clone(), name: "n", args: std.json.Value.parse("{}") ?? .Null, replay: true },
+        url: "https://hooks.example/a", secret: "whsec_first", cursor: cursor.clone(), ttl_ms: 600_000,
+    }
+}
+
+priv fn put(h: NewWebhook) -> WebhookGrant needs { Events } fails { std.NotFound } {
+    let .Some(g) = Events.put_webhook(h) else { fail std.NotFound {} }
+    g
+}
+
+test "a webhook's cursor never passes an event that was not accepted" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        let start = EventLog.head()
+        let _ = put(hook("a", start))?
+        emit_n(1)
+        let one = EventLog.head()
+        emit_n(2)
+        let two = EventLog.head()
+        turn()
+        let d = Events.due(10)
+        assert d.len() == 2 && Events.due(10).is_empty()
+        assert d[0].body.contains("\"cursor\":\"$one\"") && d[1].body.contains("\"cursor\":\"$start\"")
+        // The second is accepted while the first must be tried again.
+        Events.settle(d[1], "", .None)
+        Events.settle(d[0], "http_5xx", .Some(std.sys.Clock.now() + 1_000_000_000))
+        let g = put(hook("a", start))?
+        assert g.cursor == start && g.status.contains("http_5xx") && g.status.contains("failedSince")
+        assert Events.due(10).is_empty()
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let again = Events.due(10)
+        assert again.len() == 1 && again[0].message == d[0].message && again[0].attempt == 2 && again[0].body.contains("e1")
+        Events.settle(again[0], "", .None)
+        assert put(hook("a", start))?.cursor == two
+    }
+}
+
+test "webhooks rotate secrets, expire, and end with a last message" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        let g = put(hook("a", EventLog.head()))?
+        let new = hook("a", "")
+        new.secret = "whsec_second"
+        assert put(new)?.id == g.id
+        emit_n(1)
+        turn()
+        assert Events.due(1)[0].secrets.len() == 2
+        std.sys.Clock.Test.advance(std.time.seconds(400))
+        emit_n(3)
+        turn()
+        let later = Events.due(1)
+        assert later[0].secrets.len() == 1 && later[0].secrets[0] == "whsec_second"
+        std.sys.Clock.Test.advance(std.time.seconds(300))
+        turn()
+        assert Events.list().is_empty()
+
+        let b = put(hook("banned", EventLog.head()))?
+        assert b.id != g.id
+        emit_n(4)
+        turn()
+        let last = Events.due(5)
+        assert last.len() == 1 && last[0].body.contains("\"type\":\"terminated\"") && last[0].body.contains("-32024")
+        assert Events.list().is_empty()
+        Events.settle(last[0], "", .None)
+        turn()
+        assert Events.due(5).is_empty()
+    }
+}
+
+test "deliveries are signed as Standard Webhooks asks" {
+    // The example of the Standard Webhooks specification.
+    let d = Delivery {
+        key: 1, subscription: "sub_x", principal: "a", url: "https://hooks.example", secrets: ["whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"],
+        message: "msg_p5jXN8AQM9LWM0D4loKWxJek", body: "{\"test\": 2432232314}", attempt: 1, since_ns: 0,
+    }
+    let h = sign_webhook(d, 1614265330)
+    assert h[2].1 == "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+    assert webhook_key("whsec_c2hvcnQ=") is .None && webhook_key("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw") is .None
+}
+
+test "callbacks must be public https" {
+    let strict = CallbackRule { trust: .Verify }
+    assert (try check_callback("https://hooks.example/a", strict)).is_ok()
+    for url in [
+        "http://hooks.example/a", "https://127.0.0.1/a", "https://10.1.2.3/", "https://169.254.169.254/latest", "https://[::1]/",
+        "https://[fd00::1]/", "https://localhost/", "https://LOCALHOST:8443/", "https://a.localhost/", "https://user@hooks.example/", "ftp://hooks.example/", "",
+    ] {
+        assert (try check_callback(url, strict)).is_err()
+    }
+}
+
+test "webhooks need a caller, and somewhere to send" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        let p = r#""name":"n","delivery":{"mode":"webhook","url":"https://hooks.example/a","secret":"whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"}"#
+        assert ask_feeds("events/subscribe", p)[0].contains("-32024")
+        assert ask_feeds("events/subscribe", p, "a")[0].contains("-32602")
+        assert ask_feeds("events/unsubscribe", p, "a")[0].contains("\"kind\":\"subscription\"")
+    }
+}
+
+test "equal arguments are one subscription" {
+    let a = std.json.Value.parse(r#"{"b":[1,{"y":null,"x":"é"}],"a":1.0}"#) ?? .Null
+    let b = std.json.Value.parse(r#"{ "a" : 1e0, "b" : [1.0, {"x":"\u00e9","y":null}] }"#) ?? .Null
+    assert canonical_json(a) == canonical_json(b) && canonical_json(a) == r#"{"a":1,"b":[1,{"x":"é","y":null}]}"#
+}
+
+/// Runs the next queued task, if there is one.
+priv fn run_next() -> bool needs { Handler, Hub, TaskStore, Waits, std.sys.Clock } {
+    if move TaskStore.next(0) is .Some(run) {
+        let parking = Parking.new()
+        run_task(run, Options {}, parking)
+        Parking.close(move parking)
+        TaskRun.close(move run)
+        return true
+    }
+    false
+}
+
+test "a task asks twice under different keys, then finishes" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        let made = ask_feeds("tools/call", r#""name":"twice""#, "a")[0].clone()
+        assert member(made, "resultType") == "task" && member(made, "status") == "working"
+        let id = member(made, "taskId")
+        assert id.len() == 32
+        let named = "\"taskId\":\"$id\""
+        assert run_next()
+        let first = ask_feeds("tasks/get", named, "a")[0].clone()
+        assert member(first, "status") == "input_required" && member(first, "inputRequests").starts_with("{\"q\":")
+        // Unknown keys are ignored, and strangers see nothing.
+        let _ = ask_feeds("tasks/update", "$named,\"inputResponses\":{\"zzz\":{}}", "a")
+        assert !run_next()
+        assert ask_feeds("tasks/update", "$named,\"inputResponses\":{\"q\":{}}", "b")[0].contains("-32602")
+        assert ask_feeds("tasks/get", named)[0].contains("-32602") && ask_feeds("tasks/cancel", named, "b")[0].contains("-32602")
+        assert member(ask_feeds("tasks/update", "$named,\"inputResponses\":{\"q\":{\"n\":1}}", "a")[0], "resultType") == "complete"
+        assert run_next()
+        assert member(ask_feeds("tasks/get", named, "a")[0], "inputRequests").starts_with("{\"q-2\":")
+        let _ = ask_feeds("tasks/update", "$named,\"inputResponses\":{\"q-2\":{\"n\":2}}", "a")
+        assert run_next()
+        let done = ask_feeds("tasks/get", named, "a")[0].clone()
+        assert member(done, "status") == "completed" && done.contains(r#"{\"n\":2}"#)
+        assert ask_feeds("tasks/cancel", named, "a")[0].contains("complete")
+        assert member(ask_feeds("tasks/get", named, "a")[0], "status") == "completed"
+        std.sys.Clock.Test.advance(std.time.seconds(3_599))
+        assert member(ask_feeds("tasks/get", named, "a")[0], "status") == "completed"
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert ask_feeds("tasks/get", named, "a")[0].contains("-32602")
+    }
+}
+
+test "a listener hears nothing older than it already has" {
+    provide { Hub.Memory } {
+        let out: std.sync.Channel<Frame> = std.sync.Channel.new<Frame>(16)
+        let _ = Hub.subscribe("1", Filter { tasks: ["t"] }, out.sink())
+        for n in [2u64, 1, 2, 3, 0] { Hub.publish(.TaskChanged { id: "t", task: "{\"n\":$n}", revision: n }) }
+        let heard: str = ""
+        while out.try_recv().ok() is .Some(f) { if f is .Notify(text) { heard.push(text) } }
+        assert heard.contains("\"n\":2") && heard.contains("\"n\":3") && heard.contains("\"n\":0") && !heard.contains("\"n\":1")
+        Hub.close_all()
+        std.sync.Channel.release(move out)
+    }
+}
+
+priv fn task_of(who: str) -> NewTask {
+    NewTask { call: Call { id: "1", method: "tools/call", params: .Null, principal: who.clone() }, inputs: .Null, state: .None, ttl_ms: 1_000, poll_ms: 1, most: 2 }
+}
+
+test "one caller cannot take all the room for tasks" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, TaskStore.Memory } {
+        assert TaskStore.create(task_of("a")) is .Some(_) && TaskStore.create(task_of("a")) is .Some(_)
+        assert TaskStore.create(task_of("a")) is .None && TaskStore.create(task_of("b")) is .Some(_)
+        for _i in 0..3 { assert TaskStore.create(task_of("")) is .Some(_) }
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert TaskStore.create(task_of("a")) is .Some(_)
+    }
+}
+
+test "a cancelled task stays cancelled" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        let id = member(ask_feeds("tools/call", r#""name":"twice""#)[0], "taskId")
+        let .Some(run) = TaskStore.next(0) else { fail std.NotFound {} }
+        let _ = ask_feeds("tasks/cancel", "\"taskId\":\"$id\"")
+        assert std.sync.Shared.with(run.gone, { g => g.load(.Acquire) })
+        assert TaskStore.finish(run.id, .Done("{}")) is .None
+        TaskRun.close(move run)
+        assert member(ask_feeds("tasks/get", "\"taskId\":\"$id\"")[0], "status") == "cancelled"
+    }
+}
+
+/// Policies that nobody should set, and that must not end the process either.
+priv layer Endless: Webhooks {
+    fn rule(_principal: str, _url: str) -> CallbackRule { CallbackRule { trust: .Trust } }
+    fn retry(url: str) -> RetryPolicy {
+        let most = std.u64.MAX
+        match url {
+            "all" => RetryPolicy { attempts: most, first_delay_ms: most, factor: most, window_ms: most },
+            "factor" => RetryPolicy { attempts: most, first_delay_ms: 1_000, factor: 10, window_ms: most },
+            "none" => RetryPolicy { attempts: most, first_delay_ms: 1_000, factor: 0, window_ms: most },
+            _ => RetryPolicy {},
+        }
+    }
+    fn post(_url: str, _headers: Vec<(str, str)>, _body: str, _insecure: bool) -> Posted { .Blocked }
+}
+
+priv fn failed_try(url: str, attempt: u64) -> Delivery needs { std.sys.Clock } {
+    Delivery { key: 1, subscription: "s", principal: "p", url: url.clone(), secrets: [], message: "m", body: "{}", attempt, since_ns: std.sys.Clock.now() }
+}
+
+test "retry policies of any size neither overflow nor retry too soon" {
+    provide { std.sys.Clock.Test, Endless } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000))
+        let now = std.sys.Clock.now()
+        assert next_try(failed_try("all", 1)) is .None && next_try(failed_try("all", 40)) is .None
+        assert next_try(failed_try("factor", 3)) == .Some(now + 100_000 * 1_000_000)
+        for n in 1u64..200 { if next_try(failed_try("factor", n)) is .Some(at) { assert at > now } }
+        assert next_try(failed_try("none", 5)) == .Some(now)
+        // The default: 2, 8, 32 and 128 seconds, and then no more.
+        assert next_try(failed_try("", 1)) == .Some(now + 2_000 * 1_000_000) && next_try(failed_try("", 4)) == .Some(now + 128_000 * 1_000_000)
+        assert next_try(failed_try("", 5)) is .None
+    }
+}
+
+test "a task may be kept for longer than the clock can count" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, TaskStore.Memory } {
+        let task = task_of("a")
+        task.ttl_ms = std.u64.MAX
+        let .Some(v) = TaskStore.create(task) else { fail std.NotFound {} }
+        std.sys.Clock.Test.advance(std.time.seconds(1_000_000))
+        assert TaskStore.get(v.id, "a") is .Some(_)
+    }
+}
+
+test "a caller gets 60 callback checks a minute, and so does a host" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, EventLog.Memory, Events.Memory } {
+        // Many names can lead to one slow endpoint.
+        for i in 0..60 { assert Events.may_challenge("h$i", "a") }
+        assert !Events.may_challenge("h60", "a") && Events.may_challenge("h60", "b")
+        for i in 0..59 { assert Events.may_challenge("same", "c$i") }
+        assert Events.may_challenge("same", "d") && !Events.may_challenge("same", "e")
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        assert Events.may_challenge("h60", "a") && Events.may_challenge("same", "e")
+    }
+}

@@ -1,0 +1,620 @@
+/// The client's second transport: it starts a server program, and exchanges one JSON-RPC message per
+/// line over its standard input and output.
+///
+/// There is no reader thread. Whichever waiting request comes first leads: it writes what everyone
+/// wants sent, reads what arrives, and puts each message in the box of the request it belongs to. When
+/// it leaves, it wakes another to lead. So a request is always written and read by one thread at a time,
+/// lines never mix, and reading goes on while the server's input is full.
+///
+/// Which request a notification belongs to:
+/// - A subscription's carry `io.modelcontextprotocol/subscriptionId`, and progress carries `progressToken`.
+///   If that request is over, they are dropped.
+/// - Log messages carry nothing. The specification ties them to a request that asked for them, and
+///   never to a subscription, so the oldest other request gets each one, once.
+namespace mcp.client
+
+/// A server to run on this machine.
+pub struct Program {
+    /// The program and its arguments. No shell reads them. Without a slash, the program is looked up
+    /// in `PATH`.
+    pub argv: Vec<str>,
+    /// Where it runs. Empty is this program's own directory.
+    pub dir: str = "",
+    /// More environment variables. Of its own, this program passes on only `HOME`, `LANG`, `LC_ALL`,
+    /// `LOGNAME`, `PATH`, `SHELL`, `TERM`, `TMPDIR` and `USER`, so that secrets do not leak to servers.
+    pub env: Vec<(str, str)> = [],
+    /// Names of further variables to pass on.
+    pub inherit: Vec<str> = [],
+    /// Lets its standard error through to ours. Otherwise it is thrown away.
+    pub show_errors: bool = true,
+    /// How long it gets to exit once its input is closed, and again after `SIGTERM`. Then it is killed.
+    pub grace_ms: u64 = 2_000,
+}
+
+priv const INHERITED: [str; 9] = ["HOME", "LANG", "LC_ALL", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "USER"]
+
+/// What a client of a local server provides for `http.Client`, `Browser` and `Vault`: nothing.
+pub bundle Offline = { NoHttp, Browser.None, Vault.Forget }
+
+/// Refuses every request.
+pub layer NoHttp: http.Client {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { fail no_http(req.url) }
+    fn read_body(mut _handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { fail no_http("") }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { let _ = http.BodyHandle.unpack(http.next_client_issuer(), move handle) }
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { refuse_all(reqs) }
+}
+
+priv fn no_http(url: str) -> http.ClientError {
+    .Request { method: .Get, url: url.clone(), kind: .Connect { detail: "this program only talks to local servers" } }
+}
+
+priv fn refuse_all(reqs: [http.ClientRequest]) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+    let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+    for r in reqs { out.push(.Err(no_http(r.url))) }
+    out
+}
+
+/// Starts `program` and returns a client for it. `config.url` and `config.sign_in` do not count.
+///
+/// The program runs until `close`. If it ends before, requests fail until `restart`.
+pub fn Client.start(move config: Config, program: Program) -> Client needs { std.sys.Process, std.sys.Env } fails { Failure } {
+    if program.argv.is_empty() { fail .Invalid("there is no program to start") }
+    let cmd = std.sys.command(program.argv[0])
+    for a in program.argv[1..] { cmd.args.push(a.clone()) }
+    cmd.cwd = program.dir.clone()
+    cmd.stderr = if program.show_errors { .Inherit } else { .Null }
+    cmd.env = .Some(environment(program))
+    let child = spawn(cmd)?
+    let c = Client.new(move config)
+    c.local = true
+    c.pipe.io.with { mut io =>
+        io.command = cmd.clone()
+        io.grace_ms = program.grace_ms
+        io.child.push_linear(move child)
+    }
+    c
+}
+
+/// Starts the program again if it has ended or stopped making sense. Requests that were running have
+/// failed by then, and it is up to you to repeat them: the server may have acted on them. A program that
+/// is well is left alone.
+pub fn Client.restart(c: Client) needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    if !c.local { fail .Invalid("only a local server can be restarted") }
+    while !c.pipe.table.with({ mut t => t.lead() }) {
+        // Whoever leads would have noticed.
+        if c.pipe.table.with({ mut t => t.broken is .None }) { return }
+        std.time.sleep(std.time.millis(1))
+    }
+    let done = try c.pipe.revive()
+    c.pipe.resign()
+    done?
+}
+
+priv fn spawn(cmd: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { Failure } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = cmd.stderr.clone()
+    std.sys.spawn_io(cmd, options) catch { std.sys.IoError { kind, .. } => fail .Network("could not start ${cmd.program}: ${kind.message()}") }
+}
+
+priv fn environment(p: Program) -> Vec<str> needs { std.sys.Env } {
+    let names: Vec<str> = []
+    for n in INHERITED { names.push(n.clone()) }
+    for n in p.inherit { if !names.contains(n) { names.push(n.clone()) } }
+    let out: Vec<str> = []
+    for n in names {
+        if p.env.any(|e| e.0 == n) { continue }
+        if std.sys.Env.var(n) is .Some(v) { out.push("$n=$v") }
+    }
+    for e in p.env { out.push("${e.0}=${e.1}") }
+    out
+}
+
+/// What a request finds in its box.
+priv enum Mail {
+    Note { method: str, params: std.json.Value },
+    Answer(Reply),
+    Over(Failure),
+}
+
+/// A request that somebody is waiting for.
+priv linear struct Slot {
+    id: str,
+    /// Wakes the thread that waits.
+    bell: std.sync.Sink<bool>,
+    waiting: bool,
+    box: Vec<Mail>,
+    /// The bytes that the notifications in `box` came in.
+    held: u64,
+    /// The server still owes an answer.
+    open: bool,
+    /// Its box ran over.
+    full: bool,
+    feed: bool,
+}
+
+priv struct Line { id: str, text: str }
+
+priv struct Table {
+    slots: Vec<Slot>,
+    /// Lines nobody has begun to write.
+    outbox: Vec<Line>,
+    /// Somebody leads.
+    led: bool,
+    /// Why the server is of no more use.
+    broken: Option<Failure>,
+}
+
+/// Only the leader touches this.
+priv struct Io {
+    command: std.sys.Command,
+    grace_ms: u64,
+    /// The program, if there is one.
+    child: Vec<std.sys.IoChild>,
+    buf: std.bytes.Bytes,
+    /// How much of `buf` has no line break in it.
+    scanned: u64,
+    /// The line being written, and how much of it is. Bytes, because a pipe can fill up in the middle of a character.
+    line: Vec<u8>,
+    sent: u64,
+    /// How often in a row nothing happened.
+    idle: u64,
+}
+
+priv struct Pipe { table: std.sync.Mutex<Table>, io: std.sync.Mutex<Io> }
+
+priv fn pipe_new() -> Pipe {
+    Pipe {
+        table: std.sync.Mutex.new(Table { slots: Vec.new_linear<Slot>(), outbox: [], led: false, broken: .None }),
+        io: std.sync.Mutex.new(Io {
+            command: std.sys.command(""), grace_ms: 0, child: Vec.new_linear<std.sys.IoChild>(), buf: std.bytes.Bytes.new(), scanned: 0, line: [], sent: 0, idle: 0,
+        }),
+    }
+}
+
+priv fn pipe_close(move p: Pipe) needs { std.sys.Process } {
+    let Pipe { table, io } = move p
+    let Table { slots, .. } = std.sync.Mutex.into_inner(move table)
+    for s in move slots { Slot.close(move s) }
+    let Io { child, grace_ms, .. } = std.sync.Mutex.into_inner(move io)
+    for k in move child { stop(move k, grace_ms) }
+}
+
+priv fn Slot.close(move s: Slot) {
+    let Slot { bell, .. } = move s
+    std.sync.Sink.release(move bell)
+}
+
+/// Ends the program the way the specification says, and whatever it left running in its process group.
+priv fn stop(move child: std.sys.IoChild, grace_ms: u64) needs { std.sys.Process } {
+    let k = move child
+    k.close_stdin()
+    if !ends_within(mut k, grace_ms) {
+        let pid = k.pid()
+        if pid != 0 { let _ = try std.sys.Process.kill(pid.to_u64(), SIGTERM) }
+        let _ = ends_within(mut k, grace_ms)
+    }
+    std.sys.IoChild.abort(move k)
+}
+
+priv const SIGTERM: i32 = 15
+
+/// Throws away what it still says, so that a full pipe does not keep it from leaving.
+priv fn ends_within(mut k: std.sys.IoChild, ms: u64) -> bool {
+    let rest = std.bytes.Bytes.new()
+    let never = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move never)
+    for _i in 0..ms / 20 + 1 {
+        // In a cancelled task `wait_within` returns at once, and the program would get no time at all.
+        if std.tasks.scope_cancelled() { let _ = never.recv_timeout(20 * MS) }
+        match (try k.wait_within(20 * MS)) {
+            .Ok(.Some(_)) => return true,
+            .Ok(.None) => (),
+            .Err(_) => return false,
+        }
+        let _ = try k.read_stdout_within(mut rest, 0)
+        rest.clear()
+    }
+    false
+}
+
+priv const MS: u64 = 1_000_000
+
+/// Milliseconds from settings as nanoseconds, kept small enough to add to a clock.
+priv fn span(ms: u64) -> u64 { std.num.min(ms, 1_000_000_000_000) * MS }
+
+/// The earlier of two times, where `0` is never.
+priv fn sooner(a: u64, b: u64) -> u64 { if a == 0 || (b != 0 && b < a) { b } else { a } }
+
+/// `Client.post`, for a local server.
+priv fn post_local(c: Client, method: str, params: str, patience: Patience, each: |str, str, std.json.Value| -> bool) -> Reply
+    needs { App, std.sys.Clock }
+    fails { Failure }
+{
+    let id = "${c.next_id.fetch_add(1, .Relaxed)}"
+    let text: str = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":${with_meta(c, id, method, params)}}"
+    // JSON strings have no line breaks in them, so outside them a space means the same.
+    if text.contains("\n") || text.contains("\r") { text = text.replace("\n", " ").replace("\r", " ") }
+    text.push("\n")
+    let bell = std.sync.Channel.new<bool>(1)
+    let refused = c.pipe.table.with { mut t => pipe_enter(mut t, id, text, method == "subscriptions/listen" || method == "events/stream", bell.sink()) }
+    if refused is .Some(why) {
+        std.sync.Channel.release(move bell)
+        fail why
+    }
+    let got = try c.converse(id, method, bell, patience, each)
+    c.pipe.leave(id, c.config.max_message, if got is .Err(_) { "The client gave up waiting" } else { "The client has what it needs" })
+    std.sync.Channel.release(move bell)
+    match move got {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn Client.converse(c: Client, id: str, method: str, bell: std.sync.Channel<bool>, patience: Patience, each: |str, str, std.json.Value| -> bool) -> Reply
+    needs { std.sys.Clock }
+    fails { Failure }
+{
+    let now = std.sys.Clock.now()
+    // The first message may have its own limit.
+    let quiet = if patience.first_ms > 0 { patience.first_ms } else { patience.quiet_ms }
+    let end: u64 = if patience.total_ms == 0 { 0 } else { now + span(patience.total_ms) }
+    let silent: u64 = if quiet == 0 { 0 } else { now + span(quiet) }
+    let listens = method == "subscriptions/listen"
+    let agreed = false
+    loop {
+        let mails = c.pipe.next(id, bell, c.config.max_message, sooner(silent, end))
+        if mails.is_empty() {
+            if std.tasks.scope_cancelled() { fail .Network("the request was cancelled") }
+            if end != 0 && std.sys.Clock.now() >= end { fail .Network("the server took longer than ${patience.total_ms} ms for $method") }
+            fail .Network("the server said nothing about $method for $quiet ms")
+        }
+        for m in move mails {
+            match move m {
+                .Answer(r) => return r,
+                .Over(why) => fail why,
+                .Note { method: name, params } => {
+                    agreed = agreed || name == "notifications/subscriptions/acknowledged"
+                    if !each(id, name, params) { return .Stopped }
+                }
+            }
+        }
+        // Until it is acknowledged, other messages buy a subscription no more time.
+        if listens && !agreed { continue }
+        // Once it runs, it is quiet when nothing changes. If the server is gone, the pipe says so.
+        quiet = patience.quiet_ms
+        silent = if quiet == 0 || listens { 0 } else { std.sys.Clock.now() + span(quiet) }
+    }
+}
+
+/// What a request should do next.
+priv enum Turn { Take(Vec<Mail>), Lead, Sleep, Leave }
+
+/// Waits for something in the box of request `id`, and leads meanwhile if nobody does. Empty when the
+/// clock reaches `until`, or the calling task is cancelled.
+priv fn Pipe.next(p: Pipe, id: str, bell: std.sync.Channel<bool>, most: u64, until: u64) -> Vec<Mail> needs { std.sys.Clock } {
+    loop {
+        let now = std.sys.Clock.now()
+        let late = std.tasks.scope_cancelled() || (until != 0 && now >= until)
+        match move p.table.with({ mut t => pipe_turn(mut t, id, late) }) {
+            .Take(mails) => return mails,
+            .Leave => return [],
+            .Sleep => {
+                // Wakes now and then because a cancelled task gets no bell.
+                let nap = if until == 0 { NAP } else { std.num.min(until - now, NAP) }
+                let _ = bell.recv_timeout(nap)
+            }
+            .Lead => {
+                p.lead(id, most, until)
+                p.resign()
+            }
+        }
+    }
+}
+
+priv const NAP: u64 = 250_000_000
+
+/// Moves bytes until something arrives for request `id`.
+priv fn Pipe.lead(p: Pipe, id: str, most: u64, until: u64) needs { std.sys.Clock } {
+    loop {
+        if !p.step(most) || p.table.with({ mut t => t.has_mail(id) }) || std.tasks.scope_cancelled() { return }
+        if until != 0 && std.sys.Clock.now() >= until { return }
+    }
+}
+
+priv fn Pipe.resign(p: Pipe) {
+    p.table.with { mut t =>
+        t.led = false
+        t.wake_one()
+    }
+}
+
+/// Takes the request out, and tells the server if it is still busy with it.
+priv fn Pipe.leave(p: Pipe, id: str, most: u64, why: str) {
+    let flush = p.table.with { mut t => pipe_drop(mut t, id, why) }
+    if !flush { return }
+    // Nobody else is there to send it. A server that does not read does not hold us up for long.
+    for _i in 0..100 {
+        if !p.step(most) { break }
+        if p.io.with({ mut io => io.sent == io.line.len() }) && p.table.with({ mut t => t.outbox.is_empty() }) { break }
+    }
+    p.resign()
+}
+
+/// Replaces a program that is gone. The caller leads.
+priv fn Pipe.revive(p: Pipe) needs { std.sys.Process } fails { Failure } {
+    let gone = p.io.with { mut io => if io.child.len_linear() == 0 { true } else { (try io.child[0].try_wait()).ok() is .Some(.Some(_)) } }
+    if !gone && p.table.with({ mut t => t.broken is .None }) { return }
+    p.table.with { mut t => t.fail_all(.Network("the server was restarted")) }
+    p.io.with_try { mut io =>
+        if move io.child.try_remove(0) is .Some(old) { stop(move old, io.grace_ms) }
+        io.buf.clear()
+        io.scanned = 0
+        io.line = []
+        io.sent = 0
+        io.idle = 0
+        io.child.push_linear(spawn(io.command)?)
+    }
+    p.table.with { mut t => t.broken = .None }
+}
+
+/// Writes what can be written, and waits a moment for something to read. False if the server is of no
+/// more use. The caller leads.
+priv fn Pipe.step(p: Pipe, most: u64) -> bool {
+    if p.table.with({ mut t => t.broken is .Some(_) }) { return false }
+    let .Some(why) = p.io.with({ mut io => io.step(p.table, most) }) else { return true }
+    p.table.with { mut t => t.fail_all(why) }
+    false
+}
+
+/// The waits are short because nothing can interrupt one when another request has something to send.
+/// While nothing happens they get longer.
+priv const EAGER_WAITS: u64 = 200
+
+priv fn Io.step(mut io: Io, table: std.sync.Mutex<Table>, most: u64) -> Option<Failure> {
+    if io.child.len_linear() == 0 { return .Some(.Network("the server is not running")) }
+    loop {
+        if io.sent == io.line.len() {
+            let .Some(next) = table.with({ mut t => pipe_next_line(mut t) }) else { break }
+            io.line = std.bytes.of_str(next.text)
+            io.sent = 0
+        }
+        match (try io.child[0].write_some(io.line[io.sent..])) {
+            .Ok(n) => {
+                io.sent += n
+                io.idle = 0
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock { break }
+                return .Some(io.last_words(table, most))
+            }
+        }
+    }
+    let wait = if io.sent < io.line.len() || io.idle < EAGER_WAITS { MS } else { 5 * MS }
+    match (try io.child[0].read_stdout_within(mut io.buf, wait)) {
+        .Ok(n) => {
+            if n == 0 { return .Some(io.ending("closed its output")) }
+            io.idle = 0
+            io.take_lines(table, most)
+        }
+        .Err(e) => {
+            // `EINTR` is a cancelled task, which is no fault of the server's.
+            if e.kind is .TimedOut || e.kind is .Other { code: 4 } {
+                io.idle += 1
+                return .None
+            }
+            .Some(.Network("cannot read from the server: ${e.kind.message()}"))
+        }
+    }
+}
+
+/// The server takes no more input. It may have answered before that.
+priv fn Io.last_words(mut io: Io, table: std.sync.Mutex<Table>, most: u64) -> Failure {
+    for _i in 0..1_000 {
+        let n = io.child[0].read_stdout_within(mut io.buf, 100 * MS) catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+        if io.take_lines(table, most) is .Some(why) { return why }
+    }
+    io.ending("closed its input")
+}
+
+/// Why the server is gone. `did` is what it did, in case it is still there.
+priv fn Io.ending(mut io: Io, did: str) -> Failure {
+    let how = (try io.child[0].wait_within(500 * MS)).ok() ?? .None
+    .Network(match how {
+        .Some(.Code { code }) => "the server program ended with exit code $code",
+        .Some(.Signal { number }) => "the server program was ended by signal $number",
+        .Some(.Unknown) => "the server program ended",
+        .None => "the server $did",
+    })
+}
+
+/// Hands on every whole line in the buffer.
+priv fn Io.take_lines(mut io: Io, table: std.sync.Mutex<Table>, most: u64) -> Option<Failure> {
+    let from: u64 = 0
+    loop {
+        let nl = std.bytes.find_byte(io.buf, std.num.max(from, io.scanned), io.buf.len(), '\n')
+        if nl - from > most { return .Some(.Protocol("a message is too large")) }
+        if nl == io.buf.len() { break }
+        let line = io.buf.view_of()[from..nl]
+        from = nl + 1
+        if std.bytes.trim_ascii(line).is_empty() { continue }
+        let v = std.json.Value.parse_bytes(line) catch { std.json.Bad { .. } => return .Some(not_a_message()) }
+        if !v.is_object() { return .Some(not_a_message()) }
+        table.with { mut t => pipe_route(mut t, v, line.len(), most) }
+    }
+    io.buf.consume(from)
+    io.scanned = io.buf.len()
+    .None
+}
+
+/// Does not repeat the line, which could hold anything.
+priv fn not_a_message() -> Failure { .Protocol("it wrote something other than JSON-RPC messages to its standard output") }
+
+/// Takes in a request and the line that asks it, unless the server is gone.
+priv fn pipe_enter(mut t: Table, id: str, text: str, feed: bool, move bell: std.sync.Sink<bool>) -> Option<Failure> {
+    if t.broken is .Some(why) {
+        std.sync.Sink.release(move bell)
+        return .Some(why.clone())
+    }
+    t.slots.push_linear(Slot { id: id.clone(), bell: move bell, waiting: false, box: [], held: 0, open: true, full: false, feed })
+    t.outbox.push(Line { id: id.clone(), text: text.clone() })
+    .None
+}
+
+priv fn pipe_next_line(mut t: Table) -> Option<Line> { t.outbox.try_remove(0) }
+
+/// Becomes the leader if there is none.
+priv fn Table.lead(mut t: Table) -> bool {
+    if t.led { return false }
+    t.led = true
+    true
+}
+
+priv fn pipe_turn(mut t: Table, id: str, late: bool) -> Turn {
+    let .Some(i) = t.find(id) else { return .Leave }
+    t.slots[i].waiting = false
+    if !t.slots[i].box.is_empty() {
+        // This thread is about to be busy with them.
+        if !t.led { t.wake_one() }
+        t.slots[i].held = 0
+        return .Take(std.mem.replace(mut t.slots[i].box, []))
+    }
+    if late { return .Leave }
+    if t.lead() { return .Lead }
+    t.slots[i].waiting = true
+    .Sleep
+}
+
+priv fn Table.find(t: Table, id: str) -> Option<u64> {
+    for i in 0..t.slots.len_linear() { if t.slots[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The request `id`, as long as the server owes it an answer.
+priv fn Table.find_open(t: Table, id: str) -> Option<u64> {
+    let .Some(i) = t.find(id) else { return .None }
+    if t.slots[i].open { .Some(i) } else { .None }
+}
+
+priv fn Table.has_mail(t: Table, id: str) -> bool {
+    if t.find(id) is .Some(i) { !t.slots[i].box.is_empty() } else { true }
+}
+
+/// Wakes one waiting request, so that it can lead.
+priv fn Table.wake_one(mut t: Table) {
+    for i in 0..t.slots.len_linear() {
+        if t.slots[i].waiting {
+            t.ring(i)
+            return
+        }
+    }
+}
+
+priv fn Table.ring(mut t: Table, i: u64) {
+    if !t.slots[i].waiting { return }
+    t.slots[i].waiting = false
+    let _ = t.slots[i].bell.try_send(true)
+}
+
+priv fn Table.put(mut t: Table, i: u64, move m: Mail) {
+    t.slots[i].box.push(move m)
+    t.ring(i)
+}
+
+/// Fails every request, and those to come.
+priv fn Table.fail_all(mut t: Table, why: Failure) {
+    t.broken = .Some(why.clone())
+    t.outbox.clear()
+    for i in 0..t.slots.len_linear() {
+        if t.slots[i].open {
+            t.slots[i].open = false
+            t.put(i, .Over(why.clone()))
+        }
+    }
+}
+
+/// Forgets request `id`. True if the caller now leads, and has to send the cancellation itself.
+priv fn pipe_drop(mut t: Table, id: str, why: str) -> bool {
+    let .Some(i) = t.find(id) else { return false }
+    if t.slots[i].open {
+        let unsent = t.outbox.len()
+        for k in 0..t.outbox.len() { if t.outbox[k].id == id { unsent = k } }
+        if unsent < t.outbox.len() {
+            // The server never heard of it, and must not hear of its end either.
+            let _ = t.outbox.try_remove(unsent)
+        } else {
+            t.outbox.push(Line { id: "", text: "${mcp.encode_notification("notifications/cancelled", "{\"requestId\":$id,\"reason\":\"$why\"}")}\n" })
+        }
+    }
+    if move t.slots.try_remove(i) is .Some(s) { Slot.close(move s) }
+    if t.led { return false }
+    let others = false
+    for k in 0..t.slots.len_linear() { if t.slots[k].waiting { others = true } }
+    if others || t.outbox.is_empty() {
+        t.wake_one()
+        return false
+    }
+    t.lead()
+}
+
+/// Puts a message where it belongs. What belongs nowhere is dropped: late answers, notifications for
+/// requests that are over, and requests, which a server may not send.
+priv fn pipe_route(mut t: Table, v: std.json.Value, size: u64, most: u64) {
+    let .Some(method) = mcp.text_field(v, "method") else {
+        t.route_answer(v)
+        return
+    }
+    if v.get_view("id") is .Some(_) { return }
+    let params: std.json.Value = if v.get_view("params") is .Some(p) { p.to_owned() } else { .Null }
+    if method == "notifications/cancelled" {
+        // The only thing a server may cancel is a subscription.
+        if t.named(params.get_view("requestId")) is .Some(i) {
+            if t.slots[i].feed {
+                t.slots[i].open = false
+                // Over HTTP the stream would end with a result, so here it does too.
+                t.put(i, .Answer(.Result(std.json.Value.parse("{}") ?? .Null)))
+            }
+        }
+        return
+    }
+    let .Some(i) = t.target(params) else { return }
+    if t.slots[i].full { return }
+    if t.slots[i].held + size > most && !t.slots[i].box.is_empty() {
+        t.slots[i].full = true
+        t.put(i, .Over(.Protocol("it sends notifications faster than this program takes them")))
+        return
+    }
+    t.slots[i].held += size
+    t.put(i, .Note { method, params })
+}
+
+/// The running request that a member of a message names.
+priv fn Table.named(t: Table, id: Option<view std.json.Value>) -> Option<u64> {
+    if id is .Some(v) { t.find_open(v.encode()) } else { .None }
+}
+
+priv fn Table.target(t: Table, params: std.json.Value) -> Option<u64> {
+    if params.get_view("_meta") is .Some(m) {
+        if m.get_view("io.modelcontextprotocol/subscriptionId") is .Some(id) { return t.named(.Some(id)) }
+    }
+    if params.get_view("progressToken") is .Some(id) { return t.named(.Some(id)) }
+    for i in 0..t.slots.len_linear() { if t.slots[i].open && !t.slots[i].feed { return .Some(i) } }
+    .None
+}
+
+priv fn Table.route_answer(mut t: Table, v: std.json.Value) {
+    let named = if v.get_view("id") is .Some(id) { !id.is_null() } else { false }
+    if !named {
+        // The server could not read a message. With one request running, it is clear which.
+        if t.slots.len_linear() == 1 && t.slots[0].open {
+            if v.get_view("error") is .Some(e) {
+                t.slots[0].open = false
+                t.put(0, .Answer(.Error(mcp.read_error(e))))
+            }
+        }
+        return
+    }
+    let .Some(i) = t.named(v.get_view("id")) else { return }
+    t.slots[i].open = false
+    if reply_in(v, t.slots[i].id) is .Some(r) { t.put(i, .Answer(r)) } else { t.put(i, .Over(.Protocol("an answer has neither a result nor an error"))) }
+}

@@ -1,0 +1,18 @@
+/// For the property tests in `tests/tear`: the events in a stream that arrives in the given pieces.
+namespace mcp.client
+
+pub fn probe_events(v: std.json.Value) -> str {
+    let e = Events {}
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_array("events") { mut a =>
+            if v.get_view("chunks") is .Some(chunks) {
+                for i in 0..chunks.len() {
+                    let piece: Vec<u8> = std.enc.base64_decode_vec(if chunks.at_view(i) is .Some(c) { c.as_str() ?? "" } else { "" }, std.enc.Base64.Standard) ?? []
+                    for event in feed_events(mut e, piece) { a.str(std.enc.base64_str(event, std.enc.Base64.Standard)) }
+                }
+            }
+        }
+    }
+    w.finish()
+}

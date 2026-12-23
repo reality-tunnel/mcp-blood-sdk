@@ -1,0 +1,1275 @@
+/// The Streamable HTTP transport.
+///
+/// A request is answered with plain JSON when the handler finishes without sending anything first,
+/// and with an SSE stream otherwise.
+namespace mcp.http
+
+pub struct Config {
+    pub address: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST,
+    /// `0` picks a free port.
+    pub port: u16 = 3000,
+    pub path: str = "/mcp",
+    /// `Host` values to accept, without ports. Empty accepts only this machine's own names, which
+    /// stops DNS rebinding; list your public names when serving others.
+    pub allowed_hosts: Vec<str> = [],
+    /// `Origin` values to accept, such as `https://app.example`. Empty accepts only local pages.
+    /// Requests without an `Origin` do not come from a web page and are always let through.
+    pub allowed_origins: Vec<str> = [],
+    /// Beyond this many, new connections get `503`. The operating system's limit on open files
+    /// applies too.
+    pub max_connections: u64 = 10_000,
+    /// Handlers that may run at once. Each needs a thread, and the rest wait in line. `0` uses as
+    /// many as Blood allows a process: about 210, or more on machines with over 16 cores. A handler
+    /// that has returned `Wait` is not running.
+    pub max_requests: u64 = 0,
+    pub max_body: u64 = 4_194_304,
+    /// How long a connection may sit between requests, and how long one may take to arrive.
+    pub idle_ms: u64 = 60_000,
+    pub write_ms: u64 = 30_000,
+    /// How often a quiet stream sends a comment, so that proxies keep it open.
+    pub keep_alive_ms: u64 = 15_000,
+    pub options: mcp.Options = mcp.Options {},
+}
+
+/// Why a request was turned away before it reached the protocol.
+pub struct Denied {
+    /// `401` or `403`.
+    pub status: u16,
+    /// The `WWW-Authenticate` value.
+    pub challenge: str = "",
+}
+
+/// Decides who may call. Provide your own layer to require credentials.
+pub shareable service Auth default Auth.Open {
+    /// Returns who is calling, given the `Authorization` header.
+    fn check(authorization: Option<str>) -> str fails { Denied };
+    /// The raw JSON served at `/.well-known/oauth-protected-resource`. Empty serves nothing.
+    fn resource_metadata() -> str { "" }
+}
+
+/// Lets everyone in.
+pub layer Auth.Open: Auth {
+    fn check(_authorization: Option<str>) -> str { "" }
+}
+
+/// Tells a running server to stop. Release every copy.
+pub struct Stop { priv flag: std.sync.Shared<std.sync.Atomic<bool>> }
+
+pub fn Stop.new() -> Stop { Stop { flag: std.sync.Shared.new_atomic<bool>(false) } }
+pub fn Stop.share(s: Stop) -> Stop { Stop { flag: std.sync.Shared.share(s.flag) } }
+pub fn Stop.request(s: Stop) { std.sync.Shared.with(s.flag, { f => f.store(true, .Release) }) }
+pub fn Stop.requested(s: Stop) -> bool { std.sync.Shared.with(s.flag, { f => f.load(.Acquire) }) }
+pub fn Stop.release(move s: Stop) {
+    let Stop { flag } = move s
+    std.sync.Shared.release_atomic(move flag)
+}
+
+priv const SLICE_NS: u64 = 100_000_000
+priv const MS: u64 = 1_000_000
+priv const READ_CHUNK: u64 = 65_536
+priv const MAX_HEAD: u64 = 32_768
+priv const QUEUE: u64 = 256
+
+/// A bound server that is not serving yet. Consume it with `run` or `close`.
+pub linear struct Server {
+    priv listener: std.os.Fd,
+    priv config: Config,
+    priv port: u16,
+}
+
+pub fn Server.bind(move config: Config) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let at = std.sys.SocketAddr.v4(config.address, config.port)
+    let listener = std.sys.Net.listen(at, std.sys.ListenOptions {})?
+    let port = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        std.sys.Net.local_port(listener)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+    Server { listener: move listener, config: move config, port }
+}
+
+pub fn Server.port(s: Server) -> u16 { s.port }
+
+pub fn Server.close(move s: Server) needs { std.sys.Net } {
+    let Server { listener, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Serves until SIGINT or SIGTERM.
+pub fn serve(move config: Config)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let server = Server.bind(move config)?
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        e => {
+            Server.close(move server)
+            fail e
+        }
+    }
+    let ended = provide { Interrupt.Signals(signals) } { try serve_until(move server, Stop.new()) }
+    let _ = try std.sys.Signals.close(move signals)
+    match ended {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+/// Another reason to stop, looked at by the thread that accepts connections.
+priv service Interrupt {
+    fn raised() -> bool;
+}
+
+priv layer Interrupt.Never: Interrupt {
+    fn raised() -> bool { false }
+}
+
+priv layer Interrupt.Signals(signals: view std.sys.SignalWatcher): Interrupt needs { std.sys.Signals } {
+    fn raised() -> bool { (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) }
+}
+
+/// Serves until `stop` is requested, then ends open streams and waits for running requests.
+pub fn Server.run(move s: Server, move stop: Stop)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    provide { Interrupt.Never } { serve_until(move s, move stop)? }
+}
+
+// How it fits together. A handler blocks its thread, and a process can only have a few hundred, so
+// threads go to requests that are running and to nothing else:
+//
+//   main     accepts connections, and starts workers while requests are queueing
+//   workers  read a request, run its handler, write the answer
+//   keeper   holds every connection that is waiting for something: idle ones, half-received
+//            requests, open streams, and calls whose handler has returned `Wait`. It also looks
+//            after requests that take a while, sending what they emit and noticing clients that
+//            leave.
+//
+// `mcp.background` runs beside these, and does what the calls are waiting for.
+
+/// What the threads share.
+priv struct Shop {
+    /// Connections that may have a request to read.
+    ready: std.sync.Channel<Conn>,
+    /// Connections and streams for the keeper.
+    kept: std.sync.Channel<Kept>,
+    running: std.sync.Mutex<Vec<Running>>,
+    open: std.sync.Atomic<u64>,
+    idle_workers: std.sync.Atomic<u64>,
+    workers: std.sync.Atomic<u64>,
+    /// Connections that workers have picked up so far.
+    taken: std.sync.Atomic<u64>,
+    /// Workers that should end, and those that have.
+    surplus: std.sync.Atomic<u64>,
+    left: std.sync.Channel<u64>,
+    /// Wakes the main thread when a connection queues and no worker is free. `rung` until it looks.
+    bell: std.sync.Mutex<Option<std.sys.Waker>>,
+    rung: std.sync.Atomic<bool>,
+    next_key: std.sync.Atomic<u64>,
+    closing: std.sync.Atomic<bool>,
+    /// Wakes the keeper.
+    nudge: std.sync.Mutex<Option<std.sys.Waker>>,
+    parking: mcp.Parking,
+}
+
+priv linear enum Kept { Waiting(Conn), Streaming(Stream) }
+
+priv fn new_shop() -> Shop {
+    Shop {
+        ready: std.sync.Channel.unbounded<Conn>(),
+        kept: std.sync.Channel.unbounded<Kept>(),
+        running: std.sync.Mutex.new(Vec.new_linear<Running>()),
+        open: std.sync.Atomic.new<u64>(0),
+        idle_workers: std.sync.Atomic.new<u64>(0),
+        workers: std.sync.Atomic.new<u64>(0),
+        taken: std.sync.Atomic.new<u64>(0),
+        surplus: std.sync.Atomic.new<u64>(0),
+        left: std.sync.Channel.unbounded<u64>(),
+        bell: std.sync.Mutex.new(Option<std.sys.Waker>.None),
+        rung: std.sync.Atomic.new(false),
+        next_key: std.sync.Atomic.new<u64>(1),
+        closing: std.sync.Atomic.new(false),
+        nudge: std.sync.Mutex.new(Option<std.sys.Waker>.None),
+        parking: mcp.Parking.new(),
+    }
+}
+
+priv fn close_shop(move s: Shop) needs { mcp.Hub, mcp.Events, std.sys.Net } {
+    let Shop { ready, kept, running, open, nudge, bell, left, parking, .. } = move s
+    std.sync.Channel.release(move left)
+    if move std.sync.Mutex.into_inner(move bell) is .Some(w) { w.release() }
+    if move std.sync.Mutex.into_inner(move nudge) is .Some(w) { w.release() }
+    for c in move std.sync.Channel.into_vec(move ready) { close_conn(move c, open) }
+    for k in move std.sync.Channel.into_vec(move kept) { close_kept(move k, open, parking) }
+    for r in move std.sync.Mutex.into_inner(move running) { close_running(move r) }
+    mcp.Parking.close(move parking)
+}
+
+/// Threads for requests: what the process has, less what the SDK itself needs.
+priv fn worker_limit(config: Config) -> u64 needs { std.tasks.Tasks } {
+    let own = config.options.task_workers + config.options.webhook_workers + config.options.wait_workers + 9
+    let limit = std.tasks.Tasks.carrier_limit()
+    let room = if limit > own + 4 { limit - own } else { 4 }
+    if config.max_requests == 0 { room } else { std.num.min(config.max_requests, room) }
+}
+
+priv fn serve_until(move s: Server, move stop: Stop)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Interrupt }
+    fails { std.sys.IoError }
+{
+    let Server { listener, config, .. } = move s
+    defer std.sys.Net.close_quiet(move listener)
+    defer Stop.release(move stop)
+    config.options = mcp.Options.ready(move config.options) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "random"),
+    }
+    let poll = std.sys.Poll.open()?
+    defer close_poll(mut poll)
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let bell = poll.waker(std.sys.Token { raw: 1 })?
+    let ready: Vec<std.sys.PollEvent> = []
+    let shop = new_shop()
+    set_waker(shop.bell, move bell)
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let most = worker_limit(config)
+    let hatch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new<std.sys.Waker>(1)
+    let started = scope {
+        let helpers = fork { mcp.background(config.options, shop.parking, over) }
+        let keeper = fork { keep(shop, config, hatch) }
+        let workers = Vec.new_linear<Worker>()
+        let next_id: u64 = 0
+        let staff = Staff { looked_ns: std.sys.Clock.now() }
+        // The keeper sends this once it is ready, or closes the channel if it cannot start.
+        let nudge = (try hatch.recv()).ok()
+        while nudge is .Some(_) && !stop.requested() && !Interrupt.raised() {
+            // While requests queue it looks more often, to see how fast the queue moves.
+            let n = std.sys.Poll.wait(mut poll, mut ready, .Some(if staff.queued { MS } else { SLICE_NS })) ?? 0
+            let calls = ready.any({ e => e.token.raw == 0 })
+            let accepted = false
+            while (try std.sys.Net.accept_nonblocking(listener)).ok() is .Some(fd) {
+                accepted = true
+                if shop.open.fetch_add(1, .AcqRel) >= config.max_connections {
+                    let _ = shop.open.fetch_sub(1, .AcqRel)
+                    let _ = try std.sys.Net.send(fd, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n")
+                    std.sys.Net.close_quiet(move fd)
+                } else {
+                    let _ = try std.sys.Net.set_nonblocking(fd, true)
+                    offer(shop, new_conn(move fd, std.sys.Clock.now()))
+                }
+            }
+            shop.rung.store(false, .Release)
+            while shop.left.try_recv() is .Ok(id) {
+                for i in 0..workers.len_linear() {
+                    if workers[i].id == id {
+                        if move (try workers.swap_remove(i)).ok() is .Some(w) { join_worker(move w) }
+                        break
+                    }
+                }
+            }
+            for _i in 0..staff.wanted(shop, most, std.sys.Clock.now()) {
+                let _ = shop.workers.fetch_add(1, .AcqRel)
+                let id = next_id
+                next_id += 1
+                workers.push_linear(Worker { id, task: fork { work(shop, config, id, stop.share()) } })
+            }
+            // Out of descriptors: the listener stays ready, so waiting on it would spin.
+            if n > 0 && calls && !accepted { let _ = try std.tasks.sleep(std.time.millis(20)) }
+        }
+        stop.request()
+        mcp.TaskStore.cancel_all()
+        mcp.Hub.close_all()
+        mcp.Events.close_all()
+        shop.ready.close()
+        see_off(shop, config.options.drain_ms)
+        for w in move workers { join_worker(move w) }
+        shop.parking.drain(config.options.drain_ms)
+        over.store(true, .Release)
+        helpers.join_ok()
+        shop.closing.store(true, .Release)
+        keeper.join_ok()
+        let fine = nudge is .Some(_)
+        if move nudge is .Some(w) { w.release() }
+        fine
+    }
+    std.sync.Channel.close_drain(move hatch) { move w => std.sys.Waker.release(move w) }
+    close_shop(move shop)
+    if !started { fail std.sys.io(.Invalid, "could not start the connection keeper") }
+}
+
+/// Waits for handlers to finish. Those still running after `ms` are told that they are cancelled.
+priv fn see_off(shop: Shop, ms: u64) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + std.num.min(ms, 86_400_000) * MS
+    while shop.workers.load(.Acquire) > 0 {
+        if std.sys.Clock.now() >= until {
+            shop.running.with { mut all =>
+                for i in 0..all.len_linear() { std.sync.Shared.with(all[i].gone, { g => g.store(true, .Release) }) }
+            }
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+}
+
+priv linear struct Worker { id: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+priv fn join_worker(move w: Worker) needs { std.tasks.Tasks } {
+    let Worker { task, .. } = move w
+    task.join_ok()
+}
+
+/// Decides how many workers there should be. Threads that are not needed cost memory and slow the
+/// others down, so a queue alone is no reason for more: it has to be a slow one, which means that
+/// handlers are blocking.
+priv struct Staff {
+    /// Whether anything was queueing at the last look.
+    queued: bool = false,
+    looked_ns: u64,
+    taken: u64 = 0,
+    /// The fewest idle workers since `since_ns`.
+    least_idle: u64 = 0,
+    since_ns: u64 = 0,
+}
+
+/// Workers to start before looking at how fast the queue moves.
+priv const FIRST_WORKERS: u64 = 8
+/// Workers that may sit idle.
+priv const SPARE_WORKERS: u64 = 8
+/// A queue that would take longer than this to clear needs more workers.
+priv const PATIENT_QUEUE_NS: u64 = 20_000_000
+
+/// How many workers to start now. Tells idle ones to end if there have been too many for a while.
+priv fn Staff.wanted(mut s: Staff, shop: Shop, most: u64, now: u64) -> u64 {
+    let queued = shop.ready.len()
+    let free = shop.idle_workers.load(.Acquire)
+    let all = shop.workers.load(.Acquire)
+    s.least_idle = std.num.min(s.least_idle, free)
+    if now >= s.since_ns + 2_000 * MS {
+        let spare = if s.least_idle > SPARE_WORKERS { s.least_idle - SPARE_WORKERS } else { 0 }
+        shop.surplus.store(spare, .Release)
+        s.least_idle = free
+        s.since_ns = now
+    }
+    if queued <= free {
+        s.queued = false
+        return 0
+    }
+    shop.surplus.store(0, .Release)
+    let room = if most > all { most - all } else { 0 }
+    if room == 0 {
+        s.queued = false
+        return 0
+    }
+    if all < FIRST_WORKERS { return std.num.min(std.num.min(queued - free, FIRST_WORKERS - all), room) }
+    let taken = shop.taken.load(.Acquire)
+    if !s.queued {
+        s.queued = true
+        s.looked_ns = now
+        s.taken = taken
+        return 0
+    }
+    let spent = now - s.looked_ns
+    if spent < MS { return 0 }
+    let moved = taken - s.taken
+    s.looked_ns = now
+    s.taken = taken
+    if queued * spent <= moved * PATIENT_QUEUE_NS { 0 } else { std.num.min(std.num.min(queued - free, 16), room) }
+}
+
+/// Whether the calling worker should end. Each surplus is taken once.
+priv fn is_surplus(shop: Shop) -> bool {
+    let n = shop.surplus.load(.Acquire)
+    n > 0 && shop.surplus.compare_exchange(n, n - 1, .AcqRel, .Acquire).1
+}
+
+priv fn close_poll(mut p: std.sys.Poller) needs { std.sys.Poll } { let _ = try std.sys.Poll.close(mut p) }
+
+/// The peer is gone, or too slow: there is nobody left to answer.
+priv fn lost() -> std.sys.IoError { std.sys.io(.BrokenPipe, "connection lost") }
+
+/// A connection, and as much of its next request as has arrived.
+priv linear struct Conn {
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes,
+    /// How far the search for the end of the head has got.
+    scan: u64,
+    /// The request whose body is still arriving.
+    partial: Option<Request>,
+    chunks: http.ChunkedDecoder,
+    /// Bytes of chunked framing so far.
+    wire: u64,
+    /// When the current wait began.
+    since_ns: u64,
+    ended: bool,
+}
+
+priv fn new_conn(move fd: std.os.Fd, now: u64) -> Conn {
+    Conn { fd: move fd, rx: std.bytes.Bytes.new(), scan: 0, partial: .None, chunks: http.ChunkedDecoder.new(), wire: 0, since_ns: now, ended: false }
+}
+
+priv fn close_conn(move c: Conn, open: std.sync.Atomic<u64>) needs { std.sys.Net } {
+    let Conn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+    let _ = open.fetch_sub(1, .AcqRel)
+}
+
+priv fn close_kept(move k: Kept, open: std.sync.Atomic<u64>, parking: mcp.Parking) needs { mcp.Hub, mcp.Events, std.sys.Net } {
+    match move k {
+        .Waiting(c) => close_conn(move c, open),
+        .Streaming(s) => close_stream(move s, open, parking),
+    }
+}
+
+/// Asks the main thread whether there should be more workers.
+priv fn ring_bell(shop: Shop) {
+    if !shop.rung.swap(true, .AcqRel) { shop.bell.with { mut b => if b is .Some(w) { w.wake() } } }
+}
+
+/// Queues a connection that may have something to read.
+priv fn offer(shop: Shop, move c: Conn) needs { std.sys.Net } {
+    match move shop.ready.send(move c) {
+        .Ok(_) => if shop.idle_workers.load(.Acquire) == 0 { ring_bell(shop) },
+        .Err(.Closed { item }) => close_conn(move item, shop.open),
+        .Err(.Full { item }) => close_conn(move item, shop.open),
+    }
+}
+
+priv fn keep_for(shop: Shop, move k: Kept) needs { mcp.Hub, mcp.Events, std.sys.Net } {
+    match move shop.kept.send(move k) {
+        .Ok(_) => shop.nudge.with { mut n => if n is .Some(w) { w.wake() } },
+        .Err(.Closed { item }) => close_kept(move item, shop.open, shop.parking),
+        .Err(.Full { item }) => close_kept(move item, shop.open, shop.parking),
+    }
+}
+
+/// How long a worker waits for a connection's next request before it hands the connection back.
+/// Busy clients answer within this, and are spared two thread switches per request.
+priv const LINGER_NS: u64 = 2_000_000
+
+priv fn sign_off(shop: Shop, id: u64) {
+    let _ = shop.workers.fetch_sub(1, .AcqRel)
+    let _ = shop.left.send(id)
+}
+
+/// Requests a worker takes from one connection while others wait.
+priv const TURNS: u64 = 16
+
+priv fn work(shop: Shop, config: Config, id: u64, move stop: Stop)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    defer Stop.release(move stop)
+    defer sign_off(shop, id)
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return }
+    defer close_poll(mut poll)
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let _ = shop.idle_workers.fetch_add(1, .AcqRel)
+        let next = shop.ready.recv_timeout(SLICE_NS * 5)
+        let free = shop.idle_workers.fetch_sub(1, .AcqRel) - 1
+        if free == 0 && shop.ready.len() > 0 { ring_bell(shop) }
+        match move next {
+            .Ok(c) => {
+                let _ = shop.taken.fetch_add(1, .AcqRel)
+                if move serve_conn(shop, config, stop, mut poll, mut events, move c) is .Some(k) { keep_for(shop, move k) }
+            }
+            .Err(e) => if e is .Closed || is_surplus(shop) { return },
+        }
+    }
+}
+
+/// Serves a connection for as long as it keeps asking. Returns it if it has to wait.
+priv fn serve_conn(shop: Shop, config: Config, stop: Stop, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, move c: Conn) -> Option<Kept>
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let watched = false
+    let turns: u64 = 0
+    let result: Option<Kept> = loop {
+        match advance(mut c, config) catch { std.sys.IoError { .. } => Step.Gone } {
+            .Gone => {
+                close_conn(move c, shop.open)
+                break .None
+            }
+            .Wait => {
+                if stop.requested() {
+                    close_conn(move c, shop.open)
+                    break .None
+                }
+                // With others queueing, or nothing to be had soon, this thread has better to do.
+                if shop.ready.len() == 0 {
+                    if !watched {
+                        watched = (try std.sys.Poll.register_fd(mut poll, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok()
+                    }
+                    if watched && (std.sys.Poll.wait(mut poll, mut events, .Some(LINGER_NS)) ?? 0) > 0 { continue }
+                }
+                if watched { let _ = try std.sys.Poll.deregister_fd(mut poll, c.fd.borrow()) }
+                // It may wait for a long time, so it gives up its buffer.
+                if c.rx.is_empty() { c.rx = std.bytes.Bytes.new() }
+                break .Some(.Waiting(move c))
+            }
+            .Whole(req) => {
+                let what = respond(shop, mut c, req, config) catch { std.sys.IoError { .. } => After.Close }
+                match move what {
+                    .Next => {
+                        c.since_ns = std.sys.Clock.now()
+                        turns += 1
+                        // A client that never pauses goes to the back of the line now and then.
+                        if stop.requested() || (turns >= TURNS && shop.ready.len() > 0) {
+                            if watched { let _ = try std.sys.Poll.deregister_fd(mut poll, c.fd.borrow()) }
+                            offer(shop, move c)
+                            break .None
+                        }
+                    }
+                    .Close => {
+                        close_conn(move c, shop.open)
+                        break .None
+                    }
+                    .Leave { x, held, gone } => {
+                        if watched { let _ = try std.sys.Poll.deregister_fd(mut poll, c.fd.borrow()) }
+                        break .Some(.Streaming(Stream { conn: move c, x: move x, held, gone: move gone }))
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+priv enum Step {
+    /// A complete request, or a refusal of one.
+    Whole(Request),
+    /// Nothing to do until more arrives.
+    Wait,
+    Gone,
+}
+
+/// Reads whatever has arrived. False means nothing has.
+priv fn pull(mut c: Conn) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let n = std.sys.Net.recv_upto(c.fd, mut c.rx, READ_CHUNK) catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { return false } else { fail lost() },
+    }
+    if n == 0 { c.ended = true }
+    true
+}
+
+/// Writes all of `bytes`, waiting for a slow client.
+priv fn push(fd: std.os.Fd, bytes: std.bytes.Bytes, from: u64, config: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let sent = from
+    while sent < bytes.len() {
+        let n = std.sys.Net.send_from(fd, bytes, sent) catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { 0 } else { fail lost() },
+        }
+        sent += n
+        if n == 0 { wait_writable(fd, config.write_ms * MS)? }
+    }
+}
+
+priv fn wait_writable(fd: std.os.Fd, timeout_ns: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer close_poll(mut poll)
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    if std.sys.Poll.wait(mut poll, mut events, .Some(timeout_ns))? == 0 { fail lost() }
+}
+
+priv struct Request {
+    head: http.RequestHead,
+    /// The head's bytes, which `head` points into.
+    raw: std.bytes.Bytes,
+    body: std.bytes.Bytes,
+    /// Set when the request cannot be read any further.
+    refused: u16,
+    /// What `admit` said, if it was asked before the body came.
+    verdict: Option<Result<str, Reply>> = .None,
+}
+
+/// Whether the caller was turned away, so that its body need not be kept.
+priv fn Request.is_denied(r: Request) -> bool { r.verdict is .Some(.Err(_)) }
+
+priv fn Request.header(r: Request, name: str) -> Option<str> {
+    let span = http.header(r.raw, r.head, name) catch { std.NotFound {} => return .None }
+    (try std.bytes.to_str(r.raw.view_span(span))).ok()
+}
+
+priv fn refusal(status: u16) -> Request {
+    let none = std.bytes.Span { off: 0, len: 0 }
+    let head = http.RequestHead { method: .Post, target: none, path_len: 0, minor: 1, headers: none, header_count: 0, content_length: 0, chunked: false, keep_alive: false }
+    Request { head, raw: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), refused: status }
+}
+
+/// Takes the next request as far as it has arrived, without waiting.
+priv fn advance(mut c: Conn, config: Config) -> Step needs { Auth, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        if read_buffered(mut c, config)? is .Some(r) { return .Whole(r) }
+        if !pull(mut c)? { return .Wait }
+        if c.ended { return .Gone }
+    }
+}
+
+priv fn read_buffered(mut c: Conn, config: Config) -> Option<Request> needs { Auth, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if c.partial is .None {
+        if c.rx.is_empty() { return .None }
+        let limits = http.ConnLimits { max_head: MAX_HEAD, max_headers: 100, max_body: config.max_body }
+        let (head, end) = match http.next_head(c.rx, mut c.scan, limits) {
+            .Whole { head, end } => (head, end),
+            .Refused { status, .. } => return .Some(refusal(status)),
+            .More => return .None,
+        }
+        c.scan = 0
+        let raw = std.bytes.Bytes.with_capacity(end)
+        raw.push_bytes(c.rx.view_of()[..end])
+        c.rx.consume(end)
+        if head.content_length > config.max_body { return .Some(refusal(413)) }
+        let r = Request { head, raw, body: std.bytes.Bytes.new(), refused: 0 }
+        // Nobody gets to fill the memory without credentials. A small body is not worth the question.
+        if head.chunked || head.content_length > READ_CHUNK { r.verdict = .Some(try admit(r, config)) }
+        if head.expect_continue && r.is_denied() {
+            // The body never comes, so nothing can follow it.
+            r.head.keep_alive = false
+            return .Some(r)
+        }
+        if head.expect_continue && c.rx.is_empty() {
+            let go = std.bytes.Bytes.new()
+            go.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+            push(c.fd, go, 0, config)?
+        }
+        c.chunks = http.ChunkedDecoder.new()
+        c.wire = 0
+        c.partial = .Some(r)
+    }
+    let .Some(r) = std.mem.replace(mut c.partial, .None) else { return .None }
+    if r.head.chunked {
+        while !c.chunks.is_done() && !c.rx.is_empty() {
+            let used = c.chunks.feed_bounded(c.rx, mut r.body, config.max_body) catch {
+                http.BadReply { .. } => return .Some(refusal(400)),
+                http.BodyTooLarge { .. } => return .Some(refusal(413)),
+            }
+            c.wire += used
+            // Tiny chunks and long extensions must not cost more than the body they carry.
+            if c.wire > config.max_body * 2 + READ_CHUNK { return .Some(refusal(413)) }
+            c.rx.consume(used)
+            if r.is_denied() { r.body.clear() }
+            if used == 0 { break }
+        }
+        if c.chunks.is_done() { return .Some(r) }
+    } else if r.is_denied() {
+        // Read to the end all the same: many clients look for an answer only after they have sent everything.
+        let n = std.num.min(c.rx.len(), r.head.content_length - c.wire)
+        c.rx.consume(n)
+        c.wire += n
+        if c.wire == r.head.content_length { return .Some(r) }
+    } else if c.rx.len() >= r.head.content_length {
+        r.body.push_bytes(c.rx.view_of()[..r.head.content_length])
+        c.rx.consume(r.head.content_length)
+        return .Some(r)
+    }
+    c.partial = .Some(r)
+    .None
+}
+
+priv struct Reply {
+    status: u16,
+    body: str = "",
+    /// Whole header lines, each ending in CRLF.
+    extra: str = "",
+}
+
+priv fn push_head(mut out: std.bytes.Bytes, status: u16, extra: str) needs { std.sys.Clock } {
+    out.push_str("HTTP/1.1 $status ${http.reason(status)}\r\n")
+    let date = http.date_header(std.sys.Clock.wall())
+    out.push_bytes(date)
+    out.push_str(extra)
+}
+
+priv fn push_reply(mut out: std.bytes.Bytes, r: Reply, keep: bool) needs { std.sys.Clock } {
+    push_head(mut out, r.status, r.extra)
+    if !r.body.is_empty() { out.push_str("Content-Type: application/json\r\n") }
+    out.push_str("Content-Length: ${r.body.len()}\r\n")
+    if !keep { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+    out.push_str(r.body)
+}
+
+priv fn send_reply(fd: std.os.Fd, r: Reply, keep: bool, config: Config) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let out = std.bytes.Bytes.with_capacity(r.body.len() + 256)
+    push_reply(mut out, r, keep)
+    push(fd, out, 0, config)?
+    keep
+}
+
+/// The host in `host[:port]`, with IPv6 brackets kept. Empty if anything else follows it.
+priv fn host_name(host: str) -> str {
+    let end = if host.starts_with("[") { host.find("]") ?? host.len() } else { host.find(":") ?? host.len() }
+    let stop = if host.starts_with("[") && end < host.len() { end + 1 } else { end }
+    let port = host[stop..]
+    if !port.is_empty() && (!port.starts_with(":") || (port.len() > 1 && (std.num.parse_u64(port[1..]) ?? std.u64.MAX) > 65_535)) { return "" }
+    std.text.lower(host[..stop].clone())
+}
+
+priv fn is_local(name: str) -> bool { name == "localhost" || name == "127.0.0.1" || name == "[::1]" }
+
+priv fn host_allowed(host: str, config: Config) -> bool {
+    let name = host_name(host)
+    if config.allowed_hosts.is_empty() { is_local(name) } else { config.allowed_hosts.contains(name) }
+}
+
+priv fn origin_allowed(origin: str, config: Config) -> bool {
+    if !config.allowed_origins.is_empty() { return config.allowed_origins.contains(origin) }
+    for scheme in ["http://", "https://"] {
+        if origin.starts_with(scheme) { return is_local(host_name(origin[scheme.len()..])) }
+    }
+    false
+}
+
+priv fn rpc_refusal(id: Option<str>, status: u16, code: i64, message: str) -> Reply {
+    Reply { status, body: mcp.encode_error(id, mcp.RpcError { code, message: message.clone() }) }
+}
+
+priv const RESOURCE_METADATA: str = "/.well-known/oauth-protected-resource"
+
+/// Checks everything outside the JSON-RPC message, and names the caller.
+priv fn admit(req: Request, config: Config) -> str needs { Auth } fails { Reply } {
+    if req.refused != 0 { fail Reply { status: req.refused } }
+    if !host_allowed(req.header("host") ?? "", config) {
+        fail rpc_refusal(.None, 403, mcp.INVALID_REQUEST, "Host not allowed")
+    }
+    if req.header("origin") is .Some(origin) {
+        if !origin_allowed(origin, config) { fail rpc_refusal(.None, 403, mcp.INVALID_REQUEST, "Origin not allowed") }
+    }
+    let path = http.path(req.raw, req.head)
+    if path == RESOURCE_METADATA || path == "${RESOURCE_METADATA}${config.path}" {
+        let doc = Auth.resource_metadata()
+        if !doc.is_empty() && req.head.method is .Get { fail Reply { status: 200, body: doc } }
+    }
+    if path != config.path { fail Reply { status: 404 } }
+    if !(req.head.method is .Post) { fail Reply { status: 405, extra: "Allow: POST\r\n" } }
+    let who = Auth.check(req.header("authorization")) catch {
+        Denied { status, challenge } => {
+            let extra: str = if challenge.is_empty() { "" } else { "WWW-Authenticate: $challenge\r\n" }
+            fail Reply { status, extra }
+        }
+    }
+    let kind = std.text.ascii_lower_str(req.header("content-type") ?? "")
+    if !kind.starts_with("application/json") {
+        fail rpc_refusal(.None, 415, mcp.INVALID_REQUEST, "Content-Type must be application/json")
+    }
+    who
+}
+
+/// Names the caller, or refuses the request.
+priv fn verdict_on(req: Request, config: Config) -> str needs { Auth } fails { Reply } {
+    match req.verdict {
+        .Some(.Ok(who)) => who.clone(),
+        .Some(.Err(r)) => fail Reply { status: r.status, body: r.body.clone(), extra: r.extra.clone() },
+        .None => admit(req, config)?,
+    }
+}
+
+priv fn mcp_headers(req: Request) -> mcp.Headers {
+    let found: Vec<(str, str)> = []
+    let lines = req.raw.view_span(req.head.headers)
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = std.bytes.find_byte(lines, at, lines.len(), '\n')
+        let colon = std.bytes.find_byte(lines, at, end, ':')
+        if colon < end {
+            let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(lines[at..colon]))
+            // Bytes that are not text decode to characters the header checks refuse.
+            if name.starts_with("mcp-") { found.push((name, std.text.from_utf8_lossy(lines[colon + 1..end]).trim())) }
+        }
+        at = end + 1
+    }
+    mcp.Headers { all: found }
+}
+
+/// What becomes of a connection after a request.
+priv linear enum After {
+    /// It can take another.
+    Next,
+    Close,
+    /// The answer comes later, or goes on as a stream.
+    Leave { x: Exchange, held: mcp.Held, gone: std.sync.Shared<std.sync.Atomic<bool>> },
+}
+
+priv fn after(keep: bool) -> After { if keep { .Next } else { .Close } }
+
+/// Answers `req`.
+priv fn respond(shop: Shop, mut c: Conn, req: Request, config: Config) -> After
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError }
+{
+    let keep = req.head.keep_alive
+    let who = verdict_on(req, config) catch { r => return after(send_reply(c.fd, r, keep, config)?) }
+    match (try mcp.parse_message(req.body)) {
+        .Err(bad) => {
+            let r = Reply { status: 400, body: mcp.encode_error(bad.id, bad.error) }
+            after(send_reply(c.fd, r, keep, config)?)
+        }
+        // This revision has no client notifications over HTTP, so there is nothing to act on.
+        .Ok(.Notification { .. }) => after(send_reply(c.fd, Reply { status: 202 }, keep, config)?),
+        .Ok(.Request { id, method, params }) => {
+            let call = mcp.Call { id, method, params, principal: who, headers: .Some(mcp_headers(req)) }
+            run_call(shop, mut c, call, req.head.minor >= 1, keep, config)?
+        }
+    }
+}
+
+/// A request's answer on its way out. Its worker and the keeper take turns with it.
+priv linear struct Exchange {
+    frames: std.sync.Channel<mcp.Frame>,
+    chunked: bool,
+    keep: bool,
+    /// Whether the head of an SSE response has been written.
+    streaming: bool,
+    out: std.bytes.Bytes,
+    sent: u64,
+    /// `out` ends the response.
+    last: bool,
+    /// When bytes last left.
+    moved_ns: u64,
+    /// What the client sent meanwhile: its next request.
+    early: std.bytes.Bytes,
+    lost: bool,
+}
+
+/// A request that a worker is busy with.
+priv linear struct Running {
+    key: u64,
+    since_ns: u64,
+    /// The worker's descriptor. It removes this entry before closing it.
+    fd: i32,
+    x: std.sync.Shared<std.sync.Mutex<Exchange>>,
+    gone: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv fn close_exchange(move x: Exchange) {
+    let Exchange { frames, .. } = move x
+    std.sync.Channel.release(move frames)
+}
+
+priv fn close_running(move r: Running) {
+    let Running { x, gone, .. } = move r
+    std.sync.Shared.release_mutex_with(move x) { move e => close_exchange(move e) }
+    std.sync.Shared.release_atomic(move gone)
+}
+
+/// Takes a request off the list, and returns its `gone` flag.
+priv fn drop_running(shop: Shop, key: u64) -> Option<std.sync.Shared<std.sync.Atomic<bool>>> {
+    let mine: Option<Running> = shop.running.with { mut all =>
+        let at = all.len_linear()
+        for i in 0..all.len_linear() {
+            if all[i].key == key { at = i }
+        }
+        if at < all.len_linear() { (try all.swap_remove(at)).ok() } else { Option<Running>.None }
+    }
+    let .Some(r) = move mine else { return .None }
+    let Running { x, gone, .. } = move r
+    std.sync.Shared.release_mutex_with(move x) { move e => close_exchange(move e) }
+    .Some(move gone)
+}
+
+priv fn run_call(shop: Shop, mut c: Conn, call: mcp.Call, chunked: bool, keep: bool, config: Config) -> After
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError }
+{
+    let frames: std.sync.Channel<mcp.Frame> = std.sync.Channel.new<mcp.Frame>(QUEUE)
+    let sink = frames.sink()
+    // Releasing the last sink closes the channel, so one is held until the handler is done.
+    let spare = frames.sink()
+    let gone = std.sync.Shared.new_atomic<bool>(false)
+    let now = std.sys.Clock.now()
+    let x = std.sync.Shared.new_mutex(Exchange {
+        frames: move frames, chunked, keep, streaming: false, out: std.bytes.Bytes.new(), sent: 0, last: false,
+        moved_ns: now, early: std.bytes.Bytes.new(), lost: false,
+    })
+    let key = shop.next_key.fetch_add(1, .Relaxed)
+    let raw = c.fd.borrow().raw_fd()
+    shop.running.with { mut all => all.push_linear(Running { key, since_ns: now, fd: raw, x: std.sync.Shared.share(x), gone: std.sync.Shared.share(gone) }) }
+    let held = mcp.answer(call, config.options, shop.parking, move sink, move gone)
+    std.sync.Sink.release(move spare)
+    let flag = drop_running(shop, key)
+    let e = own_exchange(move x)
+    if e.early.len() > 0 {
+        c.rx.push_bytes(e.early)
+        e.early.clear()
+    }
+    if move flag is .Some(g) {
+        if held is .Some(h) {
+            if !e.lost { return .Leave { x: move e, held: h, gone: move g } }
+            h.release(shop.parking)
+        }
+        std.sync.Shared.release_atomic(move g)
+    }
+    let ok: Result<(), std.sys.IoError> = if e.lost { .Err(lost()) } else { try finish(c.fd, mut e, config) }
+    let again = can_go_on(e)
+    close_exchange(move e)
+    match ok {
+        .Ok(_) => after(again),
+        .Err(_) => .Close,
+    }
+}
+
+/// Waits for the keeper to let go of `x`, which takes it no longer than one write.
+priv fn own_exchange(move x: std.sync.Shared<std.sync.Mutex<Exchange>>) -> Exchange needs { std.sys.Clock } {
+    let mine = move x
+    loop {
+        match move std.sync.Shared.try_unwrap_mutex(move mine) {
+            .Ok(e) => return move e,
+            .Err(back) => {
+                mine = move back
+                std.time.sleep(std.time.nanos(50_000))
+            }
+        }
+    }
+}
+
+/// Writes what is left of an answer.
+priv fn finish(fd: std.os.Fd, mut x: Exchange, config: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        push(fd, x.out, x.sent, config)?
+        x.sent = x.out.len()
+        if x.last || !take_frame(mut x) { return }
+    }
+}
+
+priv fn push_chunk(mut out: std.bytes.Bytes, text: str, chunked: bool) {
+    if chunked { http.encode_chunk(mut out, text) } else { out.push_str(text) }
+}
+
+/// Puts the next frame into an `out` that has been sent. False if there is none.
+priv fn take_frame(mut x: Exchange) -> bool needs { std.sys.Clock } {
+    x.out.clear()
+    x.sent = 0
+    match x.frames.try_recv() {
+        .Ok(.Notify(text)) => {
+            if !x.streaming {
+                x.streaming = true
+                push_head(mut x.out, 200, "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n")
+                if x.chunked { x.out.push_str("Transfer-Encoding: chunked\r\n") }
+                if !x.keep || !x.chunked { x.out.push_str("Connection: close\r\n") }
+                x.out.push_str("\r\n")
+            }
+            push_chunk(mut x.out, "event: message\ndata: $text\n\n", x.chunked)
+        }
+        .Ok(.Final { status, body }) => {
+            x.last = true
+            if x.streaming {
+                push_chunk(mut x.out, "event: message\ndata: $body\n\n", x.chunked)
+                if x.chunked { http.encode_final_chunk(mut x.out) }
+            } else {
+                push_reply(mut x.out, Reply { status, body }, x.keep)
+            }
+        }
+        .Ok(.Open(_)) => (),
+        .Err(.Empty) => return false,
+        .Err(.Closed) => {
+            x.last = true
+            if x.streaming {
+                if x.chunked { http.encode_final_chunk(mut x.out) }
+            } else {
+                x.keep = false
+                push_reply(mut x.out, rpc_refusal(.None, 500, mcp.INTERNAL_ERROR, "No response"), false)
+            }
+        }
+    }
+    true
+}
+
+/// Sends what it can without waiting. `now` may be older than the times in `x`, so it is compared
+/// and never subtracted from. False once there is nothing more to do for the client.
+priv fn move_along(fd: std.os.Fd, mut x: Exchange, now: u64, config: Config) -> bool needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        if x.sent == x.out.len() {
+            if x.last { return false }
+            if !take_frame(mut x) {
+                if !x.streaming || now < x.moved_ns + config.keep_alive_ms * MS { return true }
+                push_chunk(mut x.out, ":\n\n", x.chunked)
+            }
+        }
+        if x.sent < x.out.len() {
+            let n = std.sys.Net.send_from(fd, x.out, x.sent) catch {
+                std.sys.IoError { kind, .. } => if kind is .WouldBlock { 0 } else { return false },
+            }
+            x.sent += n
+            if n > 0 { x.moved_ns = now }
+            if n == 0 { return now < x.moved_ns + config.write_ms * MS }
+        }
+    }
+}
+
+/// An answer that goes on after its worker has let go of it.
+priv linear struct Stream {
+    conn: Conn,
+    x: Exchange,
+    held: mcp.Held,
+    gone: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+/// Ends a stream whose client is gone, or that the server is ending.
+priv fn close_stream(move s: Stream, open: std.sync.Atomic<u64>, parking: mcp.Parking) needs { mcp.Hub, mcp.Events, std.sys.Net } {
+    let Stream { conn, x, held, gone } = move s
+    std.sync.Shared.with(gone, { g => g.store(true, .Release) })
+    std.sync.Shared.release_atomic(move gone)
+    held.release(parking)
+    close_exchange(move x)
+    close_conn(move conn, open)
+}
+
+/// Requests younger than this are left to their worker. Also how often streams are looked at.
+priv const PATIENCE_NS: u64 = 20_000_000
+/// Tokens of streams have this bit. The rest is a place in `streams`, or in `waiting`, plus one.
+priv const STREAM_BIT: u64 = 1 << 62
+
+priv fn set_waker(at: std.sync.Mutex<Option<std.sys.Waker>>, move w: std.sys.Waker) {
+    let old = at.with { mut n => std.mem.replace(mut n, .Some(w.share())) }
+    w.release()
+    if move old is .Some(o) { o.release() }
+}
+
+/// What the keeper holds.
+priv struct Nest {
+    poll: std.sys.Poller,
+    waiting: Vec<Option<Conn>>,
+    free: Vec<u64>,
+    streams: Vec<Option<Stream>>,
+    holes: Vec<u64>,
+    /// How many of `streams` are taken.
+    live: u64,
+    /// The place in `streams` of each call that waits.
+    places: Map<u64, u64>,
+    scratch: std.bytes.Bytes,
+}
+
+/// The keeper. See the top of `serve_until`.
+priv fn keep(shop: Shop, config: Config, hatch: std.sync.Channel<std.sys.Waker>)
+    needs { mcp.Hub, mcp.Events, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let poll = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            hatch.close()
+            return
+        }
+    }
+    let nest = Nest {
+        poll: move poll, waiting: Vec.new_linear<Option<Conn>>(), free: [], streams: Vec.new_linear<Option<Stream>>(), holes: [],
+        live: 0, places: Map.new(), scratch: std.bytes.Bytes.new(),
+    }
+    match move (try nest.poll.waker(std.sys.Token { raw: 0 })) {
+        .Err(_) => hatch.close(),
+        .Ok(waker) => {
+            set_waker(shop.nudge, waker.share())
+            shop.parking.set_bell(waker.share())
+            match move hatch.send(move waker) {
+                .Ok(_) => (),
+                .Err(.Closed { item }) => item.release(),
+                .Err(.Full { item }) => item.release(),
+            }
+            tend(shop, config, mut nest)
+        }
+    }
+    close_nest(move nest, shop)
+}
+
+priv fn close_nest(move n: Nest, shop: Shop) needs { mcp.Hub, mcp.Events, std.sys.Net, std.sys.Poll } {
+    let Nest { poll, waiting, streams, .. } = move n
+    for w in move waiting {
+        if move w is .Some(c) { close_conn(move c, shop.open) }
+    }
+    for s in move streams {
+        if move s is .Some(it) { close_stream(move it, shop.open, shop.parking) }
+    }
+    let last = move poll
+    close_poll(mut last)
+}
+
+priv fn tend(shop: Shop, config: Config, mut nest: Nest) needs { mcp.Hub, mcp.Events, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let events: Vec<std.sys.PollEvent> = []
+    let swept: u64 = std.sys.Clock.now()
+    let looked: u64 = 0
+    let closing_ns: u64 = 0
+    loop {
+        let busy = nest.live > 0 || shop.running.with { mut all => !all.is_empty_linear() }
+        let _ = std.sys.Poll.wait(mut nest.poll, mut events, .Some(if busy { PATIENCE_NS } else { SLICE_NS })) ?? 0
+        let now = std.sys.Clock.now()
+        for e in events {
+            let t = e.token.raw
+            if t & STREAM_BIT != 0 {
+                hear(shop, mut nest, t ^ STREAM_BIT)
+            } else if t > 0 && t <= nest.waiting.len_linear() {
+                if move unwatch(mut nest, t - 1) is .Some(c) { offer(shop, move c) }
+            }
+        }
+        while shop.parking.settled() is .Some(key) {
+            if nest.places.lookup(key) is .Some(at) { serve_stream(shop, config, mut nest, at, now) }
+        }
+        while move shop.kept.try_recv() is .Ok(k) {
+            match move k {
+                .Waiting(c) => watch(shop, mut nest, move c),
+                .Streaming(s) => take_in(shop, config, mut nest, move s, now),
+            }
+        }
+        if now >= looked + PATIENCE_NS {
+            looked = now
+            for at in 0..nest.streams.len_linear() { serve_stream(shop, config, mut nest, at, now) }
+            if busy { look_after(shop, now, config, mut nest.scratch) }
+        }
+        if now >= swept + 500 * MS {
+            swept = now
+            for at in 0..nest.waiting.len_linear() {
+                let late = if nest.waiting[at] is .Some(c) { now > c.since_ns + config.idle_ms * MS } else { false }
+                if late {
+                    if move unwatch(mut nest, at) is .Some(c) { close_conn(move c, shop.open) }
+                }
+            }
+        }
+        if shop.closing.load(.Acquire) {
+            // Clients get a moment to take the closing messages.
+            if closing_ns == 0 { closing_ns = now }
+            if nest.live == 0 || now >= closing_ns + 2_000 * MS { return }
+        }
+    }
+}
+
+/// Watches a connection until it has something to read.
+priv fn watch(shop: Shop, mut nest: Nest, move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let at = (try nest.free.pop()).ok() ?? nest.waiting.len_linear()
+    let token = std.sys.Token { raw: at + 1 }
+    if (try std.sys.Poll.register_fd(mut nest.poll, c.fd.borrow(), token, std.sys.Interest.of(.Readable))).is_err() {
+        if at < nest.waiting.len_linear() { nest.free.push(at) }
+        close_conn(move c, shop.open)
+    } else if at < nest.waiting.len_linear() {
+        if move std.mem.replace(mut nest.waiting[at], .Some(move c)) is .Some(o) { close_conn(move o, shop.open) }
+    } else {
+        nest.waiting.push_linear(.Some(move c))
+    }
+}
+
+priv fn unwatch(mut nest: Nest, at: u64) -> Option<Conn> needs { std.sys.Poll } {
+    match move std.mem.replace(mut nest.waiting[at], .None) {
+        .None => .None,
+        .Some(c) => {
+            let _ = try std.sys.Poll.deregister_fd(mut nest.poll, c.fd.borrow())
+            nest.free.push(at)
+            .Some(move c)
+        }
+    }
+}
+
+priv fn take_in(shop: Shop, config: Config, mut nest: Nest, move s: Stream, now: u64) needs { mcp.Hub, mcp.Events, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let at = (try nest.holes.pop()).ok() ?? nest.streams.len_linear()
+    let token = std.sys.Token { raw: STREAM_BIT | at }
+    if (try std.sys.Poll.register_fd(mut nest.poll, s.conn.fd.borrow(), token, std.sys.Interest.of(.Readable))).is_err() {
+        if at < nest.streams.len_linear() { nest.holes.push(at) }
+        return close_stream(move s, shop.open, shop.parking)
+    }
+    if s.held is .Waiting(key) { let _ = nest.places.insert(key, at) }
+    nest.live += 1
+    if at == nest.streams.len_linear() { nest.streams.push_linear(.Some(move s)) } else {
+        if move std.mem.replace(mut nest.streams[at], .Some(move s)) is .Some(o) { close_stream(move o, shop.open, shop.parking) }
+    }
+    // It may have been answered on the way here.
+    serve_stream(shop, config, mut nest, at, now)
+}
+
+priv fn let_out(mut nest: Nest, at: u64) -> Option<Stream> needs { std.sys.Poll } {
+    match move std.mem.replace(mut nest.streams[at], .None) {
+        .None => .None,
+        .Some(s) => {
+            let _ = try std.sys.Poll.deregister_fd(mut nest.poll, s.conn.fd.borrow())
+            if s.held is .Waiting(key) { let _ = nest.places.remove(key) }
+            nest.holes.push(at)
+            nest.live -= 1
+            .Some(move s)
+        }
+    }
+}
+
+priv fn put_back(shop: Shop, mut nest: Nest, at: u64, move s: Stream) needs { mcp.Hub, mcp.Events, std.sys.Net } {
+    if move std.mem.replace(mut nest.streams[at], .Some(move s)) is .Some(o) { close_stream(move o, shop.open, shop.parking) }
+}
+
+/// Reads from a client whose answer is under way: it left, or it sent its next request early. Closing
+/// only its sending side looks the same as leaving, which is how clients cancel over HTTP.
+priv fn hear(shop: Shop, mut nest: Nest, at: u64) needs { mcp.Hub, mcp.Events, std.sys.Net, std.sys.Poll } {
+    if at >= nest.streams.len_linear() { return }
+    let .Some(s) = move std.mem.replace(mut nest.streams[at], .None) else { return }
+    if s.x.early.len() >= READ_CHUNK {
+        // The rest is read after this answer. Until then the socket would only keep waking us.
+        let _ = try std.sys.Poll.deregister_fd(mut nest.poll, s.conn.fd.borrow())
+        return put_back(shop, mut nest, at, move s)
+    }
+    let there = still_there(s.conn.fd, mut nest.scratch)
+    if there { s.x.early.push_bytes(nest.scratch) }
+    put_back(shop, mut nest, at, move s)
+    if !there {
+        if move let_out(mut nest, at) is .Some(gone) { close_stream(move gone, shop.open, shop.parking) }
+    }
+}
+
+/// Sends what a stream has to say, and ends it when that was all.
+priv fn serve_stream(shop: Shop, config: Config, mut nest: Nest, at: u64, now: u64) needs { mcp.Hub, mcp.Events, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Most calls that wait have nothing to say yet.
+    let quiet = if nest.streams[at] is .Some(s) { !s.x.streaming && s.x.out.is_empty() && s.x.frames.len() == 0 && !s.x.frames.is_closed() } else { true }
+    if quiet { return }
+    let .Some(it) = move std.mem.replace(mut nest.streams[at], .None) else { return }
+    let going = move_along(it.conn.fd, mut it.x, now, config)
+    put_back(shop, mut nest, at, move it)
+    if going { return }
+    let .Some(s) = move let_out(mut nest, at) else { return }
+    if !(s.x.last && s.x.sent == s.x.out.len()) || !can_go_on(s.x) { return close_stream(move s, shop.open, shop.parking) }
+    let Stream { conn, x, held, gone } = move s
+    std.sync.Shared.release_atomic(move gone)
+    if !(held is .Waiting(_)) { held.release(shop.parking) }
+    if x.early.len() > 0 { conn.rx.push_bytes(x.early) }
+    close_exchange(move x)
+    conn.since_ns = now
+    if conn.rx.is_empty() { watch(shop, mut nest, move conn) } else { offer(shop, move conn) }
+}
+
+/// Whether the connection can take another request after this answer.
+priv fn can_go_on(x: Exchange) -> bool { x.keep && (!x.streaming || x.chunked) }
+
+priv fn still_there(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    into.clear()
+    let n = std.sys.Net.recv_upto(fd, mut into, READ_CHUNK) catch { std.sys.IoError { kind, .. } => return kind is .WouldBlock }
+    n > 0
+}
+
+/// Helps the requests that have been running for a while: sends what they have emitted, and tells
+/// them when their client has left.
+priv fn look_after(shop: Shop, now: u64, config: Config, mut scratch: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
+    let old = shop.running.with { mut all =>
+        let some = Vec.new_linear<Running>()
+        for i in 0..all.len_linear() {
+            if now > all[i].since_ns + PATIENCE_NS {
+                some.push_linear(Running { key: all[i].key, since_ns: 0, fd: all[i].fd, x: std.sync.Shared.share(all[i].x), gone: std.sync.Shared.share(all[i].gone) })
+            }
+        }
+        some
+    }
+    for r in move old {
+        // The worker cannot close the descriptor while this holds a share of the exchange.
+        let fd = std.os.from_raw(r.fd)
+        let left = std.sync.Shared.with_mutex(r.x) { mut x =>
+            if x.lost { false } else {
+                let there = if x.early.len() < READ_CHUNK { still_there(fd, mut scratch) } else { true }
+                if there && scratch.len() > 0 && x.early.len() < READ_CHUNK { x.early.push_bytes(scratch) }
+                scratch.clear()
+                let fine = there && (move_along(fd, mut x, now, config) || x.last)
+                if !fine {
+                    x.lost = true
+                    x.frames.close()
+                }
+                !fine
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if left { std.sync.Shared.with(r.gone, { g => g.store(true, .Release) }) }
+        close_running(move r)
+    }
+}

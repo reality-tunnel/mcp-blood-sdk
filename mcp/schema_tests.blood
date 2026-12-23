@@ -1,0 +1,96 @@
+namespace mcp
+
+priv fn verdict(schema: str, value: str) -> str {
+    let s = std.json.Value.parse(schema) catch { std.json.Bad { .. } => return "bad schema json" }
+    let v = std.json.Value.parse(value) catch { std.json.Bad { .. } => return "bad value json" }
+    let r = validate(s, v) catch { SchemaError { reason } => return "error: $reason" }
+    if r is .Some(why) { why } else { "ok" }
+}
+
+test "types, required and additional properties" {
+    let s = r#"{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false}"#
+    assert verdict(s, r#"{"a":1}"#) == "ok"
+    assert verdict(s, r#"{"a":1.0}"#) == "ok"
+    assert verdict(s, r#"{"a":1.5}"#) == "/a: expected integer"
+    assert verdict(s, r#"{}"#) == "arguments: missing required property \"a\""
+    assert verdict(s, r#"{"a":1,"b":2}"#) == "/b: unknown property"
+    assert verdict(s, r#"[]"#) == "arguments: expected object"
+}
+
+test "numbers and strings" {
+    assert verdict(r#"{"minimum":2,"exclusiveMaximum":5}"#, "5") == "arguments: must be less than 5"
+    assert verdict(r#"{"minimum":2,"exclusiveMaximum":5}"#, "2") == "ok"
+    assert verdict(r#"{"multipleOf":0.1}"#, "0.3") == "ok"
+    assert verdict(r#"{"maxLength":2}"#, "\"éé\"") == "ok"
+    assert verdict(r#"{"pattern":"^a+$$"}"#, "\"aab\"") != "ok"
+    assert verdict(r#"{"pattern":"a"}"#, "\"xay\"") == "ok"
+    assert verdict(r#"{"const":1}"#, "1.0") == "ok"
+    assert verdict(r#"{"enum":[{"a":1,"b":2}]}"#, r#"{"b":2,"a":1}"#) == "ok"
+}
+
+test "combinators" {
+    assert verdict(r#"{"oneOf":[{"type":"integer"},{"minimum":2}]}"#, "3") != "ok"
+    assert verdict(r#"{"oneOf":[{"type":"integer"},{"minimum":2}]}"#, "1") == "ok"
+    assert verdict(r#"{"not":{"type":"null"}}"#, "null") != "ok"
+    let cond = r#"{"if":{"properties":{"k":{"const":"p"}},"required":["k"]},"then":{"required":["phone"]},"else":{"required":["email"]}}"#
+    assert verdict(cond, r#"{"k":"p","phone":1}"#) == "ok"
+    assert verdict(cond, r#"{"k":"p","email":1}"#) != "ok"
+    assert verdict(cond, r#"{"k":"e","email":1}"#) == "ok"
+}
+
+test "a multiple is exact, but for binary fractions" {
+    assert verdict(r#"{"multipleOf":2}"#, "2.0000000001") != "ok" && verdict(r#"{"multipleOf":1}"#, "1e-10") != "ok"
+    assert verdict(r#"{"multipleOf":2}"#, "-4") == "ok" && verdict(r#"{"multipleOf":2}"#, "9007199254740993") != "ok"
+    assert verdict(r#"{"multipleOf":0.01}"#, "0.07") == "ok" && verdict(r#"{"multipleOf":0.01}"#, "0.075") != "ok"
+    assert verdict(r#"{"multipleOf":1}"#, "1e300") == "ok"
+}
+
+test "a subschema does not see what those beside it looked at" {
+    assert verdict(r#"{"allOf":[{"properties":{"a":{}}},{"unevaluatedProperties":false}]}"#, r#"{"a":1}"#) != "ok"
+    assert verdict(r#"{"allOf":[{"properties":{"a":{}}}],"unevaluatedProperties":false}"#, r#"{"a":1}"#) == "ok"
+    assert verdict(r#"{"allOf":[{"prefixItems":[{}]},{"unevaluatedItems":false}]}"#, "[1]") != "ok"
+}
+
+test "keywords that make no sense are errors" {
+    for s in [r#"{"required":"a"}"#, r#"{"required":[1]}"#, r#"{"type":"strin"}"#, r#"{"type":[]}"#, r#"{"minLength":-1}"#, r#"{"multipleOf":0}"#, r#"{"properties":[]}"#, r#"{"pattern":1}"#] {
+        assert verdict(s, "{}").starts_with("error: ")
+    }
+}
+
+test "references stay local" {
+    let s = r##"{"$defs":{"a/b":{"type":"string"},"c":{"$anchor":"here","type":"null"}},"properties":{"x":{"$ref":"#/$defs/a~1b"},"y":{"$ref":"#here"}}}"##
+    assert verdict(s, r#"{"x":"s","y":null}"#) == "ok"
+    assert verdict(s, r#"{"x":1}"#) == "/x: expected string"
+    assert verdict(s, r#"{"y":1}"#) == "/y: expected null"
+    assert verdict(r#"{"$ref":"http://127.0.0.1/s.json"}"#, "1").starts_with("error: cannot resolve")
+    assert verdict(r##"{"$ref":"#"}"##, "1").starts_with("error: the schema is too deep")
+}
+
+test "recursive schemas follow the data" {
+    let s = r##"{"type":"object","properties":{"next":{"$ref":"#"}},"additionalProperties":false}"##
+    assert verdict(s, r#"{"next":{"next":{}}}"#) == "ok"
+    assert verdict(s, r#"{"next":{"next":{"z":1}}}"#) == "/next/next/z: unknown property"
+}
+
+test "arrays and unevaluated keywords" {
+    let t = r#"{"prefixItems":[{"type":"string"}],"items":{"type":"integer"},"uniqueItems":true}"#
+    assert verdict(t, r#"["a",1,2]"#) == "ok"
+    assert verdict(t, r#"["a",1,1]"#) != "ok"
+    assert verdict(t, r#"["a","b"]"#) == "/1: expected integer"
+    assert verdict(r#"{"contains":{"type":"null"},"maxContains":1}"#, "[null,null]") != "ok"
+    let u = r#"{"allOf":[{"properties":{"a":true}}],"unevaluatedProperties":false}"#
+    assert verdict(u, r#"{"a":1}"#) == "ok"
+    assert verdict(u, r#"{"a":1,"b":1}"#) == "/b: not allowed"
+}
+
+test "unknown dialects are refused" {
+    assert verdict(r#"{"$schema":"http://json-schema.org/draft-07/schema#"}"#, "1").starts_with("error: unsupported")
+    assert verdict(r#"{"$schema":"https://json-schema.org/draft/2020-12/schema"}"#, "1") == "ok"
+}
+
+test "a flood of properties is refused quickly" {
+    let s: str = "{"
+    for i in 0u64..210_000 { s.push("\"k$i\":1,") }
+    s.push("\"z\":1}")
+    assert verdict(r#"{"unevaluatedProperties":{"type":"integer"}}"#, s) == "error: the value has too many properties"
+}

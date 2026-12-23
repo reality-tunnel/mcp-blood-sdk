@@ -1,0 +1,290 @@
+/// The `events/*` methods, and the loop that moves events from the log to subscribers.
+namespace mcp
+
+/// Everything the SDK keeps in this process, without webhooks.
+pub bundle Local = { Hub.Memory, TaskStore.Memory, EventLog.Memory, Events.Memory, Waits.Memory, Webhooks.Off }
+
+/// `Local`, sending webhooks to any endpoint that proves it wants them.
+pub bundle LocalWithWebhooks = { Hub.Memory, TaskStore.Memory, EventLog.Memory, Events.Memory, Waits.Memory, http.DnsLookup, Webhooks.Send }
+
+/// A request that stays open after `answer` returns.
+@derive(Copy)
+pub enum Held {
+    Listening(u64),
+    Streaming(u64),
+    /// Its handler asked to wait. `Parking.settled` tells when it has been answered.
+    Waiting(u64),
+}
+
+/// Ends a held request, because its client is gone.
+pub fn Held.release(h: Held, parking: Parking) needs { Hub, Events } {
+    match h {
+        .Listening(key) => Hub.unsubscribe(key),
+        .Streaming(key) => Events.close_stream(key),
+        .Waiting(key) => parking.cancel(key),
+    }
+}
+
+/// Runs tasks, holds calls that wait, and delivers events until `stop`. Transports run this beside their requests.
+pub fn background(options: Options, parking: Parking, stop: std.sync.Atomic<bool>)
+    needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let caps = Handler.capabilities()
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        all.push_linear(fork { drive_waits(options, parking, stop) })
+        if caps.tasks {
+            for _i in 0..std.num.max(options.task_workers, 1) { all.push_linear(fork { work_tasks(options, parking, stop) }) }
+        }
+        if caps.events {
+            all.push_linear(fork { work_events(stop) })
+            for _i in 0..options.webhook_workers { all.push_linear(fork { work_webhooks(stop) }) }
+        }
+        for t in move all { t.join_ok() }
+    }
+}
+
+priv fn work_events(stop: std.sync.Atomic<bool>) needs { Handler, EventLog, Events } {
+    while !stop.load(.Acquire) {
+        Events.wait(100_000_000)
+        Events.tick()
+        for r in Events.behind(EventLog.head()) { feed(r) }
+    }
+}
+
+/// Moves one subscription forward by up to a page.
+priv fn feed(r: Reader) needs { Handler, EventLog, Events } {
+    let page = EventLog.read(r.cursor, 100)
+    if page.lost {
+        let _ = Events.deliver(r.key, .None, EventLog.read(r.cursor, 0).cursor, true)
+        return
+    }
+    let i = r.interest.clone()
+    let checked = false
+    for item in page.items {
+        if item.event.name == i.name {
+            if !checked {
+                // Access may have been taken away since the client subscribed.
+                Handler.authorize_event(i.principal, i.name, i.args) catch {
+                    e => {
+                        Events.end(Select { key: r.key }, e)
+                        return
+                    }
+                }
+                checked = true
+            }
+            if Handler.event_for(i.principal, i.args, item.event) is .Some(e) {
+                let kept = Logged { event: e, cursor: item.cursor.clone() }
+                if !Events.deliver(r.key, .Some(kept), item.cursor, false) { return }
+            }
+        }
+    }
+    let _ = Events.deliver(r.key, .None, page.cursor, false)
+}
+
+priv fn unsupported_mode(mode: str) -> RpcError {
+    RpcError { code: UNSUPPORTED, message: "This event type does not support $mode delivery", data: "{\"feature\":\"deliveryMode\",\"value\":\"$mode\"}" }
+}
+
+priv fn find_event(principal: str, name: str) -> Option<EventType> needs { Handler } {
+    let all = Handler.events(principal)
+    for t in move all {
+        if t.name == name { return .Some(t) }
+    }
+    .None
+}
+
+/// Checks a subscription's name and arguments, and that the caller may have it.
+priv fn read_interest(call: Call, cx: Context, mode: str) -> (EventType, Interest) needs { Handler } fails { RpcError } {
+    let name = need_text(call.params, "name")?
+    let .Some(t) = find_event(cx.principal, name) else { fail RpcError.event_not_found(name) }
+    let offered = match mode {
+        "poll" => t.poll && t.replay,
+        "push" => t.push,
+        _ => t.webhook,
+    }
+    if !offered { fail unsupported_mode(mode) }
+    let args = arguments_of(call.params)?
+    let schema = std.json.Value.parse(t.input_schema) catch {
+        std.json.Bad { .. } => fail RpcError.internal("Event $name has an invalid input schema"),
+    }
+    if call.headers is .Some(h) { check_param_headers(h, schema, args)? }
+    let wrong = validate(schema, args) catch {
+        SchemaError { reason } => fail RpcError.internal("Event $name has an unusable input schema: $reason"),
+    }
+    if wrong is .Some(why) { fail RpcError.invalid_params("Invalid arguments for $name: $why") }
+    Handler.authorize_event(cx.principal, name, args)?
+    let interest = Interest { principal: cx.principal.clone(), name, args, replay: t.replay }
+    (t, interest)
+}
+
+/// A number of milliseconds in `key`, or nothing if it is absent or null.
+priv fn millis_in(p: std.json.Value, key: str) -> Option<u64> fails { RpcError } {
+    let .Some(v) = p.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    let n = v.as_i64() ?? -1
+    if n < 0 { fail RpcError.invalid_params("$key must be a whole number of milliseconds") }
+    .Some(n.to_u64())
+}
+
+/// Where to start, given the client's cursor and age limit, and whether that skips anything.
+priv fn start_of(p: std.json.Value, replay: bool) -> (str, bool) needs { EventLog, std.sys.Clock } fails { RpcError } {
+    let max_age = millis_in(p, "maxAgeMs")?
+    let given: Option<str> = .None
+    if p.get_view("cursor") is .Some(c) {
+        if !c.is_null() && !c.is_str() { fail RpcError.invalid_params("cursor must be a string or null") }
+        given = c.as_str()
+    }
+    if !replay { return (EventLog.head(), false) }
+    let .Some(cursor) = given else { return (EventLog.head(), false) }
+    let at = EventLog.read(cursor, 0)
+    let lost = at.lost
+    let from = at.cursor.clone()
+    if max_age is .Some(age) {
+        let now = std.sys.Clock.wall()
+        let limit = std.time.millis(std.num.min(age, 1_000_000_000_000).to_i64())
+        loop {
+            let page = EventLog.read(from, 200)
+            for item in page.items {
+                if item.event.at is .Some(t) {
+                    if std.time.between(t, now) <= limit { return (from, lost) }
+                }
+                from = item.cursor.clone()
+                lost = true
+            }
+            if !page.more { return (from, lost) }
+        }
+    }
+    (from, lost)
+}
+
+priv fn put_event_type(mut a: std.json.Writer, t: EventType) fails { std.json.Bad } {
+    a.object { mut o =>
+        o.field_str("name", t.name)
+        opt_str(mut o, "title", t.title)
+        o.field_str("description", t.description)
+        o.field_array("delivery") { mut d =>
+            if t.poll && t.replay { d.str("poll") }
+            if t.push { d.str("push") }
+            if t.webhook { d.str("webhook") }
+        }
+        o.field_raw("inputSchema", t.input_schema)?
+        o.field_raw("payloadSchema", t.payload_schema)?
+        opt_raw(mut o, "_meta", t.meta)?
+    }
+}
+
+priv fn put_cursor(mut o: std.json.Writer, cursor: str, replay: bool) {
+    if replay { o.field_str("cursor", cursor) } else { o.field_null("cursor") }
+}
+
+priv fn run_poll(call: Call, options: Options, cx: Context) -> str needs { Handler, EventLog, std.sys.Clock } fails { RpcError, std.json.Bad } {
+    let (_, i) = read_interest(call, cx, "poll")?
+    let (cursor, lost) = start_of(call.params, i.replay)?
+    let most = std.num.clamp(millis_in(call.params, "maxEvents")? ?? 100, 1, 1000)
+    let found: Vec<Event> = []
+    let more = false
+    // After a gap the client first learns where it stands, and then asks for what follows.
+    if lost { more = EventLog.read(cursor, 0).more } else if i.replay {
+        let looked: u64 = 0
+        loop {
+            let page = EventLog.read(cursor, 200)
+            more = page.more
+            for at in 0..page.items.len() {
+                if page.items[at].event.name == i.name {
+                    if Handler.event_for(i.principal, i.args, page.items[at].event) is .Some(e) {
+                        if found.len() == most { more = true; break }
+                        found.push(e)
+                    }
+                }
+                cursor = page.items[at].cursor.clone()
+            }
+            looked += page.items.len()
+            if found.len() == most || !page.more || looked >= 5_000 { break }
+        }
+    }
+    result_with("complete", "") { mut o =>
+        o.field_array("events") { mut a => for e in found { a.object { mut w => put_event(mut w, e)? } } }
+        put_cursor(mut o, cursor, i.replay)
+        o.field_bool("truncated", lost)
+        o.field_bool("hasMore", more)
+        o.field_u64("nextPollMs", options.event_poll_ms)
+    }?
+}
+
+priv fn check_quota(t: EventType, principal: str) needs { Events } fails { RpcError } {
+    if t.max_subscriptions > 0 && Events.count(t.name, principal) >= t.max_subscriptions { fail quota_error(t) }
+}
+
+priv fn quota_error(t: EventType) -> RpcError {
+    RpcError {
+        code: RESOURCE_EXHAUSTED,
+        message: "Too many subscriptions to ${t.name}",
+        data: "{\"limit\":\"subscriptions\",\"max\":${if t.max_subscriptions > 0 { t.max_subscriptions } else { MAX_HOOKS }}}",
+    }
+}
+
+priv fn run_stream(call: Call, cx: Context) -> Held needs { Handler, EventLog, Events, std.sys.Clock } fails { RpcError } {
+    let (t, i) = read_interest(call, cx, "push")?
+    let beat = std.num.clamp(millis_in(call.params, "heartbeatMs")? ?? 30_000, 1_000, 60_000)
+    let (cursor, lost) = start_of(call.params, i.replay)?
+    let .Some(key) = Events.open_stream(call.id, i, cursor, lost, beat, t.max_subscriptions, std.sync.Sink.share(cx.out)) else { fail quota_error(t) }
+    .Streaming(key)
+}
+
+priv const MIN_TTL_MS: u64 = 60_000
+/// The webhooks one caller may have, whatever their types allow.
+priv const MAX_HOOKS: u64 = 1_000
+priv const MAX_HOOK_ARGS: u64 = 65_536
+
+priv fn run_subscribe(call: Call, options: Options, cx: Context) -> str
+    needs { Handler, EventLog, Events, Webhooks, std.sys.Random, std.sys.Clock }
+    fails { RpcError, std.json.Bad }
+{
+    // Without a caller in its key, anyone could guess a subscription and take it over.
+    if cx.principal.is_empty() { fail RpcError.forbidden("Webhooks need an authenticated caller") }
+    let (t, i) = read_interest(call, cx, "webhook")?
+    let .Some(d) = call.params.get_view("delivery") else { fail RpcError.invalid_params("delivery must be an object") }
+    let mode = text_field(d, "mode") ?? "webhook"
+    if mode != "webhook" { fail unsupported_mode(std.text.show(mode)) }
+    let url = need_text(d, "url")?
+    // They are kept for as long as the subscription is.
+    if i.args.encode().len() > MAX_HOOK_ARGS { fail RpcError.invalid_params("arguments are too large") }
+    let secret = need_text(d, "secret")?
+    if webhook_key(secret) is .None {
+        fail RpcError.invalid_params("delivery.secret must be whsec_ followed by the base64 of 24 to 64 random bytes")
+    }
+    let rule = Webhooks.rule(cx.principal, url)
+    if rule.trust is .Refuse { fail RpcError.invalid_params("delivery.url is not accepted") }
+    let host = check_callback(url, rule)?
+    let (cursor, lost) = start_of(call.params, i.replay)?
+    if Events.find_webhook(cx.principal, url, i.name, i.args) is .None { check_quota(t, i.principal)? }
+    let id = webhook_id(cx.principal, url, i.name, i.args)
+    verify_callback(i, url, secret, id, host, rule)?
+    // An explicit null asks for no expiry, which a server without durable storage cannot promise.
+    let ttl = std.num.clamp(millis_in(call.params, "ttlMs")? ?? options.webhook_ttl_ms, MIN_TTL_MS, options.webhook_max_ttl_ms)
+    let .Some(g) = Events.put_webhook(NewWebhook { interest: i.clone(), url, secret, cursor, ttl_ms: ttl, limit: t.max_subscriptions }) else { fail quota_error(t) }
+    let fresh = g.status.is_empty()
+    result_with("complete", "") { mut o =>
+        o.field_str("id", g.id)
+        o.field_str("refreshBefore", std.time.format_rfc3339(g.expires))
+        put_cursor(mut o, g.cursor, i.replay)
+        // A live subscription goes on from where it is, so nothing was skipped.
+        o.field_bool("truncated", lost && fresh)
+        opt_raw(mut o, "deliveryStatus", g.status)?
+    }?
+}
+
+priv fn run_unsubscribe(call: Call, cx: Context) -> str needs { Handler, Events } fails { RpcError, std.json.Bad } {
+    if cx.principal.is_empty() { fail RpcError.forbidden("Webhooks need an authenticated caller") }
+    let name = need_text(call.params, "name")?
+    let args = arguments_of(call.params)?
+    if call.headers is .Some(h) {
+        if find_event(cx.principal, name) is .Some(t) { check_param_headers(h, std.json.Value.parse(t.input_schema)?, args)? }
+    }
+    let .Some(d) = call.params.get_view("delivery") else { fail RpcError.invalid_params("delivery must be an object") }
+    let url = need_text(d, "url")?
+    let gone = if Events.find_webhook(cx.principal, url, name, args) is .Some(id) { Events.drop_webhook(id) } else { false }
+    if !gone { fail RpcError { code: NOT_FOUND, message: "No such subscription", data: "{\"kind\":\"subscription\"}" } }
+    result_with("complete", "") { mut _o => () }?
+}

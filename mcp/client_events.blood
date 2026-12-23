@@ -1,0 +1,381 @@
+/// The Events extension, `io.modelcontextprotocol/events`: things that happen elsewhere, by polling,
+/// on a stream, or by webhook. `Client.discover` says whether a server has it.
+///
+/// A cursor is a position in the events of one subscription. Store the newest you were given, and hand
+/// it back to go on from there. The same event can still come twice, so recognize it by its `id`. No
+/// cursor means that this event type cannot be caught up on, and what happens while you are not
+/// connected is lost without notice.
+///
+/// Events come from outside. Treat them like the results of tools.
+namespace mcp.client
+
+/// Where to start.
+pub struct Since {
+    /// The last cursor you were given. Nothing starts now.
+    pub cursor: Option<str> = .None,
+    /// Skips what is older than this, and reports that as a gap.
+    pub max_age_ms: Option<u64> = .None,
+}
+
+pub struct EventPage {
+    pub events: Vec<mcp.Event>,
+    /// Store it once you are done with `events`.
+    pub cursor: Option<str>,
+    /// Events were missed and will not come. Fetch the current state some other way if it matters.
+    pub gap: bool,
+    /// How long to wait before asking again. `0` if there is more already.
+    pub wait_ms: u64,
+}
+
+/// What comes on a stream. Store each cursor once you are done with what came before it.
+pub enum Arrival {
+    /// Always the first: events after this position will come. With `gap`, some before it were
+    /// missed and will not come. It comes again whenever that happens.
+    Active { cursor: Option<str>, gap: bool },
+    Event { event: mcp.Event, cursor: Option<str> },
+    /// Nothing happened up to here.
+    Quiet { cursor: Option<str> },
+    /// Something failed for now. The subscription goes on.
+    Trouble(mcp.RpcError),
+}
+
+/// The event types a server offers, across pages. `replay` and `max_subscriptions` are not known to
+/// clients. Those that break the rules for HTTP headers are left out, with a warning.
+pub fn Client.list_events(c: Client) -> Vec<mcp.EventType>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let out: Vec<mcp.EventType> = []
+    let seen: Map<str, Vec<mcp.Mirror>> = Map.new()
+    for v in list_all(c, "events/list", "events")? {
+        let .Some(t) = read_event_type(v) else {
+            App.warn("ignored an event type without a name or an input schema")
+            continue
+        }
+        let mirrors = mcp.mirrors_of(std.json.Value.parse(t.input_schema) ?? .Null) catch {
+            mcp.BadMirror { reason } => {
+                App.warn(printable("ignored the event type ${t.name}: $reason"))
+                continue
+            }
+        }
+        let _ = seen.insert(t.name.clone(), mirrors)
+        out.push(t)
+    }
+    c.event_mirrors.with { mut m => m = seen.clone() }
+    out
+}
+
+/// Asks for events once. The first time, without a cursor, there are none, only a cursor for the next
+/// time. `max` limits how many come at once, and `0` leaves that to the server.
+pub fn Client.poll_events(c: Client, name: str, args: std.json.Value, since: Since = Since {}, max: u64 = 0) -> EventPage
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let more: str = if max == 0 { "" } else { ",\"maxEvents\":$max" }
+    let r = ask_events(c, "events/poll", name, args, event_params(name, args, since, more)?)?
+    let .Some(all) = r.get_view("events") else { fail .Protocol("the answer to events/poll has no events") }
+    let events: Vec<mcp.Event> = []
+    for i in 0..all.len() {
+        if all.at_view(i) is .Some(v) { if read_event(v, name) is .Some(e) { events.push(e.clone()) } }
+    }
+    let cursor = mcp.text_field(r, "cursor")
+    let gap = is_gap(r, since.cursor, cursor)
+    let wait = std.num.clamp(millis_of(r, "nextPollMs") ?? 5_000, 1_000, 3_600_000)
+    // "More", but from the same place and with nothing to show for it, would go round and round.
+    if is_true(r, "hasMore") && (!events.is_empty() || cursor != since.cursor) { wait = 0 }
+    EventPage { events, cursor, gap, wait_ms: wait }
+}
+
+/// Subscribes on a stream, and calls `each` with everything that comes until it returns false. Blocks
+/// meanwhile. To stop a quiet stream, cancel the task that this runs in.
+///
+/// When the connection breaks, this fails with `Failure.Network`. Wait a moment and call it again with
+/// the last cursor you were given. If the server cannot go on from there, the first arrival has `gap`
+/// set. If the server ends the subscription for a reason, such as access that was taken away, that is
+/// `Failure.Rpc`.
+///
+/// `beat_ms` is how often the server should show that it is alive. It may decide otherwise. After three
+/// beats without a sign of life the connection counts as lost.
+pub fn Client.stream_events(c: Client, name: str, args: std.json.Value, since: Since = Since {}, beat_ms: u64 = 15_000, each: |Arrival| -> bool) -> Ending
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let beat = std.num.clamp(beat_ms, 1_000, MAX_BEAT_MS)
+    let r = StreamRun { since: since.clone(), quiet_ms: beat * 3 }
+    let relisted = false
+    loop {
+        let params = event_params(name, args, r.since, ",\"heartbeatMs\":$beat")?
+        r.active = false
+        r.slower = false
+        match (try stream_once(c, name, args, params, mut r) { a => each(a) }) {
+            .Ok(.Some(end)) => return end,
+            // The server beats less often than this connection was made to put up with.
+            .Ok(.None) => (),
+            .Err(.Rpc(e)) => {
+                if e.code != mcp.HEADER_MISMATCH || relisted || r.active { fail .Rpc(e.clone()) }
+                relisted = true
+                let _ = c.list_events()?
+            }
+            .Err(e) => fail e,
+        }
+    }
+}
+
+/// The slowest beat this client waits for.
+priv const MAX_BEAT_MS: u64 = 600_000
+
+/// What a stream remembers from one connection to the next.
+priv struct StreamRun {
+    since: Since,
+    quiet_ms: u64,
+    active: bool = false,
+    /// This connection was given up for a more patient one.
+    slower: bool = false,
+    /// A gap that has not been passed on yet.
+    gap: bool = false,
+    ended: Option<mcp.RpcError> = .None,
+}
+
+/// One connection. Nothing if it has to be made again.
+priv fn stream_once(c: Client, name: str, args: std.json.Value, params: str, mut r: StreamRun, each: |Arrival| -> bool) -> Option<Ending>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let patience = Patience { quiet_ms: r.quiet_ms, total_ms: 0, first_ms: c.config.quiet_ms }
+    let open = std.time.Timer.start()
+    let late = false
+    let warned = false
+    let got = follow_for(c, "events/stream", params, event_headers(c, name, args)?, patience) { id, method, p =>
+        if !r.active && patience.first_ms > 0 && open.elapsed_ms() > patience.first_ms {
+            late = true
+            return false
+        }
+        if !method.starts_with("notifications/events/") { return true }
+        if !is_about(p, id) {
+            if !warned { App.warn("ignored an event that is not about this subscription") }
+            warned = true
+            return true
+        }
+        let cursor = mcp.text_field(p, "cursor")
+        if method == "notifications/events/active" {
+            r.gap = r.gap || is_gap(p, r.since.cursor, cursor)
+            let beat = std.num.min(millis_of(p, "heartbeatMs") ?? 0, MAX_BEAT_MS)
+            if beat * 3 > r.quiet_ms {
+                // At least doubling keeps a server from asking for this again and again.
+                r.quiet_ms = std.num.min(std.num.max(beat * 3, r.quiet_ms * 2), MAX_BEAT_MS * 3)
+                if cursor is .Some(_) { r.since = Since { cursor: cursor.clone() } }
+                r.slower = true
+                return false
+            }
+            r.active = true
+            let gap = r.gap
+            r.gap = false
+            return each(.Active { cursor, gap })
+        }
+        if !r.active { return true }
+        match method {
+            "notifications/events/event" => if read_event(p, name) is .Some(e) { each(.Event { event: e.clone(), cursor }) } else { true },
+            "notifications/events/heartbeat" => each(.Quiet { cursor }),
+            "notifications/events/error" => each(.Trouble(error_in(p))),
+            "notifications/events/terminated" => {
+                r.ended = .Some(error_in(p))
+                false
+            }
+            _ => true,
+        }
+    }?
+    if r.ended is .Some(e) { fail .Rpc(e.clone()) }
+    if r.slower { return .None }
+    if late || (got is .Some(_) && !r.active) { fail .Protocol("it never confirmed the subscription") }
+    .Some(if got is .Some(_) { .ByServer } else { .Stopped })
+}
+
+/// Where a server should send events.
+pub struct Hook {
+    /// Must be `https`, unless it is on this machine.
+    pub url: str,
+    /// From `new_secret`. The receiver needs it to tell real events from forged ones.
+    pub secret: str,
+    pub lasts: Lifetime = .Usual,
+}
+
+@derive(Copy)
+pub enum Lifetime {
+    /// As long as the server thinks is right.
+    Usual,
+    /// About this many milliseconds.
+    For(u64),
+    /// Until you unsubscribe. Servers may grant less.
+    Forever,
+}
+
+pub struct Subscription {
+    /// Names the subscription in each delivery. Stays the same when you renew it.
+    pub id: str,
+    /// Subscribe again well before this, with the newest cursor, or it ends. The time is by the server's
+    /// clock. Nothing means that it does not end.
+    pub refresh_before: Option<std.time.Timestamp>,
+    pub cursor: Option<str>,
+    pub gap: bool,
+    /// How deliveries have been going, if the server says so.
+    pub status: Option<HookStatus>,
+}
+
+pub struct HookStatus {
+    /// Whether the server was still trying. Renewing makes it try again.
+    pub active: bool,
+    pub last_delivery: Option<std.time.Timestamp>,
+    /// `"connection_refused"`, `"timeout"`, `"tls_error"`, `"http_4xx"`, `"http_5xx"`,
+    /// `"challenge_failed"`, or empty.
+    pub last_error: str,
+    pub failed_since: Option<std.time.Timestamp>,
+    /// Events are late because the server limits itself.
+    pub throttled: bool,
+}
+
+/// Has the server send events to a webhook. The server first makes the endpoint prove that it wants
+/// them, during this call, so the receiver must be ready before: see `receive`.
+///
+/// Call it again with the same name, arguments and URL to renew, and with a new secret to change the
+/// secret. For some minutes after that, deliveries are signed with both.
+pub fn Client.subscribe_webhook(c: Client, name: str, args: std.json.Value, hook: Hook, since: Since = Since {}) -> Subscription
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    if !is_safe(hook.url, true) { fail .Invalid("a webhook must be an https URL") }
+    if mcp.webhook_key(hook.secret) is .None { fail .Invalid("the webhook's secret is not one that new_secret makes") }
+    if !is_safe(c.config.url, true) { fail .Invalid("a secret may only be sent over https, or to this machine") }
+    let ttl: str = match hook.lasts {
+        .Usual => "",
+        .For(ms) => ",\"ttlMs\":$ms",
+        .Forever => ",\"ttlMs\":null",
+    }
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("mode", "webhook")
+        o.field_str("url", hook.url)
+        o.field_str("secret", hook.secret)
+    }
+    let r = ask_events(c, "events/subscribe", name, args, event_params(name, args, since, ",\"delivery\":${w.finish()}$ttl")?)?
+    let .Some(id) = mcp.text_field(r, "id") else { fail .Protocol("the answer to events/subscribe has no id") }
+    let refresh_before = time_in(r, "refreshBefore")
+    // Taking a date that makes no sense for "never" would let the subscription end unnoticed.
+    let forever = if r.get_view("refreshBefore") is .Some(v) { v.is_null() } else { false }
+    if refresh_before is .None && !forever { fail .Protocol("the answer to events/subscribe does not say how long it lasts") }
+    let cursor = mcp.text_field(r, "cursor")
+    let status: Option<HookStatus> = .None
+    if r.get_view("deliveryStatus") is .Some(s) {
+        if s.is_object() {
+            status = .Some(HookStatus {
+                active: is_true(s, "active"), last_delivery: time_in(s, "lastDeliveryAt"), last_error: mcp.text_field(s, "lastError") ?? "",
+                failed_since: time_in(s, "failedSince"), throttled: is_true(s, "throttled"),
+            })
+        }
+    }
+    Subscription { id, refresh_before, gap: is_gap(r, since.cursor, cursor), cursor, status }
+}
+
+/// Ends a webhook subscription, named by what it was made with. If there is none, that is `Failure.Rpc`
+/// with `mcp.NOT_FOUND`.
+pub fn Client.unsubscribe_webhook(c: Client, name: str, args: std.json.Value, url: str)
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let w = std.json.Writer.new()
+    w.object { mut o => o.field_str("url", url) }
+    let _ = ask_events(c, "events/unsubscribe", name, args, "${event_target(name, args)?},\"delivery\":${w.finish()}}")?
+}
+
+/// The members every request about one subscription starts with, without the closing brace.
+priv fn event_target(name: str, args: std.json.Value) -> str fails { Failure } {
+    if !args.is_object() { fail .Invalid("an event's arguments must be an object") }
+    "{\"name\":${std.json.Value.Str(name.clone()).encode()},\"arguments\":${args.encode()}"
+}
+
+/// `more` is further members, each after a comma.
+priv fn event_params(name: str, args: std.json.Value, since: Since, more: str) -> str fails { Failure } {
+    let cursor: str = if since.cursor is .Some(at) { std.json.Value.Str(at.clone()).encode() } else { "null" }
+    let age: str = if since.max_age_ms is .Some(ms) { ",\"maxAgeMs\":$ms" } else { "" }
+    "${event_target(name, args)?},\"cursor\":$cursor$age$more}"
+}
+
+priv fn event_headers(c: Client, name: str, args: std.json.Value) -> Vec<(str, str)> fails { Failure } {
+    let all = c.event_mirrors.with { mut m => m.lookup(name) } ?? []
+    mcp.mirror_headers(all, args) catch { mcp.BadMirror { reason } => fail .Invalid(reason) }
+}
+
+/// Sends a request about one subscription, and looks at the event types again if its headers are wrong.
+priv fn ask_events(c: Client, method: str, name: str, args: std.json.Value, params: str) -> std.json.Value
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let r = match (try send(c, method, params, event_headers(c, name, args)?)) {
+        .Ok(v) => v,
+        .Err(.Rpc(e)) => {
+            if e.code != mcp.HEADER_MISMATCH { fail .Rpc(e.clone()) }
+            c.list_events()?
+            send(c, method, params, event_headers(c, name, args)?)?
+        }
+        .Err(e) => fail e,
+    }
+    if (mcp.text_field(r, "resultType") ?? "complete") != "complete" { fail .Protocol("unexpected result type for $method") }
+    r
+}
+
+/// Whether `v` says that events were skipped. Without any cursor there is no position to skip from.
+priv fn is_gap(v: std.json.Value, before: Option<str>, after: Option<str>) -> bool {
+    is_true(v, "truncated") && (before is .Some(_) || after is .Some(_))
+}
+
+priv fn error_in(v: std.json.Value) -> mcp.RpcError {
+    if v.get_view("error") is .Some(e) { mcp.read_error(e) } else { mcp.RpcError.internal("the server did not say why") }
+}
+
+priv fn time_in(v: std.json.Value, key: str) -> Option<std.time.Timestamp> {
+    let .Some(text) = mcp.text_field(v, key) else { return .None }
+    (try std.time.parse_rfc3339(text)).ok()
+}
+
+priv fn read_event_type(v: std.json.Value) -> Option<mcp.EventType> {
+    let .Some(name) = mcp.text_field(v, "name") else { return .None }
+    let .Some(schema) = v.get_view("inputSchema") else { return .None }
+    let ways = texts(v, "delivery")
+    let t = mcp.EventType {
+        name, title: mcp.text_field(v, "title") ?? "", description: mcp.text_field(v, "description") ?? "", input_schema: schema.encode(),
+        poll: ways.contains("poll"), push: ways.contains("push"), webhook: ways.contains("webhook"),
+    }
+    if v.get_view("payloadSchema") is .Some(p) { t.payload_schema = p.encode() }
+    if v.get_view("_meta") is .Some(m) { t.meta = m.encode() }
+    .Some(t)
+}
+
+/// An event called `name`. An empty `name` takes any.
+priv fn read_event(v: std.json.Value, name: str) -> Option<mcp.Event> needs { App } {
+    let e = event_of(v)
+    if e is .Some(got) { if name.is_empty() || got.name == name { return .Some(got.clone()) } }
+    App.warn("ignored an event that has no id or data, or was not subscribed to")
+    .None
+}
+
+priv fn event_of(v: std.json.Value) -> Option<mcp.Event> {
+    let id = mcp.text_field(v, "eventId") ?? ""
+    let name = mcp.text_field(v, "name") ?? ""
+    let .Some(data) = v.get_view("data") else { return .None }
+    if id.is_empty() || name.is_empty() || !data.is_object() { return .None }
+    let e = mcp.Event { name, id, data: data.encode(), at: time_in(v, "timestamp") }
+    // The server's own mark on a stream is no part of the event.
+    if v.get_view("_meta") is .Some(.Object { keys, values }) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        let any = false
+        for i in 0..keys.len() {
+            if keys[i] != "io.modelcontextprotocol/subscriptionId" {
+                w.field_raw(keys[i], values[i].encode()) ?? ()
+                any = true
+            }
+        }
+        w.end_object()
+        if any { e.meta = w.finish() }
+    }
+    .Some(e)
+}

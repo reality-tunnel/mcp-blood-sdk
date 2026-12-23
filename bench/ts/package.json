@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@hono/node-server": "^1",
+    "@modelcontextprotocol/hono": "^2",
+    "@modelcontextprotocol/server": "2.6.0",
+    "hono": "^4",
+    "zod": "^4"
+  }
+}

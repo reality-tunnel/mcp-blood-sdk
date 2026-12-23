@@ -1,0 +1,201 @@
+/// Reads the types in `types.blood` from what a server sent. The opposite of `encode.blood`.
+///
+/// Missing optional fields read as empty. Something that lacks a required field, or content of a
+/// kind this SDK does not know, reads as nothing.
+namespace mcp
+
+priv fn text_or(v: std.json.Value, key: str) -> str { text_field(v, key) ?? "" }
+
+/// The member `key` as raw JSON.
+priv fn raw_or(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(m) { m.encode() } else { "" }
+}
+
+priv fn bool_in(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(m) { m.as_bool() } else { .None }
+}
+
+priv fn count_in(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(m) = v.get_view(key) else { return .None }
+    let n = m.as_i64() ?? -1
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+
+priv fn read_icons(v: std.json.Value) -> Vec<Icon> {
+    let out: Vec<Icon> = []
+    let .Some(all) = v.get_view("icons") else { return out }
+    for i in 0..all.len() {
+        if all.at_view(i) is .Some(m) {
+            if text_field(m, "src") is .Some(src) {
+                out.push(Icon { src, mime_type: text_or(m, "mimeType"), sizes: texts_in(m, "sizes"), theme: text_or(m, "theme") })
+            }
+        }
+    }
+    out
+}
+
+priv fn read_role(s: str) -> Option<Role> {
+    match s {
+        "user" => .Some(.User),
+        "assistant" => .Some(.Assistant),
+        _ => .None,
+    }
+}
+
+priv fn read_annotations(v: std.json.Value) -> Option<Annotations> {
+    let .Some(m) = v.get_view("annotations") else { return .None }
+    let audience: Vec<Role> = []
+    for r in texts_in(m, "audience") {
+        if read_role(r) is .Some(role) { audience.push(role) }
+    }
+    let priority: Option<f64> = if m.get_view("priority") is .Some(p) { p.as_f64() } else { .None }
+    .Some(Annotations { audience, priority, last_modified: text_or(m, "lastModified") })
+}
+
+pub fn read_tool(v: std.json.Value) -> Option<Tool> {
+    let .Some(name) = text_field(v, "name") else { return .None }
+    let schema = raw_or(v, "inputSchema")
+    if schema.is_empty() { return .None }
+    let t = Tool {
+        name, title: text_or(v, "title"), description: text_or(v, "description"), input_schema: schema,
+        output_schema: raw_or(v, "outputSchema"), icons: read_icons(v), meta: raw_or(v, "_meta"),
+    }
+    if v.get_view("annotations") is .Some(a) {
+        t.annotations = .Some(ToolAnnotations {
+            title: text_or(a, "title"), read_only: bool_in(a, "readOnlyHint"), destructive: bool_in(a, "destructiveHint"),
+            idempotent: bool_in(a, "idempotentHint"), open_world: bool_in(a, "openWorldHint"),
+        })
+    }
+    .Some(t)
+}
+
+pub fn read_resource(v: std.json.Value) -> Option<Resource> {
+    let .Some(uri) = text_field(v, "uri") else { return .None }
+    .Some(Resource {
+        uri, name: text_or(v, "name"), title: text_or(v, "title"), description: text_or(v, "description"), mime_type: text_or(v, "mimeType"),
+        size: count_in(v, "size"), annotations: read_annotations(v), icons: read_icons(v), meta: raw_or(v, "_meta"),
+    })
+}
+
+pub fn read_template(v: std.json.Value) -> Option<ResourceTemplate> {
+    let .Some(uri_template) = text_field(v, "uriTemplate") else { return .None }
+    .Some(ResourceTemplate {
+        uri_template, name: text_or(v, "name"), title: text_or(v, "title"), description: text_or(v, "description"),
+        mime_type: text_or(v, "mimeType"), annotations: read_annotations(v), icons: read_icons(v), meta: raw_or(v, "_meta"),
+    })
+}
+
+pub fn read_prompt(v: std.json.Value) -> Option<Prompt> {
+    let .Some(name) = text_field(v, "name") else { return .None }
+    let arguments: Vec<PromptArgument> = []
+    if v.get_view("arguments") is .Some(all) {
+        for i in 0..all.len() {
+            if all.at_view(i) is .Some(m) {
+                if text_field(m, "name") is .Some(n) {
+                    arguments.push(PromptArgument { name: n, title: text_or(m, "title"), description: text_or(m, "description"), required: bool_in(m, "required") ?? false })
+                }
+            }
+        }
+    }
+    .Some(Prompt { name, title: text_or(v, "title"), description: text_or(v, "description"), arguments, icons: read_icons(v), meta: raw_or(v, "_meta") })
+}
+
+priv fn bytes_in(v: std.json.Value, key: str) -> Option<Vec<u8>> {
+    let .Some(text) = text_field(v, key) else { return .None }
+    (try std.enc.base64_decode_vec(text, std.enc.Base64.Standard)).ok()
+}
+
+pub fn read_contents(v: std.json.Value) -> Option<ResourceContents> {
+    let .Some(uri) = text_field(v, "uri") else { return .None }
+    let body: Body = if text_field(v, "text") is .Some(t) { .Text(t) } else if bytes_in(v, "blob") is .Some(b) { .Blob(b) } else { return .None }
+    .Some(ResourceContents { uri, mime_type: text_or(v, "mimeType"), body, meta: raw_or(v, "_meta") })
+}
+
+pub fn read_content(v: std.json.Value) -> Option<Content> {
+    let kind: ContentKind = match text_or(v, "type") {
+        "text" => .Text(text_or(v, "text")),
+        "image" => {
+            let .Some(data) = bytes_in(v, "data") else { return .None }
+            .Image { data, mime_type: text_or(v, "mimeType") }
+        }
+        "audio" => {
+            let .Some(data) = bytes_in(v, "data") else { return .None }
+            .Audio { data, mime_type: text_or(v, "mimeType") }
+        }
+        "resource_link" => {
+            let .Some(r) = read_resource(v) else { return .None }
+            .Link(r)
+        }
+        "resource" => {
+            let .Some(m) = v.get_view("resource") else { return .None }
+            let .Some(c) = read_contents(m) else { return .None }
+            .Embedded(c)
+        }
+        _ => return .None,
+    }
+    .Some(Content { kind, annotations: read_annotations(v), meta: raw_or(v, "_meta") })
+}
+
+pub fn read_tool_result(v: std.json.Value) -> ToolResult {
+    let content: Vec<Content> = []
+    if v.get_view("content") is .Some(all) {
+        for i in 0..all.len() {
+            if all.at_view(i) is .Some(m) {
+                if read_content(m) is .Some(c) { content.push(c) }
+            }
+        }
+    }
+    ToolResult { content, structured: raw_or(v, "structuredContent"), is_error: bool_in(v, "isError") ?? false, meta: raw_or(v, "_meta") }
+}
+
+pub fn read_prompt_result(v: std.json.Value) -> PromptResult {
+    let messages: Vec<PromptMessage> = []
+    if v.get_view("messages") is .Some(all) {
+        for i in 0..all.len() {
+            if all.at_view(i) is .Some(m) {
+                if m.get_view("content") is .Some(raw) {
+                    if read_role(text_or(m, "role")) is .Some(role) {
+                        if read_content(raw) is .Some(content) { messages.push(PromptMessage { role, content }) }
+                    }
+                }
+            }
+        }
+    }
+    PromptResult { description: text_or(v, "description"), messages, meta: raw_or(v, "_meta") }
+}
+
+pub fn read_read_result(v: std.json.Value) -> ReadResult {
+    let contents: Vec<ResourceContents> = []
+    if v.get_view("contents") is .Some(all) {
+        for i in 0..all.len() {
+            if all.at_view(i) is .Some(m) {
+                if read_contents(m) is .Some(c) { contents.push(c) }
+            }
+        }
+    }
+    ReadResult { contents, meta: raw_or(v, "_meta") }
+}
+
+/// A question a server put into an `input_required` result.
+pub fn read_input_request(key: str, v: std.json.Value) -> Option<InputRequest> {
+    let method = text_or(v, "method")
+    let none: std.json.Value = .Null
+    let p: view std.json.Value = if v.get_view("params") is .Some(m) { m } else { none }
+    let kind: InputKind = match method {
+        "elicitation/create" => match text_field(p, "mode") ?? "form" {
+            "form" => .Form { message: text_or(p, "message"), schema: raw_or(p, "requestedSchema") },
+            "url" => .Url { message: text_or(p, "message"), url: text_or(p, "url") },
+            _ => return .None,
+        },
+        "sampling/createMessage" => .Sampling { params: p.encode() },
+        "roots/list" => .Roots,
+        _ => return .None,
+    }
+    .Some(InputRequest { key: key.clone(), kind })
+}
+
+/// The error object of a JSON-RPC response.
+pub fn read_error(v: std.json.Value) -> RpcError {
+    let code: i64 = if v.get_view("code") is .Some(c) { c.as_i64() ?? INTERNAL_ERROR } else { INTERNAL_ERROR }
+    RpcError { code, message: text_or(v, "message"), data: raw_or(v, "data") }
+}

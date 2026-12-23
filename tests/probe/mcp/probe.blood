@@ -1,0 +1,160 @@
+/// For the property tests in `tests/tear`: runs one function of this package on JSON input and
+/// returns its outcome as JSON. Not part of the API.
+namespace mcp
+
+priv fn probe_bytes(v: std.json.Value, key: str) -> Vec<u8> {
+    std.enc.base64_decode_vec(text_or(v, key), std.enc.Base64.Standard) ?? []
+}
+
+priv fn probe_member(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(m) { m.to_owned() } else { .Null }
+}
+
+priv fn probe_fail(kind: str, reason: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut o => o.field_str(kind, reason) }
+    w.finish()
+}
+
+priv fn probe_schema(v: std.json.Value) -> str {
+    let got = validate(probe_member(v, "schema"), probe_member(v, "value")) catch { SchemaError { reason } => return probe_fail("unusable", reason) }
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_bool("valid", got is .None)
+        if got is .Some(why) { o.field_str("why", why) }
+    }
+    w.finish()
+}
+
+/// What a value becomes as a header, and what the server reads back from that.
+priv fn probe_header(v: std.json.Value) -> str {
+    let text = std.text.from_utf8_lossy(probe_bytes(v, "text"))
+    let sent = encode_header_value(text)
+    let back = decode_value("h", sent) catch { RpcError { message, .. } => return probe_fail("refused", message) }
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("sent", sent)
+        o.field_str("back", base64(back))
+        o.field_str("given", base64(text))
+    }
+    w.finish()
+}
+
+/// The headers a client sends for `args` under `schema`, and whether the server accepts them.
+priv fn probe_mirror(v: std.json.Value) -> str {
+    let schema = probe_member(v, "schema")
+    let args = probe_member(v, "args")
+    let all = mirrors_of(schema) catch { BadMirror { reason } => return probe_fail("bad", reason) }
+    let sent = mirror_headers(all, args) catch { BadMirror { reason } => return probe_fail("unsendable", reason) }
+    let h = Headers {}
+    // A header loses the whitespace around its value on the way.
+    for pair in sent { h.all.push((std.text.ascii_lower_str(pair.0), pair.1.trim())) }
+    let verdict: str = ""
+    check_param_headers(h, schema, args) catch { RpcError { message, .. } => verdict = message }
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_array("headers") { mut a =>
+            for pair in sent { a.array { mut p =>
+                p.str(pair.0)
+                p.str(pair.1)
+            } }
+        }
+        o.field_str("server", verdict)
+    }
+    w.finish()
+}
+
+/// Whether the server accepts `Mcp-Name: encode_header_value(name)` for a call of that tool.
+priv fn probe_name(v: std.json.Value) -> str {
+    let h = Headers {}
+    h.all.push(("mcp-protocol-version", PROTOCOL_VERSION))
+    h.all.push(("mcp-method", "tools/call"))
+    h.all.push(("mcp-name", encode_header_value(text_or(v, "name")).trim()))
+    let verdict: str = ""
+    check_standard_headers(h, "tools/call", v, PROTOCOL_VERSION) catch { RpcError { message, .. } => verdict = message }
+    probe_fail("server", verdict)
+}
+
+priv fn probe_parse(v: std.json.Value) -> str {
+    let w = std.json.Writer.new()
+    match (try parse_message(probe_bytes(v, "bytes"))) {
+        .Err(bad) => w.object { mut o =>
+            o.field_str("kind", "bad")
+            if bad.id is .Some(id) { o.field_str("id", id) }
+            o.field_i64("code", bad.error.code)
+            o.field_str("line", encode_error(bad.id, bad.error))
+        },
+        .Ok(.Notification { method, params }) => w.object { mut o =>
+            o.field_str("kind", "notification")
+            o.field_str("method", method)
+            o.field_str("params", params.encode())
+            o.field_str("line", encode_notification(method, if params.is_null() { "{}" } else { params.encode() }))
+        },
+        .Ok(.Request { id, method, params }) => w.object { mut o =>
+            o.field_str("kind", "request")
+            o.field_str("id", id)
+            o.field_str("method", method)
+            o.field_str("params", params.encode())
+            o.field_str("result", encode_result(id, if params.is_null() { "{}" } else { params.encode() }))
+            o.field_str("error", encode_error(.Some(id), RpcError { code: INVALID_PARAMS, message: method.clone(), data: params.encode() }))
+        },
+    }
+    w.finish()
+}
+
+/// Reads `value` as the type `what` names and writes it again.
+priv fn probe_trip(v: std.json.Value) -> str {
+    let value = probe_member(v, "value")
+    let w = std.json.Writer.new()
+    let done: Option<std.json.Bad> = (try probe_write(text_or(v, "what"), value, mut w)).err()
+    if done is .Some(_) { return probe_fail("unwritable", "") }
+    let text = w.finish()
+    if text.is_empty() { "null" } else { text }
+}
+
+priv fn probe_write(what: str, value: std.json.Value, mut w: std.json.Writer) fails { std.json.Bad } {
+    match what {
+        "tool" => if read_tool(value) is .Some(t) { put_tool(mut w, t)? },
+        "resource" => if read_resource(value) is .Some(r) { put_resource(mut w, r)? },
+        "template" => if read_template(value) is .Some(t) { put_template(mut w, t)? },
+        "prompt" => if read_prompt(value) is .Some(p) { put_prompt(mut w, p)? },
+        "content" => if read_content(value) is .Some(c) { put_content(mut w, c)? },
+        "contents" => if read_contents(value) is .Some(c) { put_contents(mut w, c)? },
+        "tool_result" => {
+            let r = read_tool_result(value)
+            w.object { mut o => put_tool_result(mut o, r)? }
+        }
+        "prompt_result" => {
+            let r = read_prompt_result(value)
+            w.object { mut o => put_prompt_result(mut o, r)? }
+        }
+        "error" => w.raw(error_object(read_error(value)))?,
+        _ => (),
+    }
+}
+
+/// Each kind of message around raw JSON as a handler may give it, line breaks and all.
+priv fn probe_lines(v: std.json.Value) -> str {
+    let raw = text_or(v, "raw")
+    let id = text_or(v, "id")
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("result", encode_result(id, raw))
+        o.field_str("notification", encode_notification(text_or(v, "method"), raw))
+        o.field_str("error", encode_error(.Some(id), RpcError { code: INVALID_PARAMS, message: text_or(v, "method"), data: raw }))
+    }
+    w.finish()
+}
+
+pub fn probe_run(v: std.json.Value) -> str {
+    match text_or(v, "op") {
+        "schema" => probe_schema(v),
+        "header" => probe_header(v),
+        "mirror" => probe_mirror(v),
+        "name" => probe_name(v),
+        "parse" => probe_parse(v),
+        "trip" => probe_trip(v),
+        "lines" => probe_lines(v),
+        _ => probe_fail("unknown", text_or(v, "op")),
+    }
+}

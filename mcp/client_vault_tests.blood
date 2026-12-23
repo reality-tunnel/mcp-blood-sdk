@@ -1,0 +1,138 @@
+namespace mcp.client
+
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 511 }
+
+/// Puts `text` in a file with these permissions.
+priv fn plant(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+test "secrets survive the vault, in a file for the owner alone" {
+    provide { std.sys.Host, App.Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("vault")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("a/b/secrets.json")?
+        provide { Vault.File(path) } {
+            assert Vault.load("k") == .None
+            Vault.save("k", "")
+            assert !std.sys.Fs.exists(path)?
+            Vault.save("k", "one \" \n é")
+            Vault.save("other", "two")
+            assert Vault.load("k") == .Some("one \" \n é") && Vault.load("other") == .Some("two")
+        }
+        assert mode_of(path)? == 384 && mode_of("$path.lock")? == 384 && mode_of(dir.join("a")?)? == 448 && mode_of(dir.join("a/b")?)? == 448
+        provide { Vault.File(path) } {
+            assert Vault.load("k") == .Some("one \" \n é")
+            Vault.save("k", "")
+            assert Vault.load("k") == .None && Vault.load("other") == .Some("two")
+        }
+        // No temporary files stay behind.
+        assert std.sys.Fs.list(dir.join("a/b")?)?.len() == 2
+    }
+}
+
+test "a file that others can read is left alone" {
+    provide { std.sys.Host, App.Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("vault")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for mode: u32 in [420u32, 416u32, 388u32] {
+            let path = dir.join("open-$mode")?
+            plant(path, "{\"k\":\"v\"}", mode)?
+            provide { Vault.File(path) } {
+                assert Vault.load("k") == .None
+                Vault.save("k", "new")
+            }
+            assert std.sys.Fs.read_text(path)? == "{\"k\":\"v\"}"
+        }
+        let real = dir.join("real")?
+        plant(real, "{\"k\":\"v\"}", 384)?
+        std.sys.Fs.symlink(real, dir.join("link")?)?
+        provide { Vault.File(dir.join("link")?) } {
+            assert Vault.load("k") == .None
+            Vault.save("k", "new")
+        }
+        assert std.sys.Fs.read_text(real)? == "{\"k\":\"v\"}"
+        provide { Vault.File(dir.path()) } { assert Vault.load("k") == .None }
+    }
+}
+
+test "a damaged file is replaced" {
+    provide { std.sys.Host, App.Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("vault")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("damaged")?
+        for text in ["", "{\"k\":\"v", "[]", "{\"k\":1}", "\u{0}\u{0}"] {
+            plant(path, text, 384)?
+            provide { Vault.File(path) } {
+                assert Vault.load("k") == .None
+                Vault.save("k", "new")
+                assert Vault.load("k") == .Some("new")
+            }
+            std.sys.Fs.remove(path)?
+        }
+    }
+}
+
+priv fn save_some(who: u64) needs { Vault } { for i in 0..10 { Vault.save("$who-$i", "secret") } }
+
+/// Two vaults on one file stand in for two programs: they share nothing but the file.
+priv fn save_from(path: str, first: u64) needs { std.sys.Fs, std.sys.Clock, App, std.tasks.Tasks } {
+    provide { Vault.File(path) } {
+        scope {
+            let a = fork { save_some(first) }
+            let b = fork { save_some(first + 1) }
+            a.join_ok()
+            b.join_ok()
+        }
+    }
+}
+
+test "threads and programs do not lose each other's secrets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, App.Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("vault")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("secrets.json")?
+        scope {
+            let a = fork { save_from(path, 0) }
+            let b = fork { save_from(path, 2) }
+            a.join_ok()
+            b.join_ok()
+        }
+        provide { Vault.File(path) } {
+            for who in 0..4 { for i in 0..10 { assert Vault.load("$who-$i") == .Some("secret") } }
+        }
+    }
+}
+
+/// Takes a turn, and counts how many have one at the same time.
+priv fn turn_from(path: str, busy: std.sync.Atomic<u64>, most: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Clock, App } {
+    provide { Vault.File(path) } {
+        for _i in 0..5 {
+            if !Vault.take_turn("k") { return most.store(99, .Release) }
+            let n = busy.fetch_add(1, .AcqRel) + 1
+            if n > most.load(.Acquire) { most.store(n, .Release) }
+            std.time.sleep(std.time.millis(2))
+            let _ = busy.fetch_sub(1, .AcqRel)
+            Vault.yield_turn("k")
+        }
+    }
+}
+
+test "programs take turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks, App.Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("vault")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("secrets.json")?
+        let busy: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let most: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        scope {
+            let a = fork { turn_from(path, busy, most) }
+            let b = fork { turn_from(path, busy, most) }
+            a.join_ok()
+            b.join_ok()
+        }
+        assert most.load(.Acquire) == 1
+    }
+}

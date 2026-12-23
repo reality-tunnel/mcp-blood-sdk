@@ -1,0 +1,92 @@
+/// Checks that the `Mcp-*` HTTP headers say the same thing as the request body.
+namespace mcp
+
+/// The request's `Mcp-*` headers: lower-case names, values without surrounding whitespace.
+pub struct Headers {
+    pub all: Vec<(str, str)> = [],
+}
+
+priv fn mismatch(message: str) -> RpcError {
+    RpcError { code: HEADER_MISMATCH, message: "Header mismatch: $message" }
+}
+
+priv fn Headers.find(h: Headers, name: str) -> Option<str> fails { RpcError } {
+    let hit: Option<str> = .None
+    for entry in h.all {
+        if entry.0 == name {
+            if hit is .Some(_) { fail mismatch("$name is repeated") }
+            hit = .Some(entry.1.clone())
+        }
+    }
+    if hit is .Some(v) {
+        for i in 0..v.len() {
+            let c = v.byte(i)
+            if (c < ' ' && c != '\t') || c > '~' { fail mismatch("$name contains invalid characters") }
+        }
+    }
+    hit
+}
+
+/// Undoes the `=?base64?...?=` form. Text without both markers is literal.
+priv fn decode_value(name: str, v: str) -> str fails { RpcError } {
+    if v.len() < 11 || !v.starts_with("=?base64?") || !v.ends_with("?=") { return v.clone() }
+    let raw = std.enc.base64_decode_vec(v[9..v.len() - 2], std.enc.Base64.Standard) catch {
+        std.Malformed { .. } => fail mismatch("$name is not valid base64"),
+    }
+    std.text.from_utf8(raw) catch { std.Malformed { .. } => fail mismatch("$name is not UTF-8") }
+}
+
+/// Checks the headers every request carries. `version` is the body's protocol version.
+priv fn check_standard_headers(h: Headers, method: str, params: std.json.Value, version: str) fails { RpcError } {
+    let sent = h.find("mcp-protocol-version")? ?? ""
+    if sent != version { fail mismatch("MCP-Protocol-Version '$sent' does not match body value '$version'") }
+    let named = h.find("mcp-method")? ?? ""
+    if named != method { fail mismatch("Mcp-Method '$named' does not match body value '$method'") }
+    let source: str = match method {
+        "tools/call" | "prompts/get" => "name",
+        "resources/read" => "uri",
+        "tasks/get" | "tasks/update" | "tasks/cancel" => "taskId",
+        "events/poll" | "events/stream" | "events/subscribe" | "events/unsubscribe" => "name",
+        _ => return,
+    }
+    let body = text_field(params, source)
+    let want = body ?? ""
+    let .Some(raw) = h.find("mcp-name")? else {
+        // Without either, the real problem is the missing parameter, which the method reports.
+        if body is .None { return }
+        fail mismatch("Mcp-Name is missing")
+    }
+    let got = decode_value("Mcp-Name", raw)?
+    if got != want { fail mismatch("Mcp-Name '$got' does not match body value '$want'") }
+}
+
+/// Checks `Mcp-Param-*` headers for the properties `schema` marks with `x-mcp-header`.
+priv fn check_param_headers(h: Headers, schema: std.json.Value, args: std.json.Value) fails { RpcError } {
+    let .Some(props) = schema.get_view("properties") else { return }
+    let .Object { keys, values } = props else { return }
+    for i in 0..keys.len() {
+        let value: std.json.Value = if args.get_view(keys[i]) is .Some(v) { v.to_owned() } else { .Null }
+        if text_field(values[i], "x-mcp-header") is .Some(suffix) {
+            let name = "Mcp-Param-$suffix"
+            let sent = h.find(std.text.ascii_lower_str(name))?
+            if value.is_null() {
+                if sent is .Some(_) { fail mismatch("$name has no matching argument") }
+            } else {
+                let .Some(raw) = sent else { fail mismatch("$name is missing") }
+                let got = decode_value(name, raw)?
+                if !same_value(got, value) { fail mismatch("$name does not match argument '${keys[i]}'") }
+            }
+        }
+        check_param_headers(h, values[i], value)?
+    }
+}
+
+priv fn same_value(sent: str, value: std.json.Value) -> bool {
+    if value.as_str() is .Some(s) { return s == sent }
+    if value.as_bool() is .Some(b) { return sent == (if b { "true" } else { "false" }) }
+    if value.is_number() {
+        let parsed = std.json.Value.parse(sent) catch { std.json.Bad { .. } => return false }
+        return parsed.is_number() && same_json(parsed, value)
+    }
+    false
+}

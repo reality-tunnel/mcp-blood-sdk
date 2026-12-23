@@ -1,0 +1,8 @@
+.blood/
+/build/
+/results/
+/results-events/
+node_modules/
+.DS_Store
+tests/tear/.tear-failures/
+__pycache__/

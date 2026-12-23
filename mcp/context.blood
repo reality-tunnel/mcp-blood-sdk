@@ -1,0 +1,113 @@
+/// What a handler knows about the request it is answering, and how it reports back while it works.
+namespace mcp
+
+/// One message on its way to the client.
+pub enum Frame {
+    /// A complete JSON-RPC notification.
+    Notify(str),
+    /// A complete JSON-RPC response, with the HTTP status it deserves.
+    Final { status: u16, body: str },
+    /// The request stays open. Transports use this between their own tasks.
+    Open(Held),
+}
+
+pub linear struct Context {
+    /// The raw JSON of the request id.
+    pub id: str,
+    /// Self-reported, for display and logs only.
+    pub client_name: str,
+    pub client_version: str,
+    /// The capabilities the client declared: a JSON object.
+    pub client_capabilities: std.json.Value,
+    /// The state this server attached when it asked for input, already verified.
+    pub state: Option<str>,
+    /// Who is calling, as the transport authenticated them. Empty when it did not.
+    pub principal: str,
+    priv inputs: std.json.Value,
+    /// Set for a run that follows a `Wait`.
+    priv woken: Option<Vec<Woken>>,
+    priv progress_token: Option<str>,
+    priv log_level: Option<LogLevel>,
+    /// Set while the tool runs as a task. Progress then becomes the task's status message.
+    priv task_message: Option<std.sync.Shared<std.sync.Mutex<str>>>,
+    priv out: std.sync.Sink<Frame>,
+    priv gone: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv fn close_context(move cx: Context) {
+    let Context { out, gone, task_message, .. } = move cx
+    if move task_message is .Some(m) { std.sync.Shared.release_mutex(move m) }
+    std.sync.Sink.release(move out)
+    std.sync.Shared.release_atomic(move gone)
+}
+
+/// Whether the client has given up on this request. Long-running handlers should look now and
+/// then, and return early.
+pub fn Context.cancelled(cx: Context) -> bool {
+    std.sync.Shared.with(cx.gone, { g => g.load(.Acquire) })
+}
+
+/// Whether the client declared the top-level capability `name`, such as `"sampling"`.
+pub fn Context.client_supports(cx: Context, name: str) -> bool {
+    if cx.client_capabilities.get_view(name) is .Some(v) { v.is_object() } else { false }
+}
+
+/// How the last `Wait` ended: one entry for each thing waited for, in the same order. Nothing on a
+/// first run, so this tells a handler whether it still has to start waiting.
+pub fn Context.woken(cx: Context) -> Option<Vec<Woken>> { cx.woken.clone() }
+
+/// Whether this is a background run of a task.
+pub fn Context.in_task(cx: Context) -> bool { cx.task_message is .Some(_) }
+
+/// The client's answer to the input request `key`, when it is a JSON object.
+pub fn Context.input(cx: Context, key: str) -> Option<std.json.Value> {
+    if cx.inputs.get_view(key) is .Some(v) {
+        if v.is_object() { return .Some(v.to_owned()) }
+    }
+    .None
+}
+
+/// The form fields the user submitted for `key`. Nothing when they declined or cancelled.
+pub fn Context.accepted(cx: Context, key: str) -> Option<std.json.Value> {
+    let .Some(answer) = cx.input(key) else { return .None }
+    if text_field(answer, "action") != .Some("accept") { return .None }
+    if answer.get_view("content") is .Some(c) { .Some(c.to_owned()) } else { .None }
+}
+
+/// Reports progress. Does nothing unless the client asked for it. `done` must grow with each call.
+/// In a task, clients see it as the task's status message.
+pub fn Context.progress(cx: Context, done: f64, total: Option<f64> = .None, message: str = "") {
+    if cx.task_message is .Some(m) {
+        let text: str = if !message.is_empty() { message.clone() } else if total is .Some(t) { "$done of $t" } else { "$done" }
+        std.sync.Shared.with_mutex(m, { mut old => old = text.clone() })
+        return
+    }
+    let .Some(token) = cx.progress_token else { return }
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_raw("progressToken", token) ?? ()
+        o.field_f64("progress", done)
+        if total is .Some(t) { o.field_f64("total", t) }
+        opt_str(mut o, "message", message)
+    }
+    cx.notify("notifications/progress", w.finish())
+}
+
+/// Sends a log message if the client asked for this level. `data` is raw JSON; text that is not
+/// JSON is sent as a string. Deprecated by the 2026-07-28 revision: prefer stderr.
+pub fn Context.log(cx: Context, level: LogLevel, data: str, logger: str = "") {
+    let .Some(least) = cx.log_level else { return }
+    if level < least { return }
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("level", level.text())
+        opt_str(mut o, "logger", logger)
+        o.field_raw("data", data) catch { std.json.Bad { .. } => o.field_str("data", data) }
+    }
+    cx.notify("notifications/message", w.finish())
+}
+
+priv fn Context.notify(cx: Context, method: str, params: str) {
+    if cx.cancelled() { return }
+    let _ = cx.out.send(.Notify(encode_notification(method, params)))
+}

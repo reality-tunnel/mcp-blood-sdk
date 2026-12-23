@@ -1,0 +1,17 @@
+[package]
+name = "bench-server"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+rmcp = { version = "=3.17.0", features = ["server", "macros", "transport-streamable-http-server"] }
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = true
+codegen-units = 1

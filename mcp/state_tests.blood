@@ -1,0 +1,20 @@
+namespace mcp
+
+priv const KEY: [u8; 4] = b"key!"
+
+test "sealed state opens only unchanged, in time and for the same request" {
+    let sealed = seal_state(KEY, "step=2", "alice/tool", 100)
+    assert open_state(KEY, sealed, "alice/tool", 99) == .Some("step=2")
+    assert open_state(KEY, sealed, "alice/tool", 100) is .None
+    assert open_state(KEY, sealed, "bob/tool", 99) is .None
+    assert open_state(b"other", sealed, "alice/tool", 99) is .None
+    assert open_state(KEY, "${sealed}x", "alice/tool", 99) is .None
+    assert open_state(KEY, "9$sealed", "alice/tool", 99) is .None
+    assert open_state(KEY, "", "alice/tool", 99) is .None
+}
+
+test "digest keeps part boundaries" {
+    let a: Vec<str> = ["ab", "c"]
+    let b: Vec<str> = ["a", "bc"]
+    assert digest(a) != digest(b)
+}

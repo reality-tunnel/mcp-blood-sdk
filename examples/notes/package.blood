@@ -1,0 +1,5 @@
+Package {
+    name: "notes"
+    entry: "notes.main"
+    deps: [Dep { name: "mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+}

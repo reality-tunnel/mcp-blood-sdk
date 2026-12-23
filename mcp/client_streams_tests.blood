@@ -1,0 +1,161 @@
+namespace mcp.client
+
+priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn about(id: str) -> std.json.Value { json("{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$id}}") }
+
+test "a notification belongs to exactly one request" {
+    assert is_about(about("7"), "7")
+    for id in ["8", "\"7\"", "7.0", "null", "{}", "[7]"] { assert !is_about(about(id), "7") }
+    assert !is_about(.Null, "7") && !is_about(json("{}"), "7") && !is_about(json("{\"_meta\":7}"), "7")
+}
+
+test "a server cannot grant what was not asked for" {
+    let want = mcp.Filter { tools: true, prompts: true, uris: ["a", "b"], tasks: ["t"] }
+    let f = honored(want, json(r#"{"notifications":{"toolsListChanged":true,"promptsListChanged":"yes","eventsListChanged":true,"resourceSubscriptions":["b","c",4],"taskIds":"t"}}"#))
+    assert f.tools && !f.prompts && !f.resources && !f.events && f.uris == ["b"] && f.tasks.is_empty()
+    let none = honored(want, json("{}"))
+    assert !none.tools && none.uris.is_empty()
+}
+
+test "only changes that were asked for are changes" {
+    provide { App.Quiet } {
+        let want = mcp.Filter { prompts: true, tasks: ["t"] }
+        assert read_change(want, "notifications/prompts/list_changed", .Null) is .Some(.Prompts)
+        assert read_change(want, "notifications/tools/list_changed", .Null) is .None
+        assert read_change(want, "notifications/resources/updated", json(r#"{"uri":"a"}"#)) is .None
+        assert read_change(want, "notifications/tasks", json(r#"{"taskId":"t","status":"working"}"#)) is .Some(.Task(_))
+        assert read_change(want, "notifications/tasks", json(r#"{"taskId":"u","status":"working"}"#)) is .None
+        assert read_change(want, "notifications/tasks", json(r#"{"taskId":"t","status":"completed"}"#)) is .None
+        assert read_change(want, "notifications/other", .Null) is .None
+    }
+}
+
+test "delays grow, stay bounded, and are never zero" {
+    provide { std.sys.Random.Live } {
+        for n in 0u64..100 {
+            let d = backoff_ms(n)
+            assert d >= 500 && d <= 60_000
+        }
+        assert backoff_ms(1) <= 1_000 && backoff_ms(7) >= 30_000 && backoff_ms(18_446_744_073_709_551_615) >= 30_000
+    }
+}
+
+test "tasks are read with care" {
+    let t = read_task(json(r#"{"taskId":"t","status":"working","ttlMs":null,"pollIntervalMs":-5,"statusMessage":"half"}"#))
+    assert if t is .Some(v) { v.state is .Working && v.ttl_ms is .None && v.poll_ms is .None && v.message == "half" && interval_of(v) == 2_000 } else { false }
+    for p in [("0", 500u64), ("1e300", 2_000), ("99999999999999999999", 2_000), ("9000000000000000000", 60_000), ("\"9\"", 2_000), ("750", 750)] {
+        let got = read_task(json("{\"taskId\":\"t\",\"status\":\"working\",\"pollIntervalMs\":${p.0}}"))
+        assert if got is .Some(v) { interval_of(v) == p.1 } else { false }
+    }
+    for text in ["null", "[]", "{}", r#"{"taskId":"t"}"#, r#"{"status":"working"}"#, r#"{"taskId":"t","status":"completed","result":"x"}"#, r#"{"taskId":"t","status":"failed"}"#] {
+        assert read_task(json(text)) is .None
+    }
+    let odd = read_task(json(r#"{"taskId":"t","status":"paused"}"#))
+    assert if odd is .Some(v) { v.state is .Unknown(_) } else { false }
+    let failed = read_task(json(r#"{"taskId":"t","status":"failed","error":{"code":-5,"message":"m"}}"#))
+    assert if failed is .Some(v) { if v.state is .Failed(e) { e.code == -5 } else { false } } else { false }
+}
+
+test "a task's id is not in the message" {
+    let f: Failure = .NoResult { task: "secret-id", why: .Vanished }
+    assert !f.message().contains("secret-id")
+}
+
+test "events keep their own metadata and lose the server's mark" {
+    let e = event_of(json(r#"{"eventId":"e","name":"n","timestamp":"2026-01-01T00:00:00Z","data":{"a":1},"_meta":{"x":1,"io.modelcontextprotocol/subscriptionId":3}}"#))
+    assert if e is .Some(v) { v.id == "e" && v.data == r#"{"a":1}"# && v.meta == r#"{"x":1}"# && v.at is .Some(_) } else { false }
+    for text in [r#"{"name":"n","data":{}}"#, r#"{"eventId":"e","data":{}}"#, r#"{"eventId":"e","name":"n"}"#, r#"{"eventId":"e","name":"n","data":[]}"#, "7"] {
+        assert event_of(json(text)) is .None
+    }
+}
+
+const FIRST: str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+const SECOND: str = "whsec_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+priv fn delivery(at: str, marks: str) -> Vec<(str, str)> {
+    [("Webhook-Id", "msg_p5jXN8AQM9LWM0D4loKWxJek"), ("webhook-timestamp", at.clone()), ("webhook-signature", marks.clone()), ("X-MCP-Subscription-Id", "sub_x")]
+}
+
+priv fn sign(secret: str, at: str, body: str) -> str {
+    mcp.webhook_signature(mcp.webhook_key(secret) ?? [], "msg_p5jXN8AQM9LWM0D4loKWxJek", at, body)
+}
+
+priv fn status_of(secrets: Vec<str>, headers: Vec<(str, str)>, body: str) -> u16 needs { std.sys.Clock } {
+    match (try receive(secrets, headers, body)) {
+        .Ok(_) => 200,
+        .Err(r) => r.status,
+    }
+}
+
+const BODY: str = r#"{"eventId":"e","name":"n","timestamp":"2026-01-01T00:00:00Z","data":{},"cursor":"c"}"#
+
+test "a delivery needs a signature that fits" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_614_265_330))
+        let at = "1614265330"
+        // The example of the Standard Webhooks specification: genuine, but no event.
+        assert status_of([FIRST], delivery(at, "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="), "{\"test\": 2432232314}") == 400
+        let good = sign(FIRST, at, BODY)
+        assert status_of([FIRST], delivery(at, good), BODY) == 200
+        assert status_of([FIRST], delivery(at, "v1a,x v1,y $good"), BODY) == 200
+        for marks in ["v1,", "$good=", good[3..].clone(), "v2${good[2..]}", good.replace(",", " "), "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="] {
+            assert status_of([FIRST], delivery(at, marks), BODY) == 401
+        }
+        assert status_of([SECOND], delivery(at, good), BODY) == 401 && status_of([], delivery(at, good), BODY) == 401
+        assert status_of(["", "whsec_", "whsec_c2hvcnQ="], delivery(at, good), BODY) == 401
+        assert status_of([FIRST], delivery(at, good), "$BODY ") == 401
+        let both = try receive([SECOND, FIRST], delivery(at, good), BODY)
+        assert if both is .Ok(r) { r.secret == 1 && r.subscription == "sub_x" } else { false }
+    }
+}
+
+test "a delivery must be fresh, and say everything once" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000_000))
+        for p in [("1000000", 200u16), ("999701", 200), ("1000299", 200), ("999699", 401), ("1000301", 401), ("-1000000", 401), ("1e6", 401), ("99999999999999999999", 401), ("9223372036854775807", 401)] {
+            assert status_of([FIRST], delivery(p.0, sign(FIRST, p.0, BODY)), BODY) == p.1
+        }
+        let good = delivery("1000000", sign(FIRST, "1000000", BODY))
+        for i in 0..4 {
+            let less: Vec<(str, str)> = []
+            for j in 0..4 { if i != j { less.push((good[j].0.clone(), good[j].1.clone())) } }
+            assert status_of([FIRST], less, BODY) == 400
+            let more = good.clone()
+            more.push((good[i].0.clone(), good[i].1.clone()))
+            assert status_of([FIRST], more, BODY) == 400
+        }
+        assert status_of([FIRST], good, std.text.repeat("x", 1_048_577)) == 413
+        // With a dot in the id, another split of the same text would fit the same signature.
+        let dotted = good.clone()
+        dotted[0] = ("webhook-id", "a.b")
+        assert status_of([FIRST], dotted, BODY) == 400
+    }
+}
+
+priv fn told(body: str) -> Option<News> needs { std.sys.Clock } {
+    let r = try receive([FIRST], delivery("5", sign(FIRST, "5", body)), body)
+    if r is .Ok(got) { .Some(got.news.clone()) } else { .None }
+}
+
+test "control messages are told from events" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        assert told(BODY) is .Some(.Event { .. })
+        let gap = told(r#"{"type":"gap","cursor":"z"}"#)
+        assert if gap is .Some(.Gap { cursor }) { cursor == .Some("z") } else { false }
+        let over = told(r#"{"type":"terminated","error":{"code":-32024,"message":"no"}}"#)
+        assert if over is .Some(.Terminated(e)) { e.code == mcp.FORBIDDEN } else { false }
+        let asked = told(r#"{"type":"verification","challenge":"a\"b"}"#)
+        assert if asked is .Some(.Challenge { reply }) { reply == r#"{"challenge":"a\"b"}"# } else { false }
+        assert told(r#"{"type":"later"}"#) is .Some(.Other(_))
+        assert told(r#"{"type":"verification"}"#) is .None && told("[]") is .None && told("nonsense") is .None
+    }
+}
+
+test "new secrets are good ones" {
+    provide { std.sys.Random.Live } {
+        let a = new_secret()?
+        assert mcp.webhook_key(a) is .Some(_) && a != new_secret()?
+    }
+}

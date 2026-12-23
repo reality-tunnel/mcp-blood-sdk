@@ -1,0 +1,112 @@
+/// `MCP_CONFORMANCE_SCENARIO=local/drive`: does what it is told to on standard input with the server it
+/// started, for `tests/tear/pipe.tear.ts`. Each line starts something at once, whatever else is
+/// running, and a line says how it ended. When the input ends, what is still running is cancelled.
+///
+/// - `call NAME` calls the tool `NAME`, and `big NAME N` gives it `N` letters to send, and `wide NAME N` as many
+///   two-byte characters.
+/// - `listen NAME` subscribes to changes of the tools, and says `NAME change WHAT` for each.
+/// - `cancel I` cancels what line `I` started, counting from 0.
+/// - `restart NAME` starts the server again if it is gone.
+namespace conformance.client
+
+fn drive_local(c: mcp.client.Client)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+{
+    let lines: std.sync.Channel<str> = std.sync.Channel.unbounded<str>()
+    let taken: std.sync.Channel<bool> = std.sync.Channel.unbounded<bool>()
+    let cancelled: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        say("ready")
+        let buf = std.bytes.Bytes.new()
+        let count: u64 = 0
+        loop {
+            let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => break }
+            if n == 0 { break }
+            loop {
+                let nl = std.bytes.find_byte(buf, 0, buf.len(), '\n')
+                if nl == buf.len() { break }
+                let line: str = std.text.from_utf8_lossy(buf.view_of()[..nl]).clone()
+                buf.consume(nl + 1)
+                if line.starts_with("cancel ") {
+                    let i = std.num.parse_u64(line[7..]) ?? 0
+                    cancelled.with { mut all => all.push(i) }
+                }
+                // One line at a time, so that the task forked for a line is the one that takes it.
+                let _ = lines.send("$count $line")
+                count += 1
+                all.push_linear(fork { local_next(c, lines, taken, cancelled) })
+                let _ = try taken.recv()
+            }
+        }
+        // Nothing more is coming, and a subscription would wait for ever.
+        cancelled.with { mut gone => for i in 0..count { gone.push(i) } }
+        for t in move all { t.join_ok() }
+    }
+    std.sync.Channel.release(move lines)
+    std.sync.Channel.release(move taken)
+    let _ = std.sync.Mutex.into_inner(move cancelled)
+}
+
+/// Does what the next line says, in a scope of its own, because cancelling a task cancels its scope.
+fn local_next(c: mcp.client.Client, lines: std.sync.Channel<str>, taken: std.sync.Channel<bool>, cancelled: std.sync.Mutex<Vec<u64>>)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+{
+    let .Some(line) = (try lines.recv()).ok() else { return }
+    let _ = taken.send(true)
+    let at = line.find(" ") ?? 0
+    let me = std.num.parse_u64(line[..at]) ?? 0
+    let rest: str = line[at + 1..].clone()
+    let done: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    scope {
+        let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+            local_one(c, rest)
+            done.store(1, .Release)
+        }
+        let stop = false
+        while done.load(.Acquire) == 0 && !stop {
+            stop = cancelled.with { mut all => all.contains(me) }
+            let _ = try std.tasks.sleep(std.time.millis(2))
+        }
+        if stop { t.cancel() } else { t.join_ok() }
+    }
+}
+
+fn local_one(c: mcp.client.Client, line: str)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio }
+{
+    let words: Vec<str> = []
+    for w in line.split(" ") { words.push(w.clone()) }
+    if words.len() < 2 { return }
+    let name = words[1].clone()
+    match words[0] {
+        "call" | "big" | "wide" => {
+            let size = if words.len() > 2 { std.num.parse_u64(words[2]) ?? 0 } else { 0 }
+            let letter = if words[0] == "wide" { "é" } else { "x" }
+            let args = if words[0] == "call" { object("{}") } else { object("{\"text\":\"${letter.repeat(size)}\"}") }
+            match (try c.call_tool(name, args)) {
+                .Ok(r) => say("$name ok ${first_text(r)}"),
+                .Err(e) => say("$name failed ${e.message()}"),
+            }
+        }
+        "listen" => {
+            let end = try c.listen(mcp.Filter { tools: true }, mcp.client.Listen { quiet_ms: 0 }) { change =>
+                match change {
+                    .Agreed(_) => say("$name change agreed"),
+                    .Tools => say("$name change tools"),
+                    _ => say("$name change other"),
+                }
+                true
+            }
+            match end {
+                .Ok(e) => say("$name ok ${ending(e)}"),
+                .Err(e) => say("$name failed ${e.message()}"),
+            }
+        }
+        "restart" => match (try c.restart()) {
+            .Ok(_) => say("$name ok"),
+            .Err(e) => say("$name failed ${e.message()}"),
+        },
+        _ => (),
+    }
+}

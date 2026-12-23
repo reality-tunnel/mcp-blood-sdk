@@ -1,0 +1,233 @@
+/// Event fixtures, and the controls the Events suite uses to provoke what no client can ask for.
+namespace conformance.server
+
+struct Override { url: str, attempts: u64, window_ms: u64, gap_ms: u64 }
+struct Abandoned { url: str, message: str, attempts: u64, reason: str }
+struct Added { name: str, kind: str }
+
+/// What the controls have set up.
+pub struct Knobs {
+    origins: Vec<str> = [],
+    overrides: Vec<Override> = [],
+    abandoned: Vec<Abandoned> = [],
+    types: Vec<Added> = [],
+    made: u64 = 0,
+}
+
+pub shareable service Fixture {
+    fn allow(origin: str);
+    fn allowed(url: str) -> bool;
+    fn set_retry(o: Override);
+    fn clear_retry(url: str);
+    fn retry_for(url: str) -> Option<Override>;
+    fn note(a: Abandoned);
+    fn fate(url: str, message: str) -> Option<Abandoned>;
+    fn add_type() -> str;
+    /// `kind` is `"plain"`, `"retyped"`, `"extended"` or `"gone"`.
+    fn set_type(name: str, kind: str) -> bool;
+    fn types() -> Vec<Added>;
+}
+
+fn drop_knobs(move m: std.sync.Mutex<Knobs>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+fn new_type(m: std.sync.Mutex<Knobs>) -> str {
+    let n = m.with { mut k =>
+        k.made += 1
+        k.types.push(Added { name: "dynamic.type${k.made}", kind: "plain" })
+        k.made
+    }
+    "dynamic.type$n"
+}
+
+layer Fixture.Memory: Fixture {
+    let knobs: std.sync.Mutex<Knobs> = std.sync.Mutex.new(Knobs {})
+    defer drop_knobs(move knobs)
+
+    fn allow(origin: str) { knobs.with { mut k => k.origins.push(origin.clone()) } }
+    fn allowed(url: str) -> bool { knobs.with { mut k => k.origins.any({ o => url == o || url.starts_with("$o/") }) } }
+    fn set_retry(o: Override) { knobs.with { mut k => k.overrides.push(o.clone()) } }
+    fn clear_retry(url: str) { knobs.with { mut k => k.overrides.retain({ o => o.url != url }) } }
+    fn retry_for(url: str) -> Option<Override> {
+        knobs.with { mut k =>
+            for o in k.overrides {
+                if o.url == url { return .Some(o.clone()) }
+            }
+            .None
+        }
+    }
+    fn note(a: Abandoned) { knobs.with { mut k => k.abandoned.push(a.clone()) } }
+    fn fate(url: str, message: str) -> Option<Abandoned> {
+        knobs.with { mut k =>
+            for a in k.abandoned {
+                if a.url == url && a.message == message { return .Some(a.clone()) }
+            }
+            .None
+        }
+    }
+    fn add_type() -> str { new_type(knobs) }
+    fn set_type(name: str, kind: str) -> bool {
+        knobs.with { mut k =>
+            for i in 0..k.types.len() {
+                if k.types[i].name == name && k.types[i].kind != "gone" {
+                    k.types[i].kind = kind.clone()
+                    return true
+                }
+            }
+            false
+        }
+    }
+    fn types() -> Vec<Added> { knobs.with { mut k => k.types.clone() } }
+}
+
+/// Knows one endpoint that needs no challenge, and lets the suite receive on this machine.
+layer SuiteCallbacks: mcp.Webhooks needs { mcp.Webhooks, Fixture } {
+    fn rule(_principal: str, url: str) -> mcp.CallbackRule {
+        if url.starts_with("https://conformance.invalid/") { return mcp.CallbackRule { trust: .Trust } }
+        mcp.CallbackRule { trust: .Verify, insecure: Fixture.allowed(url) }
+    }
+    fn retry(url: str) -> mcp.RetryPolicy {
+        let .Some(o) = Fixture.retry_for(url) else { return mcp.RetryPolicy {} }
+        mcp.RetryPolicy { attempts: o.attempts, first_delay_ms: o.gap_ms, factor: 1, window_ms: o.window_ms }
+    }
+    fn abandoned(d: mcp.Delivery, _failure: str) {
+        let reason: str = if Fixture.retry_for(d.url) is .Some(o) { if d.attempt >= o.attempts { "attempts" } else { "elapsed" } } else { "attempts" }
+        Fixture.note(Abandoned { url: d.url.clone(), message: d.message.clone(), attempts: d.attempt, reason })
+    }
+    ..
+}
+
+/// The suite signs in as nobody, but webhooks belong to someone.
+layer SuiteAuth: mcp.http.Auth {
+    fn check(_authorization: Option<str>) -> str { "conformance" }
+}
+
+const TICK: str = r#"{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}"#
+const RETYPED: str = r#"{"type":"object","properties":{"count":{"type":"string"}},"required":["count"]}"#
+const EXTENDED: str = r#"{"type":"object","properties":{"count":{"type":"integer"},"note":{"type":"string"}},"required":["count"]}"#
+const EVERY: str = r#"{"type":"object","properties":{"every":{"type":"integer","minimum":1,"description":"Only counts divisible by this"}}}"#
+const REGION: str = r#"{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}},"required":["region"]}"#
+
+fn event_type(name: str, description: str) -> mcp.EventType {
+    mcp.EventType { name: name.clone(), description: description.clone(), payload_schema: TICK }
+}
+
+fn static_events() -> Vec<mcp.EventType> {
+    let tick = event_type("clock.tick", "Ticks every second or two")
+    tick.webhook = true
+    tick.input_schema = EVERY
+    tick.meta = "{\"example.com/fixture\":true}"
+    let polled = event_type("polled.tick", "Can only be polled")
+    polled.push = false
+    let pushed = event_type("pushed.tick", "Can only be streamed")
+    pushed.poll = false
+    let live = event_type("live.tick", "Cannot be replayed")
+    live.replay = false
+    let capped = event_type("capped.tick", "Allows two subscriptions")
+    capped.max_subscriptions = 2
+    let spare = event_type("spare.tick", "Exists to be terminated")
+    let regional = event_type("regional.tick", "Mirrors an argument into a header")
+    regional.webhook = true
+    regional.input_schema = REGION
+    [tick, polled, pushed, live, capped, spare, regional]
+}
+
+fn all_events() -> Vec<mcp.EventType> needs { Fixture } {
+    let all = static_events()
+    for a in Fixture.types() {
+        if a.kind != "gone" {
+            let t = event_type(a.name, "Added while running")
+            t.payload_schema = if a.kind == "retyped" { RETYPED } else if a.kind == "extended" { EXTENDED } else { TICK }
+            all.push(t)
+        }
+    }
+    all
+}
+
+/// Emits every type, over and over, but slower than the heartbeat the suite asks for.
+fn make_events(over: std.sync.Atomic<bool>, every_ms: u64) needs { mcp.Events, Fixture, std.sys.Clock } {
+    let n: u64 = 0
+    while !over.load(.Acquire) {
+        std.time.sleep(std.time.millis(every_ms.to_i64()))
+        n += 1
+        for t in all_events() {
+            mcp.Events.emit(mcp.Event { name: t.name.clone(), data: "{\"count\":$n}", id: "tick-$n" })
+        }
+    }
+}
+
+fn control_names() -> Vec<str> {
+    [
+        "yield_error", "yield_gap", "terminate", "catalog", "subscribe_as", "subscription_exists", "quota",
+        "webhook_gap", "webhook_terminate", "webhook_retry", "allow_callback_origin",
+    ]
+}
+
+fn event_tools() -> Vec<mcp.Tool> {
+    let all: Vec<mcp.Tool> = []
+    for n in control_names() {
+        all.push(mcp.Tool { name: "events_conformance_$n", description: "Provokes a condition for the Events suite", input_schema: "{\"type\":\"object\"}" })
+    }
+    all
+}
+
+fn number(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+}
+
+fn event_control(what: str, args: std.json.Value) -> mcp.ToolReply needs { mcp.Hub, mcp.Events, mcp.EventLog, Fixture } {
+    let name = mcp.text_field(args, "name") ?? ""
+    let id = mcp.text_field(args, "id") ?? ""
+    let url = mcp.text_field(args, "url") ?? ""
+    let who = mcp.text_field(args, "principal") ?? ""
+    match what {
+        "yield_error" => mcp.Events.report_error(mcp.Select { name }, mcp.RpcError.internal("Upstream is unavailable")),
+        "yield_gap" => mcp.Events.report_gap(mcp.Select { name }),
+        "terminate" => mcp.Events.end(mcp.Select { name }, mcp.RpcError.forbidden("Access revoked")),
+        "webhook_gap" => mcp.Events.report_gap(mcp.Select { id }),
+        "webhook_terminate" => mcp.Events.end(mcp.Select { id }, mcp.RpcError.forbidden("Access revoked")),
+        "allow_callback_origin" => Fixture.allow(mcp.text_field(args, "origin") ?? ""),
+        "quota" => return say("{\"name\":\"capped.tick\",\"max\":2}"),
+        "subscribe_as" => {
+            let .Some(g) = mcp.Events.put_webhook(mcp.NewWebhook {
+                interest: mcp.Interest { principal: who, name, args: std.json.Value.parse("{}") ?? .Null, replay: true },
+                url, secret: "whsec_${std.enc.base64_str(b"a secret of some other tenant", std.enc.Base64.Standard)}",
+                cursor: mcp.EventLog.head(), ttl_ms: 600_000,
+            }) else { return say("full") }
+            return say(g.id)
+        }
+        "subscription_exists" => {
+            let there = mcp.Events.find_webhook(who, url, name, std.json.Value.parse("{}") ?? .Null) is .Some(_)
+            return say("$there")
+        }
+        "catalog" => {
+            let op = mcp.text_field(args, "op") ?? ""
+            if op == "add" {
+                let made = Fixture.add_type()
+                mcp.Hub.publish(.EventsChanged)
+                return say("ok: $made")
+            }
+            let kind: str = match op {
+                "remove" => "gone",
+                "retype" => "retyped",
+                "extend" => "extended",
+                _ => return .Done(mcp.ToolResult.error("Unknown op")),
+            }
+            if !Fixture.set_type(name, kind) { return .Done(mcp.ToolResult.error("No such type")) }
+            mcp.Hub.publish(.EventsChanged)
+            if op == "remove" { mcp.Events.end(mcp.Select { name: name.clone() }, mcp.RpcError.event_not_found(name)) }
+            if op == "retype" { mcp.Events.end(mcp.Select { name }, mcp.RpcError.schema_changed("payloadSchema")) }
+        }
+        "webhook_retry" => {
+            match mcp.text_field(args, "op") ?? "" {
+                "configure" => Fixture.set_retry(Override { url, attempts: number(args, "maxAttempts"), window_ms: number(args, "maxElapsedMs"), gap_ms: number(args, "retryGapMs") }),
+                "clear" => Fixture.clear_retry(url),
+                _ => {
+                    let .Some(a) = Fixture.fate(url, mcp.text_field(args, "webhookId") ?? "") else { return say("{\"state\":\"pending\"}") }
+                    return say("{\"state\":\"exhausted\",\"reason\":\"${a.reason}\",\"attempts\":${a.attempts}}")
+                }
+            }
+        }
+        _ => return .Done(mcp.ToolResult.error("Unknown control")),
+    }
+    say("ok")
+}

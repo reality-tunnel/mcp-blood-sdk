@@ -1,0 +1,828 @@
+/// The Events extension, `io.modelcontextprotocol/events` (SEP-3415): clients subscribe to things
+/// that happen elsewhere, and get them by polling, on a stream, or by webhook.
+///
+/// A server describes its event types in `Handler.events` and calls `Events.emit` when something
+/// happens. Every event goes through an `EventLog`, and all three kinds of delivery read the log
+/// by cursor. That is what makes replay, ordering and gaps behave the same in each.
+namespace mcp
+
+pub const EVENTS_EXTENSION: str = "io.modelcontextprotocol/events"
+
+pub const NOT_FOUND: i64 = -32023
+pub const FORBIDDEN: i64 = -32024
+pub const RESOURCE_EXHAUSTED: i64 = -32025
+pub const UNSUPPORTED: i64 = -32026
+pub const CALLBACK_FAILED: i64 = -32027
+
+pub struct EventType {
+    pub name: str,
+    pub title: str = "",
+    pub description: str,
+    /// At least one kind of delivery. Polling needs `replay`.
+    pub poll: bool = true,
+    pub push: bool = true,
+    /// Needs a `Webhooks` layer that sends, and callers who are signed in.
+    pub webhook: bool = false,
+    /// Raw JSON Schema for the arguments of a subscription.
+    pub input_schema: str = "{\"type\":\"object\"}",
+    /// Raw JSON Schema for `Event.data`.
+    pub payload_schema: str = "{\"type\":\"object\"}",
+    /// Whether clients can catch up on what they missed. When off, they get no cursors.
+    pub replay: bool = true,
+    /// How many streams and webhooks one caller may have on this type. `0` is no limit.
+    pub max_subscriptions: u64 = 0,
+    pub meta: str = "",
+}
+
+/// Something that happened. Keep `data` small: enough to decide whether to look closer.
+pub struct Event {
+    pub name: str,
+    /// Raw JSON object matching the type's `payload_schema`.
+    pub data: str,
+    /// The upstream's own id, so that clients can recognize duplicates. Generated when empty.
+    pub id: str = "",
+    /// When it happened. The time of `emit` when left out.
+    pub at: Option<std.time.Timestamp> = .None,
+    pub meta: str = "",
+}
+
+pub fn RpcError.event_not_found(name: str) -> RpcError {
+    RpcError { code: NOT_FOUND, message: "Unknown event: $name", data: "{\"kind\":\"event\"}" }
+}
+
+/// The caller may not subscribe to this, or no longer may.
+pub fn RpcError.forbidden(message: str) -> RpcError { RpcError { code: FORBIDDEN, message: message.clone() } }
+
+/// An event type changed so that old subscriptions no longer fit. `part` is `"inputSchema"` or
+/// `"payloadSchema"`.
+pub fn RpcError.schema_changed(part: str) -> RpcError {
+    RpcError { code: UNSUPPORTED, message: "The event type changed", data: "{\"feature\":\"$part\",\"reason\":\"schema_changed\"}" }
+}
+
+// ---- The log
+
+pub struct Logged {
+    pub event: Event,
+    /// The position just after this event.
+    pub cursor: str,
+}
+
+pub struct LogPage {
+    pub items: Vec<Logged>,
+    /// The position after everything looked at.
+    pub cursor: str,
+    /// Events between the position asked for and `items` are gone.
+    pub lost: bool = false,
+    /// There is more to read already.
+    pub more: bool = false,
+}
+
+/// Events in order. Write a layer over a database or a message bus so that clients can catch up
+/// after a restart, and to share events between processes. Cursors are yours to design.
+pub shareable service EventLog {
+    fn append(event: Event);
+    /// The position after the newest event.
+    fn head() -> str;
+    /// Up to `max` events after `cursor`, or with `max` 0 only where `cursor` leads. A cursor that is unknown or too old continues from the
+    /// oldest usable position, with `lost` set.
+    fn read(cursor: str, max: u64) -> LogPage;
+}
+
+priv struct Ring {
+    /// Tells this process's cursors from an earlier one's.
+    epoch: str,
+    first: u64,
+    items: Vec<Event>,
+}
+
+priv const RING_SIZE: u64 = 4096
+
+priv fn new_epoch() -> str needs { std.sys.Random, std.sys.Clock } {
+    let raw = std.sys.Random.bytes(6) catch { std.os.Errno { .. } => return "${std.time.wall_ns()}" }
+    std.enc.base64_str(raw, std.enc.Base64.UrlNoPad)
+}
+
+priv fn new_ring() -> std.sync.Mutex<Ring> needs { std.sys.Random, std.sys.Clock } {
+    std.sync.Mutex.new(Ring { epoch: new_epoch(), first: 0, items: [] })
+}
+
+priv fn ring_head(r: Ring) -> str { "${r.epoch}.${r.first + r.items.len()}" }
+
+priv fn ring_now(m: std.sync.Mutex<Ring>) -> str { m.with { mut r => ring_head(r) } }
+
+priv fn drop_ring(move m: std.sync.Mutex<Ring>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+/// Keeps the newest few thousand events in this process.
+pub layer EventLog.Memory: EventLog needs { std.sys.Random, std.sys.Clock } {
+    let ring: std.sync.Mutex<Ring> = new_ring()
+    defer drop_ring(move ring)
+
+    fn append(event: Event) {
+        ring.with { mut r =>
+            r.items.push(event.clone())
+            // Dropping half at a time keeps appends cheap.
+            if r.items.len() >= RING_SIZE * 2 {
+                let kept: Vec<Event> = []
+                for i in RING_SIZE..r.items.len() { kept.push(r.items[i].clone()) }
+                r.items = kept
+                r.first += RING_SIZE
+            }
+        }
+    }
+
+    fn head() -> str { ring_now(ring) }
+
+    fn read(cursor: str, max: u64) -> LogPage {
+        ring.with { mut r =>
+            let end = r.first + r.items.len()
+            let from: Option<u64> = .None
+            let parts = cursor.split(".")
+            if parts.len() == 2 {
+                if parts[0] == r.epoch { from = (try std.num.parse_u64(parts[1])).ok() }
+            }
+            let start = from ?? end
+            let lost = from is .None || start < r.first || start > end
+            if start < r.first { start = r.first }
+            if start > end { start = end }
+            let stop = std.num.min(end, start + max)
+            let items: Vec<Logged> = []
+            for i in start..stop { items.push(Logged { event: r.items[i - r.first].clone(), cursor: "${r.epoch}.${i + 1}" }) }
+            LogPage { items, cursor: "${r.epoch}.$stop", lost, more: stop < end }
+        }
+    }
+}
+
+// ---- Subscriptions
+
+/// Which subscriptions an operation is about. Every field that is set must match.
+pub struct Select {
+    pub name: str = "",
+    pub principal: str = "",
+    /// A webhook subscription's id.
+    pub id: str = "",
+    /// One subscription, as `Reader.key` names it.
+    pub key: u64 = 0,
+}
+
+pub struct SubscriptionInfo {
+    /// Empty for a stream.
+    pub id: str,
+    pub name: str,
+    pub principal: str,
+    /// Empty for a stream.
+    pub url: str,
+}
+
+/// What a subscription listens for.
+pub struct Interest {
+    pub principal: str,
+    pub name: str,
+    /// A JSON object that matches the type's `input_schema`.
+    pub args: std.json.Value,
+    pub replay: bool,
+}
+
+/// A subscription with events to read. The SDK's delivery loop uses this.
+pub struct Reader {
+    pub key: u64,
+    pub interest: Interest,
+    pub cursor: str,
+    pub webhook: bool,
+}
+
+/// A POST that is due. `body` is signed as it stands.
+pub struct Delivery {
+    pub key: u64,
+    pub subscription: str,
+    pub principal: str,
+    pub url: str,
+    pub secrets: Vec<str>,
+    pub message: str,
+    pub body: str,
+    /// Counts from 1.
+    pub attempt: u64,
+    /// When the first attempt was made, by the monotonic clock.
+    pub since_ns: u64,
+}
+
+pub struct NewWebhook {
+    pub interest: Interest,
+    pub url: str,
+    pub secret: str,
+    pub cursor: str,
+    pub ttl_ms: u64,
+    /// `EventType.max_subscriptions`.
+    pub limit: u64 = 0,
+}
+
+pub struct WebhookGrant {
+    pub id: str,
+    pub cursor: str,
+    pub expires: std.time.Timestamp,
+    /// Raw JSON `deliveryStatus`, on a refresh.
+    pub status: str,
+}
+
+/// Emits events, and holds the streams and webhooks they go to.
+pub shareable service Events {
+    fn emit(event: Event);
+    /// Tells streams that something upstream failed for now. Subscriptions stay.
+    fn report_error(which: Select, error: RpcError);
+    /// Tells subscribers that events were missed and cannot be recovered.
+    fn report_gap(which: Select);
+    /// Ends subscriptions, because access was revoked or the type is gone.
+    fn end(which: Select, error: RpcError);
+    fn list() -> Vec<SubscriptionInfo>;
+
+    // What follows is for the SDK.
+
+    fn open_stream(id: str, interest: Interest, cursor: str, lost: bool, heartbeat_ms: u64, limit: u64, move out: std.sync.Sink<Frame>) -> Option<u64>;
+    fn close_stream(key: u64);
+    fn count(name: str, principal: str) -> u64;
+    /// Nothing when the caller has as many as it may.
+    fn put_webhook(hook: NewWebhook) -> Option<WebhookGrant>;
+    fn find_webhook(principal: str, url: str, name: str, args: std.json.Value) -> Option<str>;
+    fn drop_webhook(id: str) -> bool;
+    /// Whether this caller has proven that `url` wants its events.
+    fn is_verified(principal: str, url: str) -> bool;
+    fn set_verified(principal: str, url: str);
+    /// Whether `host` may be sent another challenge now.
+    fn may_challenge(host: str, principal: str) -> bool;
+    /// Returns once something was emitted or the time is up.
+    fn wait(timeout_ns: u64);
+    /// Subscriptions whose cursor is not `head`, and have room for more.
+    fn behind(head: str) -> Vec<Reader>;
+    /// Hands one event over and moves the cursor. False when the subscription cannot take it now.
+    fn deliver(key: u64, item: Option<Logged>, cursor: str, lost: bool) -> bool;
+    /// Sends the heartbeats that are due, and drops what has expired.
+    fn tick();
+    fn due(max: u64) -> Vec<Delivery>;
+    /// Records the outcome of a delivery. `retry_ns` is when to try again, or nothing to give up.
+    fn settle(d: Delivery, failure: str, retry_ns: Option<u64>);
+    fn close_all();
+}
+
+priv linear struct Stream {
+    key: u64,
+    id: str,
+    interest: Interest,
+    cursor: str,
+    heartbeat_ms: u64,
+    last_ns: u64,
+    /// The client has yet to hear that it missed something.
+    gap: bool,
+    out: std.sync.Sink<Frame>,
+}
+
+/// Tells the client that it missed something, if it did. False if it reads too slowly to be told now.
+/// Nothing else may be sent before this, or the client would take what follows for all there was.
+priv fn Stream.own_up(mut s: Stream, now: u64) -> bool {
+    if !s.gap { return true }
+    if s.out.try_send(active_note(s, true)) is .Err(_) { return false }
+    s.gap = false
+    s.last_ns = now
+    true
+}
+
+/// How many subscriptions to `name` the caller has.
+priv fn held_by(r: Registry, name: str, principal: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..r.streams.len_linear() {
+        if r.streams[i].interest.name == name && r.streams[i].interest.principal == principal { n += 1 }
+    }
+    for h in r.hooks {
+        if !h.ended && h.interest.name == name && h.interest.principal == principal { n += 1 }
+    }
+    n
+}
+
+/// A message for a webhook that has not been accepted yet.
+priv struct Outgoing {
+    message: str,
+    /// The body without its cursor, and without the closing brace.
+    head: str,
+    /// Positions before and after the event. A control message has neither.
+    before: str,
+    after: str,
+    control: bool,
+    attempt: u64,
+    since_ns: u64,
+    due_ns: u64,
+    busy: bool,
+}
+
+priv struct Hook {
+    key: u64,
+    id: str,
+    interest: Interest,
+    url: str,
+    secret: str,
+    /// The secret before the last rotation, still signed with until the time beside it.
+    old_secret: str,
+    old_until_ns: u64,
+    expires_ns: u64,
+    cursor: str,
+    pending: Vec<Outgoing>,
+    last_ok: Option<std.time.Timestamp>,
+    failing_since: Option<std.time.Timestamp>,
+    failure: str,
+    /// Only what is pending is left to send.
+    ended: bool,
+}
+
+priv struct Registry {
+    next: u64,
+    closed: bool,
+    streams: Vec<Stream>,
+    hooks: Vec<Hook>,
+    /// A digest of caller and URL, and when the proof lapses.
+    verified: Vec<(str, u64)>,
+    /// Hosts challenged in the last minute, until when that counts, and for whom.
+    challenged: Vec<(str, u64, str)>,
+}
+
+priv const VERIFIED_NS: u64 = 86_400_000_000_000
+priv const MINUTE_NS: u64 = 60_000_000_000
+priv const CHALLENGES_PER_MINUTE: u64 = 60
+priv const HOOK_BACKLOG: u64 = 100
+priv const ROTATION_NS: u64 = 300_000_000_000
+
+priv fn matches(w: Select, i: Interest, id: str, key: u64) -> bool {
+    (w.key == 0 || w.key == key) && (w.name.is_empty() || w.name == i.name) && (w.principal.is_empty() || w.principal == i.principal) && (w.id.is_empty() || w.id == id)
+}
+
+priv fn stream_note(id: str, method: str, body: str) -> Frame {
+    let params = tag_params(id) { mut o => put_members(mut o, body) }
+    .Notify(encode_notification("notifications/events/$method", params))
+}
+
+priv fn cursor_json(cursor: str, replay: bool) -> str { if replay { std.json.Value.Str(cursor.clone()).encode() } else { "null" } }
+
+priv fn active_note(s: Stream, lost: bool) -> Frame {
+    stream_note(s.id, "active", "{\"cursor\":${cursor_json(s.cursor, s.interest.replay)},\"truncated\":${lost && s.interest.replay},\"heartbeatMs\":${s.heartbeat_ms}}")
+}
+
+priv fn close_stream_entry(move s: Stream) {
+    let Stream { out, .. } = move s
+    std.sync.Sink.release(move out)
+}
+
+/// Sends the closing result, after `error` if there is one.
+priv fn end_stream(move s: Stream, error: Option<str>) {
+    if error is .Some(e) { let _ = s.out.try_send(stream_note(s.id, "terminated", "{\"error\":$e}")) }
+    let _ = s.out.try_send(.Final { status: 200, body: encode_goodbye(s.id) })
+    close_stream_entry(move s)
+}
+
+priv fn drop_wakes(move c: std.sync.Channel<bool>) { std.sync.Channel.release(move c) }
+
+priv fn new_registry() -> std.sync.Mutex<Registry> {
+    std.sync.Mutex.new(Registry { next: 1, closed: false, streams: Vec.new_linear<Stream>(), hooks: [], verified: [], challenged: [] })
+}
+
+priv fn drop_registry(move m: std.sync.Mutex<Registry>) {
+    let Registry { streams, .. } = std.sync.Mutex.into_inner(move m)
+    for s in move streams { close_stream_entry(move s) }
+}
+
+priv fn random_id(kind: str) -> str needs { std.sys.Random, std.sys.Clock } {
+    let raw = std.sys.Random.bytes(18) catch { std.os.Errno { .. } => std.bytes.of_str("${std.time.wall_ns()}") }
+    "$kind${std.enc.base64_str(raw, std.enc.Base64.UrlNoPad)}"
+}
+
+/// The event without its cursor and closing brace, so that either can follow.
+priv fn event_body(e: Event) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut o => put_event(mut o, e) ?? () }
+    let s = w.finish()
+    s[..s.len() - 1].clone()
+}
+
+priv fn put_event(mut o: std.json.Writer, e: Event) fails { std.json.Bad } {
+    o.field_str("eventId", e.id)
+    o.field_str("name", e.name)
+    if e.at is .Some(t) { o.field_str("timestamp", std.time.format_rfc3339(t)) }
+    o.field_raw("data", e.data)?
+    opt_raw(mut o, "_meta", e.meta)?
+}
+
+/// A position the client may safely resume from: nothing before it is still on its way.
+priv fn watermark(h: Hook, upto: Option<str>) -> str {
+    for p in h.pending {
+        if !p.control {
+            if upto is .Some(m) {
+                if p.message == m { return p.after.clone() }
+            }
+            return p.before.clone()
+        }
+    }
+    h.cursor.clone()
+}
+
+priv fn drop_message(mut h: Hook, message: str) {
+    let kept: Vec<Outgoing> = []
+    for p in h.pending {
+        if p.message != message { kept.push(p.clone()) }
+    }
+    h.pending = kept
+}
+
+priv fn hook_status(h: Hook) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_bool("active", true)
+        if h.last_ok is .Some(t) { o.field_str("lastDeliveryAt", std.time.format_rfc3339(t)) } else { o.field_null("lastDeliveryAt") }
+        if h.failure.is_empty() { o.field_null("lastError") } else { o.field_str("lastError", h.failure) }
+        if h.failing_since is .Some(t) { o.field_str("failedSince", std.time.format_rfc3339(t)) }
+    }
+    w.finish()
+}
+
+/// Object members in a fixed order, so that equal arguments are equal text.
+pub fn canonical_json(v: std.json.Value) -> str {
+    if v is .Object { keys, values } {
+        // With their places, because looking each key up again would take time in the square of their number.
+        let order: Vec<(str, u64)> = []
+        for i in 0..keys.len() { order.push((keys[i].clone(), i)) }
+        order.sort()
+        let s: str = "{"
+        for i in 0..order.len() {
+            if i > 0 { s.push(",") }
+            s.push(std.json.Value.Str(order[i].0.clone()).encode())
+            s.push(":")
+            s.push(canonical_json(values[order[i].1]))
+        }
+        s.push("}")
+        return s
+    }
+    if v is .List { items } {
+        let s: str = "["
+        for i in 0..items.len() {
+            if i > 0 { s.push(",") }
+            s.push(canonical_json(items[i]))
+        }
+        s.push("]")
+        return s
+    }
+    // 1, 1.0 and 1e0 are the same number.
+    if v.as_i64() is .None {
+        if v.as_f64() is .Some(f) { return if f.floor() == f && f.abs() < 9007199254740992.0 { "${f.to_i64()}" } else { "$f" } }
+    }
+    v.encode()
+}
+
+priv fn webhook_id(principal: str, url: str, name: str, args: std.json.Value) -> str {
+    let parts: Vec<str> = [principal.clone(), url.clone(), name.clone(), canonical_json(args)]
+    "sub_${digest(parts)}"
+}
+
+priv fn control_message(body: str, message: str, now: u64) -> Outgoing {
+    Outgoing { message: message.clone(), head: body.clone(), before: "", after: "", control: true, attempt: 0, since_ns: 0, due_ns: now, busy: false }
+}
+
+/// Subscriptions of this process's clients. Webhooks do not survive a restart: clients renew them
+/// before they expire, and the first renewal after a restart brings them back.
+pub layer Events.Memory: Events needs { EventLog, std.sys.Random, std.sys.Clock } {
+    let state: std.sync.Mutex<Registry> = new_registry()
+    let woken: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+    defer drop_registry(move state)
+    defer drop_wakes(move woken)
+
+    fn emit(event: Event) {
+        let e = event.clone()
+        if e.id.is_empty() { e.id = random_id("evt_") }
+        if e.at is .None { e.at = .Some(std.sys.Clock.wall()) }
+        EventLog.append(e)
+        // One wake-up is enough however many events are waiting.
+        let _ = woken.try_send(true)
+    }
+
+    fn wait(timeout_ns: u64) { let _ = woken.recv_timeout(timeout_ns) }
+
+    fn report_error(which: Select, error: RpcError) {
+        state.with { mut r =>
+            for i in 0..r.streams.len_linear() {
+                if matches(which, r.streams[i].interest, "", r.streams[i].key) {
+                    let _ = r.streams[i].out.try_send(stream_note(r.streams[i].id, "error", "{\"error\":${error_object(error)}}"))
+                }
+            }
+        }
+    }
+
+    fn report_gap(which: Select) {
+        let head = EventLog.head()
+        let now = std.sys.Clock.now()
+        let message = random_id("msg_gap_")
+        state.with { mut r =>
+            for i in 0..r.streams.len_linear() {
+                if matches(which, r.streams[i].interest, "", r.streams[i].key) && r.streams[i].interest.replay {
+                    r.streams[i].cursor = head.clone()
+                    r.streams[i].gap = true
+                    let _ = r.streams[i].own_up(now)
+                }
+            }
+            for i in 0..r.hooks.len() {
+                if matches(which, r.hooks[i].interest, r.hooks[i].id, r.hooks[i].key) && r.hooks[i].interest.replay && !r.hooks[i].ended {
+                    r.hooks[i].cursor = head.clone()
+                    let body = "{\"type\":\"gap\",\"cursor\":${cursor_json(head, true)}}"
+                    r.hooks[i].pending.push(control_message(body, "$message-$i", now))
+                }
+            }
+        }
+        let _ = woken.try_send(true)
+    }
+
+    fn end(which: Select, error: RpcError) {
+        let now = std.sys.Clock.now()
+        let message = random_id("msg_terminated_")
+        state.with { mut r =>
+            let i: u64 = 0
+            while i < r.streams.len_linear() {
+                if !matches(which, r.streams[i].interest, "", r.streams[i].key) {
+                    i += 1
+                } else if move r.streams.try_remove(i) is .Some(s) {
+                    end_stream(move s, .Some(error_object(error)))
+                }
+            }
+            for j in 0..r.hooks.len() {
+                if matches(which, r.hooks[j].interest, r.hooks[j].id, r.hooks[j].key) && !r.hooks[j].ended {
+                    r.hooks[j].ended = true
+                    let last: Vec<Outgoing> = [control_message("{\"type\":\"terminated\",\"error\":${error_object(error)}}", "$message-$j", now)]
+                    r.hooks[j].pending = last
+                }
+            }
+        }
+        let _ = woken.try_send(true)
+    }
+
+    fn list() -> Vec<SubscriptionInfo> {
+        state.with { mut r =>
+            let all: Vec<SubscriptionInfo> = []
+            for i in 0..r.streams.len_linear() {
+                all.push(SubscriptionInfo { id: "", name: r.streams[i].interest.name.clone(), principal: r.streams[i].interest.principal.clone(), url: "" })
+            }
+            for h in r.hooks {
+                if !h.ended { all.push(SubscriptionInfo { id: h.id.clone(), name: h.interest.name.clone(), principal: h.interest.principal.clone(), url: h.url.clone() }) }
+            }
+            all
+        }
+    }
+
+    fn open_stream(id: str, interest: Interest, cursor: str, lost: bool, heartbeat_ms: u64, limit: u64, move out: std.sync.Sink<Frame>) -> Option<u64> {
+        let now = std.sys.Clock.now()
+        let key: Option<u64> = state.with { mut r =>
+            // Counted here, because several may be opening at once.
+            if limit > 0 && held_by(r, interest.name, interest.principal) >= limit {
+                std.sync.Sink.release(move out)
+                return .None
+            }
+            let key = r.next
+            r.next += 1
+            let s = Stream { key, id: id.clone(), interest: interest.clone(), cursor: cursor.clone(), heartbeat_ms, last_ns: now, gap: false, out: move out }
+            let _ = s.out.try_send(active_note(s, lost))
+            if r.closed { end_stream(move s, .None) } else { r.streams.push_linear(move s) }
+            .Some(key)
+        }
+        let _ = woken.try_send(true)
+        key
+    }
+
+    fn close_stream(key: u64) {
+        state.with { mut r =>
+            let at = r.streams.len_linear()
+            for i in 0..r.streams.len_linear() {
+                if r.streams[i].key == key { at = i }
+            }
+            if move r.streams.try_remove(at) is .Some(s) { close_stream_entry(move s) }
+        }
+    }
+
+    fn count(name: str, principal: str) -> u64 {
+        state.with { mut r => held_by(r, name, principal) }
+    }
+
+    fn put_webhook(hook: NewWebhook) -> Option<WebhookGrant> {
+        let id = webhook_id(hook.interest.principal, hook.url, hook.interest.name, hook.interest.args)
+        let now = std.sys.Clock.now()
+        let wall = std.sys.Clock.wall()
+        let expires = std.time.add(wall, std.time.millis(hook.ttl_ms.to_i64())) ?? wall
+        let expires_ns = now + hook.ttl_ms * 1_000_000
+        let grant: Option<WebhookGrant> = state.with { mut r =>
+            for i in 0..r.hooks.len() {
+                if r.hooks[i].id == id && !r.hooks[i].ended {
+                    // A live subscription is already at or past the client's cursor.
+                    let status = hook_status(r.hooks[i])
+                    if r.hooks[i].secret != hook.secret {
+                        r.hooks[i].old_secret = r.hooks[i].secret.clone()
+                        r.hooks[i].old_until_ns = now + ROTATION_NS
+                        r.hooks[i].secret = hook.secret.clone()
+                    }
+                    r.hooks[i].expires_ns = expires_ns
+                    return .Some(WebhookGrant { id: id.clone(), cursor: watermark(r.hooks[i], .None), expires, status })
+                }
+            }
+            let own: u64 = 0
+            for h in r.hooks { if !h.ended && h.interest.principal == hook.interest.principal { own += 1 } }
+            if own >= MAX_HOOKS || (hook.limit > 0 && held_by(r, hook.interest.name, hook.interest.principal) >= hook.limit) { return .None }
+            let key = r.next
+            r.next += 1
+            r.hooks.push(Hook {
+                key, id: id.clone(), interest: hook.interest.clone(), url: hook.url.clone(), secret: hook.secret.clone(),
+                old_secret: "", old_until_ns: 0, expires_ns, cursor: hook.cursor.clone(), pending: [],
+                last_ok: .None, failing_since: .None, failure: "", ended: false,
+            })
+            .Some(WebhookGrant { id: id.clone(), cursor: hook.cursor.clone(), expires, status: "" })
+        }
+        let _ = woken.try_send(true)
+        grant
+    }
+
+    fn find_webhook(principal: str, url: str, name: str, args: std.json.Value) -> Option<str> {
+        let id = webhook_id(principal, url, name, args)
+        let now = std.sys.Clock.now()
+        state.with { mut r =>
+            for h in r.hooks {
+                if h.id == id && !h.ended && h.expires_ns > now { return .Some(id.clone()) }
+            }
+            .None
+        }
+    }
+
+    fn drop_webhook(id: str) -> bool {
+        state.with { mut r =>
+            let n = r.hooks.len()
+            r.hooks.retain({ h => h.id != id || h.ended })
+            r.hooks.len() < n
+        }
+    }
+
+    fn is_verified(principal: str, url: str) -> bool {
+        let parts: Vec<str> = [principal.clone(), url.clone()]
+        let key = digest(parts)
+        let now = std.sys.Clock.now()
+        state.with { mut r => r.verified.any({ v => v.0 == key && v.1 > now }) }
+    }
+
+    fn set_verified(principal: str, url: str) {
+        let parts: Vec<str> = [principal.clone(), url.clone()]
+        let key = digest(parts)
+        let now = std.sys.Clock.now()
+        state.with { mut r =>
+            r.verified.retain({ v => v.1 > now && v.0 != key })
+            r.verified.push((key.clone(), now + VERIFIED_NS))
+        }
+    }
+
+    fn may_challenge(host: str, principal: str) -> bool {
+        let now = std.sys.Clock.now()
+        state.with { mut r =>
+            r.challenged.retain({ c => c.1 > now })
+            let n: u64 = 0
+            let own: u64 = 0
+            for c in r.challenged {
+                if c.0 == host { n += 1 }
+                if c.2 == principal { own += 1 }
+            }
+            if n >= CHALLENGES_PER_MINUTE || own >= CHALLENGES_PER_MINUTE { return false }
+            r.challenged.push((host.clone(), now + MINUTE_NS, principal.clone()))
+            true
+        }
+    }
+
+    fn behind(head: str) -> Vec<Reader> {
+        state.with { mut r =>
+            let out: Vec<Reader> = []
+            for i in 0..r.streams.len_linear() {
+                if r.streams[i].cursor != head {
+                    out.push(Reader { key: r.streams[i].key, interest: r.streams[i].interest.clone(), cursor: r.streams[i].cursor.clone(), webhook: false })
+                }
+            }
+            for h in r.hooks {
+                if h.cursor != head && !h.ended && h.pending.len() < HOOK_BACKLOG {
+                    out.push(Reader { key: h.key, interest: h.interest.clone(), cursor: h.cursor.clone(), webhook: true })
+                }
+            }
+            out
+        }
+    }
+
+    fn deliver(key: u64, item: Option<Logged>, cursor: str, lost: bool) -> bool {
+        let now = std.sys.Clock.now()
+        let message = random_id("msg_")
+        state.with { mut r =>
+            for i in 0..r.streams.len_linear() {
+                if r.streams[i].key == key {
+                    if lost {
+                        r.streams[i].cursor = cursor.clone()
+                        r.streams[i].gap = r.streams[i].interest.replay
+                        return r.streams[i].own_up(now)
+                    }
+                    if !r.streams[i].own_up(now) { return false }
+                    if item is .Some(e) {
+                        let body = "${event_body(e.event)},\"cursor\":${cursor_json(cursor, r.streams[i].interest.replay)}}"
+                        // A client that reads slowly keeps its place, and catches up later.
+                        if r.streams[i].out.try_send(stream_note(r.streams[i].id, "event", body)) is .Err(_) { return false }
+                        r.streams[i].last_ns = now
+                    }
+                    r.streams[i].cursor = cursor.clone()
+                    return true
+                }
+            }
+            for i in 0..r.hooks.len() {
+                if r.hooks[i].key == key && !r.hooks[i].ended {
+                    if lost {
+                        if r.hooks[i].interest.replay {
+                            let body = "{\"type\":\"gap\",\"cursor\":${cursor_json(cursor, true)}}"
+                            r.hooks[i].pending.push(control_message(body, "msg_gap_${message[4..]}", now))
+                        }
+                    } else if item is .Some(e) {
+                        if r.hooks[i].pending.len() >= HOOK_BACKLOG { return false }
+                        r.hooks[i].pending.push(Outgoing {
+                            message: message.clone(), head: event_body(e.event), before: r.hooks[i].cursor.clone(), after: cursor.clone(),
+                            control: false, attempt: 0, since_ns: 0, due_ns: now, busy: false,
+                        })
+                    }
+                    r.hooks[i].cursor = cursor.clone()
+                    return true
+                }
+            }
+            false
+        }
+    }
+
+    fn tick() {
+        let now = std.sys.Clock.now()
+        state.with { mut r =>
+            for i in 0..r.streams.len_linear() {
+                // Another thread may have set `last_ns` after `now` was read, so never subtract.
+                if r.streams[i].own_up(now) && now >= r.streams[i].last_ns + r.streams[i].heartbeat_ms * 1_000_000 {
+                    let body = "{\"cursor\":${cursor_json(r.streams[i].cursor, r.streams[i].interest.replay)}}"
+                    let _ = r.streams[i].out.try_send(stream_note(r.streams[i].id, "heartbeat", body))
+                    r.streams[i].last_ns = now
+                }
+            }
+            r.hooks.retain({ h => if h.ended { !h.pending.is_empty() } else { h.expires_ns > now } })
+        }
+    }
+
+    fn due(max: u64) -> Vec<Delivery> {
+        let now = std.sys.Clock.now()
+        state.with { mut r =>
+            let out: Vec<Delivery> = []
+            for i in 0..r.hooks.len() {
+                for j in 0..r.hooks[i].pending.len() {
+                    if out.len() < max && !r.hooks[i].pending[j].busy && r.hooks[i].pending[j].due_ns <= now {
+                        r.hooks[i].pending[j].busy = true
+                        r.hooks[i].pending[j].attempt += 1
+                        if r.hooks[i].pending[j].since_ns == 0 { r.hooks[i].pending[j].since_ns = now }
+                        let p = r.hooks[i].pending[j].clone()
+                        let secrets: Vec<str> = [r.hooks[i].secret.clone()]
+                        if r.hooks[i].old_until_ns > now { secrets.push(r.hooks[i].old_secret.clone()) }
+                        let body: str = if p.control { p.head.clone() } else {
+                            "${p.head},\"cursor\":${cursor_json(watermark(r.hooks[i], .Some(p.message.clone())), r.hooks[i].interest.replay)}}"
+                        }
+                        out.push(Delivery {
+                            key: r.hooks[i].key, subscription: r.hooks[i].id.clone(), principal: r.hooks[i].interest.principal.clone(),
+                            url: r.hooks[i].url.clone(), secrets, message: p.message.clone(), body, attempt: p.attempt, since_ns: p.since_ns,
+                        })
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    fn settle(d: Delivery, failure: str, retry_ns: Option<u64>) {
+        let at = std.sys.Clock.wall()
+        state.with { mut r =>
+            for i in 0..r.hooks.len() {
+                if r.hooks[i].key == d.key {
+                    r.hooks[i].failure = failure.clone()
+                    if failure.is_empty() {
+                        r.hooks[i].last_ok = .Some(at)
+                        r.hooks[i].failing_since = .None
+                    } else if r.hooks[i].failing_since is .None {
+                        r.hooks[i].failing_since = .Some(at)
+                    }
+                    if retry_ns is .Some(t) {
+                        for j in 0..r.hooks[i].pending.len() {
+                            if r.hooks[i].pending[j].message == d.message {
+                                r.hooks[i].pending[j].busy = false
+                                r.hooks[i].pending[j].due_ns = t
+                            }
+                        }
+                    } else {
+                        drop_message(mut r.hooks[i], d.message)
+                    }
+                }
+            }
+        }
+    }
+
+    fn close_all() {
+        state.with { mut r =>
+            r.closed = true
+            while move r.streams.try_remove(0) is .Some(s) { end_stream(move s, .None) }
+        }
+    }
+}

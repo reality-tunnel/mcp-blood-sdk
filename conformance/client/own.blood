@@ -1,0 +1,133 @@
+/// What `scripts/client_e2e.py` runs, beyond the official scenarios.
+namespace conformance.client
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+fn first_text(r: mcp.ToolResult) -> str {
+    for c in r.content { if c.kind is .Text(t) { return t.clone() } }
+    ""
+}
+
+/// Uses one of everything on `conformance-server`, and prints what it got.
+fn tour(c: mcp.client.Client)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { mcp.client.Failure }
+{
+    let none = object("{}")
+    say("server ${c.discover()?.info.name}")
+    say("tools ${c.list_tools()?.len()}")
+    say("greet ${first_text(c.call_tool("greet", object("{\"name\":\"Ada\"}"))?)}")
+    say("progress ${first_text(c.call_tool("test_tool_with_progress", none)?)}")
+    let custom = first_text(c.call_tool("test_custom_header", object("{\"region\":\" é \"}"))?)
+    say("header ${custom.len() > 0}")
+    let image = c.call_tool("test_image_content", none)?
+    say("image ${if image.content[0].kind is .Image { data, .. } { data.len() } else { 0 }}")
+    say("failed ${c.call_tool("test_error_handling", none)?.is_error}")
+    say("asked ${first_text(c.call_tool("test_input_required_result_request_state", none)?).len() > 0}")
+    say("resources ${c.list_resources()?.len()} templates ${c.list_templates()?.len()}")
+    say("read ${if c.read("test://static-text")?.contents[0].body is .Text(t) { t.len() } else { 0 }}")
+    let prompts = c.list_prompts()?
+    say("prompts ${prompts.len()} ${c.get_prompt("test_prompt_with_arguments", [("arg1", "x"), ("arg2", "y")])?.messages.len()}")
+    say("complete ${c.complete(.Prompt("test_prompt_with_arguments"), "arg1", "test")?.values.len()}")
+    let missing = try c.read("test://nothing")
+    say("missing ${if missing is .Err(.Rpc(e)) { e.code } else { 0 }}")
+}
+
+/// Eight threads that call through tokens running out.
+fn crowd(c: mcp.client.Client)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { mcp.client.Failure }
+{
+    let bad: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _i in 0..8 { all.push_linear(fork { some_calls(c, bad) }) }
+        for t in move all { t.join_ok() }
+    }
+    say("failed ${bad.load(.Acquire)}")
+}
+
+fn some_calls(c: mcp.client.Client, bad: std.sync.Atomic<u64>)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    for _i in 0..25 {
+        match (try c.call_tool("t", object("{}"))) {
+            .Ok(_) => (),
+            .Err(e) => {
+                let _ = bad.fetch_add(1, .AcqRel)
+                std.sys.Stdio.eprintln(e.message())
+            }
+        }
+    }
+}
+
+/// Everything `scripts/client_stdio.py` asks for. Each scenario meets a server that behaves as its name says.
+fn local(c: mcp.client.Client, scenario: str)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { mcp.client.Failure }
+{
+    match scenario {
+        "local/tour" => tour(c)?,
+        "local/calls" => many_calls(c),
+        "local/drive" => drive_local(c),
+        "local/list" => say("tools ${c.list_tools()?.len()}"),
+        // Two failures and a success, so that late answers have a chance to do harm.
+        "local/retry" => for _i in 0..3 { report(try c.call_tool("t", object("{}"))) },
+        "local/restart" => {
+            report(try c.call_tool("t", object("{}")))
+            report(try c.call_tool("t", object("{}")))
+            c.restart()?
+            report(try c.call_tool("t", object("{}")))
+        }
+        "local/big" => {
+            let args = object("{\"text\":\"${"x".repeat(3_000_000)}\"}")
+            scope {
+                let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _i in 0..4 { all.push_linear(fork { report(try c.call_tool("t", args)) }) }
+                for t in move all { t.join_ok() }
+            }
+        }
+        _ => {
+            // One request for each thread, all of them waiting when it happens.
+            scope {
+                let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _i in 0..8 { all.push_linear(fork { report(try c.call_tool("t", object("{}"))) }) }
+                for t in move all { t.join_ok() }
+            }
+        }
+    }
+}
+
+fn report(r: Result<mcp.ToolResult, mcp.client.Failure>) needs { std.sys.Stdio } {
+    match r {
+        .Ok(v) => say("ok ${first_text(v).len()}"),
+        .Err(e) => say("failed ${e.message()}"),
+    }
+}
+
+/// 500 calls from 8 threads. Each checks that the answer is its own.
+fn many_calls(c: mcp.client.Client)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+{
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let right: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _i in 0..8 { all.push_linear(fork { greet_all(c, next, right) }) }
+        for t in move all { t.join_ok() }
+    }
+    say("right ${right.load(.Acquire)}")
+}
+
+fn greet_all(c: mcp.client.Client, next: std.sync.Atomic<u64>, right: std.sync.Atomic<u64>)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    loop {
+        let n = next.fetch_add(1, .AcqRel)
+        if n >= 500 { return }
+        match (try c.call_tool("greet", object("{\"name\":\"n$n\"}"))) {
+            .Ok(r) => if first_text(r) == "Hello, n$n!" { let _ = right.fetch_add(1, .AcqRel) },
+            .Err(e) => std.sys.Stdio.eprintln(e.message()),
+        }
+    }
+}

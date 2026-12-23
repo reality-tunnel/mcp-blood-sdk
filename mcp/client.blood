@@ -1,0 +1,484 @@
+/// An MCP client for protocol revision 2026-07-28, over Streamable HTTP and stdio.
+///
+/// Make a `Client` with `Client.new` for a server on the network, or `Client.start` for a program on
+/// this machine, and call its methods, from as many threads as you like. What your program does for
+/// servers in return, such as asking the user a question, goes into an `App` layer.
+namespace mcp.client
+
+pub struct Config {
+    /// The server's MCP endpoint, such as `https://example.com/mcp`. A local server has none.
+    pub url: str = "",
+    /// Your program, as the server will see it.
+    pub info: mcp.Implementation,
+    pub sign_in: SignIn = .None,
+    /// Binds tokens to a key that only this `Client` has, so that a stolen one is useless (DPoP, RFC
+    /// 9449). Signing in fails if a server does not support that. Needs a `sign_in` that gets tokens.
+    pub dpop: bool = false,
+    /// Asks the server for log messages from this level up. Deprecated by the protocol.
+    pub log_level: Option<mcp.LogLevel> = .None,
+    /// Asks the server for progress reports, which arrive at `App.notified`.
+    pub progress: bool = false,
+    /// Lets tools answer with a task, for work that outlives a request. `call_tool` then waits for the
+    /// task's end, however long that takes, and `start_tool` hands the task to you.
+    pub tasks: bool = false,
+    /// How long the server may stay silent before a request fails.
+    pub quiet_ms: u64 = 60_000,
+    /// The longest a request may take in all. `0` is no limit.
+    pub total_ms: u64 = 600_000,
+    /// The largest single message accepted.
+    pub max_message: u64 = 16_777_216,
+}
+
+pub enum SignIn {
+    None,
+    /// Sent as a bearer token with every request. Get it from the environment, not from code.
+    Token(str),
+    /// For a user, who signs in with a browser.
+    OAuth(OAuth),
+    /// As the program itself, without a user. The credentials need a secret, a key or `asserts`.
+    ClientCredentials(Registered),
+    /// As the workload that the platform says it is. `App.assertion` supplies the evidence.
+    Workload(Workload),
+    /// For a user who signed in to their company's identity provider. `App.assertion` supplies their ID token.
+    Enterprise(Enterprise),
+}
+
+/// What your program can do for a server.
+@derive(Copy)
+pub struct Abilities {
+    /// Show a form and return what the user filled in.
+    pub forms: bool = false,
+    /// Send the user to a web page.
+    pub pages: bool = false,
+    /// Run a prompt through a model. Deprecated by the protocol.
+    pub sampling: bool = false,
+    /// List the folders the user is working in. Deprecated by the protocol.
+    pub roots: bool = false,
+}
+
+/// Your program's side of the conversation. Every operation has a default that does nothing.
+pub shareable service App default App.Quiet {
+    fn abilities() -> Abilities { Abilities {} }
+    /// Answers a question from the server: `accept`, `decline` or `cancel` for forms and pages, and
+    /// otherwise the raw JSON result. Nothing makes the request fail. Show the user which server
+    /// is asking, and never fill in a form on their behalf.
+    fn answer(_question: mcp.InputRequest) -> Option<str> { .None }
+    /// A notification: progress, a log message, or a change.
+    fn notified(_method: str, _params: std.json.Value) {}
+    /// Something was wrong with what the server sent, and the SDK worked around it.
+    fn warn(_text: str) {}
+    /// A signed statement for signing in, needed only by some kinds of `SignIn`. They expire, so this is
+    /// asked every time: return a fresh one. Fails with a reason, which must not contain secrets.
+    fn assertion(_wanted: AssertionRequest) -> str fails { NoAssertion } { fail NoAssertion { reason: "this program has no assertions" } }
+}
+
+pub layer App.Quiet: App {}
+
+/// The user filled in the form, with these values as a raw JSON object. `{}` for a page.
+pub fn accept(content: str) -> str { "{\"action\":\"accept\",\"content\":$content}" }
+/// The user said no.
+pub fn decline() -> str { "{\"action\":\"decline\"}" }
+/// The user closed the question without answering.
+pub fn cancel() -> str { "{\"action\":\"cancel\"}" }
+
+/// Why a request failed.
+pub enum Failure {
+    /// The server answered with an error.
+    Rpc(mcp.RpcError),
+    /// The server could not be reached, or the connection broke.
+    Network(str),
+    /// The server answered with something that is not MCP.
+    Protocol(str),
+    /// The user or the authorization server said no, or the server's authorization setup is not safe
+    /// to use.
+    SignIn(str),
+    /// The server asked something `App.answer` did not answer.
+    Unanswered(str),
+    /// The request itself is wrong and was not sent.
+    Invalid(str),
+    /// The task has no result, or none yet. Some servers let anyone who knows its id use the task, so
+    /// keep `task` out of logs.
+    NoResult { task: str, why: NoResult },
+}
+
+/// Fit to show in a terminal or a log: what servers write goes into it with its control characters
+/// replaced.
+pub fn Failure.message(f: Failure) -> str {
+    printable(match f {
+        .Rpc(e) => "the server answered with error ${e.code}: ${e.message}",
+        .Network(why) => why.clone(),
+        .Protocol(why) => "the server does not speak MCP properly: $why",
+        .SignIn(why) => "could not sign in: $why",
+        .Unanswered(key) => "the server asked for input that this program cannot give: $key",
+        .Invalid(why) => why.clone(),
+        .NoResult { why, .. } => why.message(),
+    })
+}
+
+/// `text` without control characters, which could move the cursor, change colors or hide something in a
+/// terminal, and without those that turn the direction of writing, which can make text read as something
+/// else. Use it before printing what a server sent. Line breaks and tabs stay.
+pub fn printable(text: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        // The second range is encoded in two bytes, the first of which is 0xC2.
+        let old = (b < ' ' && b != '\n' && b != '\t') || b == 0x7f
+        let new = b == 0xc2 && i + 1 < text.len() && text.byte(i + 1) < 0xa0
+        let turn = turns_text(text, i)
+        if old || new || turn > 0 {
+            out.push(text[from..i])
+            out.push("?")
+            from = i + if turn > 0 { turn } else if new { 2 } else { 1 }
+        }
+    }
+    out.push(text[from..])
+    out
+}
+
+/// The length of the direction mark, or line or paragraph separator, at `i`. 0 if there is none.
+priv fn turns_text(text: str, i: u64) -> u64 {
+    // U+061C.
+    if text.byte(i) == 0xd8 && i + 1 < text.len() && text.byte(i + 1) == 0x9c { return 2 }
+    if text.byte(i) != 0xe2 || i + 2 >= text.len() { return 0 }
+    let c = text.byte(i + 2)
+    // U+200E, U+200F and U+2028 to U+202E, and U+2066 to U+2069.
+    let one = text.byte(i + 1) == 0x80 && (c == 0x8e || c == 0x8f || (c >= 0xa8 && c <= 0xae))
+    let two = text.byte(i + 1) == 0x81 && c >= 0xa6 && c <= 0xa9
+    if one || two { 3 } else { 0 }
+}
+
+/// A server, from this side. Release it with `close`.
+pub struct Client {
+    priv config: Config,
+    priv next_id: std.sync.Atomic<u64>,
+    /// The mirrored arguments of each tool seen so far.
+    priv mirrors: std.sync.Mutex<Map<str, Vec<mcp.Mirror>>>,
+    /// The mirrored arguments of each event type seen so far.
+    priv event_mirrors: std.sync.Mutex<Map<str, Vec<mcp.Mirror>>>,
+    priv grant: std.sync.Mutex<Option<Grant>>,
+    /// The token that `Vault` held at the last look.
+    priv vaulted: std.sync.Mutex<str>,
+    /// The last registration made.
+    priv known: std.sync.Mutex<Option<Identity>>,
+    /// Holds one permit, so that only one thread at a time signs in.
+    priv turn: std.sync.Channel<bool>,
+    /// How often signing in was refused, and why the last time.
+    priv refused: std.sync.Mutex<(u64, str)>,
+    /// The nonce each origin wants in the next proof.
+    priv nonces: std.sync.Mutex<Map<str, str>>,
+    /// Talks to a program through `pipe`, and not to `config.url`.
+    priv local: bool,
+    priv pipe: Pipe,
+}
+
+pub fn Client.new(move config: Config) -> Client {
+    let turn: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+    let _ = turn.send(true)
+    Client {
+        config: move config, next_id: std.sync.Atomic.new<u64>(1), mirrors: std.sync.Mutex.new(Map.new<str, Vec<mcp.Mirror>>()),
+        event_mirrors: std.sync.Mutex.new(Map.new<str, Vec<mcp.Mirror>>()),
+        grant: std.sync.Mutex.new(Option<Grant>.None), vaulted: std.sync.Mutex.new(""), known: std.sync.Mutex.new(Option<Identity>.None), turn: move turn,
+        refused: std.sync.Mutex.new((0, "")), nonces: std.sync.Mutex.new(Map.new<str, str>()), local: false, pipe: pipe_new(),
+    }
+}
+
+/// Ends a program that `start` started: closes its input, waits, and then insists.
+pub fn Client.close(move c: Client) needs { std.sys.Process } {
+    let Client { mirrors, event_mirrors, grant, vaulted, known, turn, refused, nonces, pipe, .. } = move c
+    let _ = std.sync.Mutex.into_inner(move mirrors)
+    let _ = std.sync.Mutex.into_inner(move event_mirrors)
+    let _ = std.sync.Mutex.into_inner(move grant)
+    let _ = std.sync.Mutex.into_inner(move vaulted)
+    let _ = std.sync.Mutex.into_inner(move known)
+    let _ = std.sync.Mutex.into_inner(move refused)
+    let _ = std.sync.Mutex.into_inner(move nonces)
+    std.sync.Channel.release(move turn)
+    pipe_close(move pipe)
+}
+
+/// How to reach `url`: over `https` and at public addresses only, unless it is on this machine.
+/// Pass it to `http.Client.Reactor`. A server names the addresses to sign in at, so this is what
+/// keeps it from sending your program somewhere inside your network.
+pub fn reach(url: str) -> http.ClientReactorConfig {
+    let local = is_local_url(url)
+    http.ClientReactorConfig { allow_http: local, allow_private_ips: local }
+}
+
+/// What a server says about itself.
+pub struct Discovery {
+    pub info: mcp.Implementation,
+    /// How to use the server, for the model. Written by the server, so do not trust it blindly.
+    pub instructions: str,
+    /// Raw JSON.
+    pub capabilities: std.json.Value,
+}
+
+pub fn Client.discover(c: Client) -> Discovery
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let r = c.request("server/discover", "{}")?
+    let info = mcp.Implementation { name: "", version: "" }
+    let named: Option<view std.json.Value> = if r.get_view("serverInfo") is .Some(i) { .Some(i) } else if r.get_view("_meta") is .Some(m) { m.get_view("io.modelcontextprotocol/serverInfo") } else { .None }
+    if named is .Some(i) {
+        info.name = mcp.text_field(i, "name") ?? ""
+        info.version = mcp.text_field(i, "version") ?? ""
+        info.title = mcp.text_field(i, "title") ?? ""
+    }
+    let capabilities: std.json.Value = if r.get_view("capabilities") is .Some(m) { m.to_owned() } else { .Null }
+    Discovery { info, instructions: mcp.text_field(r, "instructions") ?? "", capabilities }
+}
+
+/// Every tool. Over HTTP, those that break its rules for headers are left out, with a warning.
+pub fn Client.list_tools(c: Client) -> Vec<mcp.Tool>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let out: Vec<mcp.Tool> = []
+    let seen: Map<str, Vec<mcp.Mirror>> = Map.new()
+    for v in c.list("tools/list", "tools")? {
+        let .Some(t) = mcp.read_tool(v) else {
+            App.warn("ignored a tool without a name or an input schema")
+            continue
+        }
+        if c.local {
+            out.push(t)
+            continue
+        }
+        let schema = std.json.Value.parse(t.input_schema) ?? .Null
+        let mirrors = mcp.mirrors_of(schema) catch {
+            mcp.BadMirror { reason } => {
+                App.warn(printable("ignored the tool ${t.name}: $reason"))
+                continue
+            }
+        }
+        let _ = seen.insert(t.name.clone(), mirrors)
+        out.push(t)
+    }
+    c.mirrors.with { mut m => m = seen.clone() }
+    out
+}
+
+/// Calls a tool. `args` is a JSON object.
+///
+/// Call `list_tools` first: that is how the client learns which arguments the server wants repeated
+/// as headers. It also finds out by itself, at the cost of a failed request.
+pub fn Client.call_tool(c: Client, name: str, args: std.json.Value) -> mcp.ToolResult
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let r = call_raw(c, name, args)?
+    if is_task(r) { return finish_task(c, r)? }
+    mcp.read_tool_result(r)
+}
+
+/// The result of a tool call, or the task that will have it.
+priv fn call_raw(c: Client, name: str, args: std.json.Value) -> std.json.Value
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    if !args.is_object() { fail .Invalid("a tool's arguments must be an object") }
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("name", name)
+        o.field_raw("arguments", args.encode()) ?? ()
+    }
+    let params = w.finish()
+    match (try c.ask("tools/call", params, c.headers_for(name, args)?)) {
+        .Ok(v) => v,
+        .Err(.Rpc(e)) => {
+            if e.code != mcp.HEADER_MISMATCH { fail .Rpc(e.clone()) }
+            // The tool may have changed since it was listed.
+            c.list_tools()?
+            c.ask("tools/call", params, c.headers_for(name, args)?)?
+        }
+        .Err(e) => fail e,
+    }
+}
+
+priv fn Client.headers_for(c: Client, tool: str, args: std.json.Value) -> Vec<(str, str)> fails { Failure } {
+    let all = c.mirrors.with { mut m => m.lookup(tool) } ?? []
+    mcp.mirror_headers(all, args) catch { mcp.BadMirror { reason } => fail .Invalid(reason) }
+}
+
+pub fn Client.list_resources(c: Client) -> Vec<mcp.Resource>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let out: Vec<mcp.Resource> = []
+    for v in c.list("resources/list", "resources")? {
+        if mcp.read_resource(v) is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+pub fn Client.list_templates(c: Client) -> Vec<mcp.ResourceTemplate>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let out: Vec<mcp.ResourceTemplate> = []
+    for v in c.list("resources/templates/list", "resourceTemplates")? {
+        if mcp.read_template(v) is .Some(t) { out.push(t) }
+    }
+    out
+}
+
+pub fn Client.read(c: Client, uri: str) -> mcp.ReadResult
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let w = std.json.Writer.new()
+    w.object { mut o => o.field_str("uri", uri) }
+    mcp.read_read_result(c.ask("resources/read", w.finish(), [])?)
+}
+
+pub fn Client.list_prompts(c: Client) -> Vec<mcp.Prompt>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let out: Vec<mcp.Prompt> = []
+    for v in c.list("prompts/list", "prompts")? {
+        if mcp.read_prompt(v) is .Some(p) { out.push(p) }
+    }
+    out
+}
+
+pub fn Client.get_prompt(c: Client, name: str, args: Vec<(str, str)> = []) -> mcp.PromptResult
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("name", name)
+        o.field_object("arguments") { mut a => for p in args { a.field_str(p.0, p.1) } }
+    }
+    mcp.read_prompt_result(c.ask("prompts/get", w.finish(), [])?)
+}
+
+/// Suggestions for a prompt argument or a template variable.
+pub fn Client.complete(c: Client, target: mcp.CompletionRef, argument: str, value: str, known: Vec<(str, str)> = []) -> mcp.Completion
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_object("ref") { mut r =>
+            match target {
+                .Prompt(name) => {
+                    r.field_str("type", "ref/prompt")
+                    r.field_str("name", name)
+                }
+                .Resource(uri) => {
+                    r.field_str("type", "ref/resource")
+                    r.field_str("uri", uri)
+                }
+            }
+        }
+        o.field_object("argument") { mut a =>
+            a.field_str("name", argument)
+            a.field_str("value", value)
+        }
+        if !known.is_empty() {
+            o.field_object("context") { mut x => x.field_object("arguments") { mut a => for p in known { a.field_str(p.0, p.1) } } }
+        }
+    }
+    let r = c.request("completion/complete", w.finish())?
+    let out = mcp.Completion {}
+    if r.get_view("completion") is .Some(m) {
+        if m.get_view("values") is .Some(all) {
+            for i in 0..all.len() {
+                if all.at_view(i) is .Some(v) { if v.as_str() is .Some(s) { out.values.push(s) } }
+            }
+        }
+        if m.get_view("total") is .Some(t) { out.total = t.as_u64() }
+        if m.get_view("hasMore") is .Some(b) { out.has_more = b.as_bool() ?? false }
+    }
+    out
+}
+
+/// `Client.list` for the other files.
+priv fn list_all(c: Client, method: str, member: str) -> Vec<std.json.Value>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    c.list(method, member)?
+}
+
+/// Every entry of a list, across its pages.
+priv fn Client.list(c: Client, method: str, member: str) -> Vec<std.json.Value>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let out: Vec<std.json.Value> = []
+    let params: str = "{}"
+    let last: str = ""
+    let size: u64 = 0
+    for _page in 0..MAX_PAGES {
+        let r = c.request(method, params)?
+        size += r.encode().len()
+        if size > c.config.max_message.saturating_mul(MAX_LIST) { fail .Protocol("$method is too long a list") }
+        let .Some(all) = r.get_view(member) else { fail .Protocol("the answer to $method has no $member") }
+        for i in 0..all.len() {
+            if all.at_view(i) is .Some(v) { out.push(v.to_owned()) }
+        }
+        let .Some(next) = mcp.text_field(r, "nextCursor") else { return out }
+        if next == last { fail .Protocol("$method repeats a page forever") }
+        let w = std.json.Writer.new()
+        w.object { mut o => o.field_str("cursor", next) }
+        params = w.finish()
+        last = next
+    }
+    fail .Protocol("$method has too many pages")
+}
+
+priv const MAX_PAGES: u64 = 1_000
+/// The most a whole list may hold, in messages of the largest size.
+priv const MAX_LIST: u64 = 4
+/// How often a server may ask for more input before it gets an error.
+priv const MAX_ROUNDS: u64 = 16
+
+/// A request that may come back with questions. Answers them and asks again.
+priv fn Client.ask(c: Client, method: str, params: str, headers: Vec<(str, str)>) -> std.json.Value
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let extra: str = ""
+    for _round in 0..MAX_ROUNDS {
+        let r = send(c, method, "${params[..params.len() - 1]}$extra}", headers)?
+        // A result that does not say what it is, is complete.
+        let kind = mcp.text_field(r, "resultType") ?? "complete"
+        if kind == "complete" { return r }
+        if kind == "task" && method == "tools/call" && c.config.tasks { return r }
+        if kind != "input_required" { fail .Protocol("unexpected result type $kind") }
+        extra = answers_to(r)?
+    }
+    fail .Protocol("the server keeps asking for input")
+}
+
+/// The members to add to a request, given the server's questions. Only this request gets them.
+priv fn answers_to(r: std.json.Value) -> str needs { App } fails { Failure } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if r.get_view("inputRequests") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let .Some(q) = mcp.read_input_request(keys[i], values[i]) else { fail .Unanswered(keys[i].clone()) }
+            let .Some(a) = App.answer(q) else { fail .Unanswered(keys[i].clone()) }
+            w.field_raw(keys[i], a) catch { std.json.Bad { .. } => fail .Invalid("App.answer returned invalid JSON") }
+        }
+    }
+    w.end_object()
+    let out: str = ",\"inputResponses\":${w.finish()}"
+    // Returned exactly as it came, and only if it came.
+    if r.get_view("requestState") is .Some(s) { out.push(",\"requestState\":${s.encode()}") }
+    out
+}
+
+/// A request that has just one answer.
+priv fn Client.request(c: Client, method: str, params: str) -> std.json.Value
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    send(c, method, params, [])?
+}

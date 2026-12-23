@@ -1,0 +1,53 @@
+/// The service a server implements.
+namespace mcp
+
+/// Implement this as a layer and pass it to `mcp.http.serve` or `mcp.stdio.serve`. Only `info`
+/// is required; switch on what you implement in `capabilities`.
+///
+/// Requests run concurrently, so a layer keeps mutable state behind a `std.sync.Mutex`.
+///
+/// A failure is a protocol error the model does not see. For something the model could fix, such
+/// as a city that does not exist, answer with `ToolResult.error`.
+pub shareable service Handler {
+    fn info() -> Implementation;
+    fn capabilities() -> Capabilities { Capabilities { tools: true } }
+    /// Guidance on using this server, for the model.
+    fn instructions() -> str { "" }
+
+    /// Every tool, in a stable order. The SDK paginates.
+    fn tools(_cx: Context) -> Vec<Tool> { [] }
+    /// Runs a tool from `tools`. `args` is an object that matches its `input_schema`.
+    fn call_tool(_cx: Context, name: str, _args: std.json.Value) -> ToolReply fails { RpcError } {
+        fail RpcError.invalid_params("Unknown tool: $name")
+    }
+
+    /// What to ask before `name` becomes a task. Questions that decide whether the work should
+    /// start belong here. The task sees the answers too.
+    fn before_task(_cx: Context, _name: str, _args: std.json.Value) -> Option<InputRequired> fails { RpcError } { .None }
+
+    fn prompts(_cx: Context) -> Vec<Prompt> { [] }
+    /// `args` is an object holding every required argument.
+    fn get_prompt(_cx: Context, name: str, _args: std.json.Value) -> PromptReply fails { RpcError } {
+        fail RpcError.invalid_params("Unknown prompt: $name")
+    }
+
+    fn resources(_cx: Context) -> Vec<Resource> { [] }
+    fn resource_templates(_cx: Context) -> Vec<ResourceTemplate> { [] }
+    fn read_resource(_cx: Context, uri: str) -> ReadReply fails { RpcError } {
+        fail RpcError.resource_not_found(uri)
+    }
+    /// Fails if the caller may not know when `uri` changes. If some callers cannot read every resource,
+    /// check that here as `read_resource` does: otherwise anyone who knows a URI can watch it.
+    fn authorize_resource(_cx: Context, _uri: str) fails { RpcError } {}
+
+    fn complete(_request: CompletionRequest) -> Completion fails { RpcError } { Completion {} }
+
+    /// The event types `principal` may know about, in a stable order. Turn on
+    /// `Capabilities.events`, and publish `Change.EventsChanged` if the list changes.
+    fn events(_principal: str) -> Vec<EventType> { [] }
+    /// Fails, usually with `RpcError.forbidden`, if `principal` may not have these events. Asked
+    /// again before events are delivered, so that taking access away ends the subscription.
+    fn authorize_event(_principal: str, _name: str, _args: std.json.Value) fails { RpcError } {}
+    /// What a subscription with `args` gets for `e`: the event, a changed copy, or nothing.
+    fn event_for(_principal: str, _args: std.json.Value, e: Event) -> Option<Event> { .Some(e.clone()) }
+}

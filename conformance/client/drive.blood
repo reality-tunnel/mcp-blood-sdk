@@ -1,0 +1,45 @@
+/// `MCP_CONFORMANCE_SCENARIO=auth/drive`: makes the calls it is told to on standard input, for
+/// `tests/tear`. Each line is a name. The call starts at once, whatever else is running, and a line
+/// says how it ended.
+namespace conformance.client
+
+fn drive(c: mcp.client.Client)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+{
+    // More than ever run at once in the tests.
+    let names: std.sync.Channel<str> = std.sync.Channel.unbounded<str>()
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _i in 0..32 { all.push_linear(fork { drive_some(c, names) }) }
+        say("ready")
+        let buf = std.bytes.Bytes.new()
+        loop {
+            let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => break }
+            if n == 0 { break }
+            loop {
+                let nl = std.bytes.find_byte(buf, 0, buf.len(), '\n')
+                if nl == buf.len() { break }
+                let _ = names.send(std.text.from_utf8_lossy(buf.view_of()[..nl]).clone())
+                buf.consume(nl + 1)
+            }
+        }
+        names.close()
+        for t in move all { t.join_ok() }
+    }
+    std.sync.Channel.release(move names)
+}
+
+fn drive_some(c: mcp.client.Client, names: std.sync.Channel<str>)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    while (try names.recv()).ok() is .Some(name) { drive_one(c, name) }
+}
+
+fn drive_one(c: mcp.client.Client, name: str)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    match (try c.call_tool(name, object("{}"))) {
+        .Ok(r) => say("$name ok ${first_text(r)}"),
+        .Err(e) => say("$name failed ${e.message()}"),
+    }
+}
