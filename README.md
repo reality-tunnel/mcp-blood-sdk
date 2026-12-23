@@ -91,4 +91,4 @@ On an Apple M2, a small tool call over HTTP takes about 32 µs of CPU, against 8
 
 ## Project
 
-[Contributing](CONTRIBUTING.md) · [Versioning and dependency policy](docs/policies.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [Apache-2.0](LICENSE)
+[Contributing](CONTRIBUTING.md) · [How it is built](docs/architecture.md) · [Versioning and dependency policy](docs/policies.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [Apache-2.0](LICENSE)

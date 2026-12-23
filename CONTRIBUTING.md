@@ -10,11 +10,15 @@ just tear    # random orders of overlapping actions, with https://github.com/ano
 
 | Path | What it is |
 |---|---|
-| `mcp/` | The SDK. `dispatch.blood` answers a request, `http.blood` and `stdio.blood` carry it. |
-| `conformance/server/` | The server the official suite tests |
-| `scripts/events.sh` | Runs the Events scenarios, which are not in a released suite yet |
-| `scripts/e2e.py` | Transport behavior the suite does not test |
-| `examples/` | Servers that the docs refer to |
+| `mcp/` | The SDK |
+| `conformance/` | The server and client that the official suites and our own tests run |
+| `scripts/` | Runs the suites, and tests the real programs end to end |
+| `tests/` | Races, random input and hostile callers |
+| `examples/` | Programs that the docs refer to |
+| `bench/` | The comparison with the official SDKs |
+
+[How the SDK is built](docs/architecture.md) explains the parts of `mcp/`, the threads, the tests, and the rules that are easy to break.
+Code follows the [style guide of Blood](https://github.com/anomalyco/blood/blob/HEAD/docs/blood-style.md): one idea per file, types that rule out nonsense, and comments that say why. `just lint` must have no warnings.
 
 A behavior change needs a test. If the specification requires the behavior, the pull request should quote the sentence.
 
