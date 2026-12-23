@@ -1,4 +1,4 @@
-/// Sends one JSON-RPC request, and reads its answer. This file does so over HTTP, `client_stdio.blood` over pipes.
+/// Sends one JSON-RPC request, and reads its answer. This file does so over HTTP, and `local.blood` over pipes.
 namespace mcp.client
 
 /// What came back from one POST.
@@ -189,7 +189,7 @@ priv fn name_header(method: str, params: str) -> Option<str> {
 }
 
 priv fn Client.read_reply(c: Client, status: u16, heads: http.ClientHeaders, nonce: str, mut body: http.BodyHandle, id: str, first_ms: u64, each: |str, str, std.json.Value| -> bool) -> Reply
-    needs { http.Client, App, std.sys.Clock }
+    needs { http.Client, std.sys.Clock }
     fails { Failure }
 {
     if status == 401 || status == 403 {

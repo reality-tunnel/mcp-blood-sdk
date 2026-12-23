@@ -1,0 +1,148 @@
+namespace mcp
+
+priv fn hook(principal: str, cursor: str) -> NewWebhook {
+    NewWebhook {
+        interest: Interest { principal: principal.clone(), name: "n", args: std.json.Value.parse("{}") ?? .Null, replay: true },
+        url: "https://hooks.example/a", secret: "whsec_first", cursor: cursor.clone(), ttl: std.time.seconds(600),
+    }
+}
+
+priv fn put(h: NewWebhook) -> WebhookGrant needs { Events } fails { std.NotFound } {
+    let .Some(g) = Events.put_webhook(h) else { fail std.NotFound {} }
+    g
+}
+
+test "a webhook's cursor never passes an event that was not accepted" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        let start = EventLog.head()
+        let _ = put(hook("a", start))?
+        emit_n(1)
+        let one = EventLog.head()
+        emit_n(2)
+        let two = EventLog.head()
+        turn()
+        let d = Events.due(10)
+        assert d.len() == 2 && Events.due(10).is_empty()
+        assert d[0].body.contains("\"cursor\":\"$one\"") && d[1].body.contains("\"cursor\":\"$start\"")
+        // The second is accepted while the first must be tried again.
+        Events.settle(d[1], "", .None)
+        Events.settle(d[0], "http_5xx", .Some(std.sys.Clock.now() + 1_000_000_000))
+        let g = put(hook("a", start))?
+        assert g.cursor == start && g.status.contains("http_5xx") && g.status.contains("failedSince")
+        assert Events.due(10).is_empty()
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let again = Events.due(10)
+        assert again.len() == 1 && again[0].message == d[0].message && again[0].attempt == 2 && again[0].body.contains("e1")
+        Events.settle(again[0], "", .None)
+        assert put(hook("a", start))?.cursor == two
+    }
+}
+
+test "webhooks rotate secrets, expire, and end with a last message" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        let g = put(hook("a", EventLog.head()))?
+        let new = hook("a", "")
+        new.secret = "whsec_second"
+        assert put(new)?.id == g.id
+        emit_n(1)
+        turn()
+        assert Events.due(1)[0].secrets.len() == 2
+        std.sys.Clock.Test.advance(std.time.seconds(400))
+        emit_n(3)
+        turn()
+        let later = Events.due(1)
+        assert later[0].secrets.len() == 1 && later[0].secrets[0] == "whsec_second"
+        std.sys.Clock.Test.advance(std.time.seconds(300))
+        turn()
+        assert Events.list().is_empty()
+
+        let b = put(hook("banned", EventLog.head()))?
+        assert b.id != g.id
+        emit_n(4)
+        turn()
+        let last = Events.due(5)
+        assert last.len() == 1 && last[0].body.contains("\"type\":\"terminated\"") && last[0].body.contains("-32024")
+        assert Events.list().is_empty()
+        Events.settle(last[0], "", .None)
+        turn()
+        assert Events.due(5).is_empty()
+    }
+}
+
+test "deliveries are signed as Standard Webhooks asks" {
+    // The example of the Standard Webhooks specification.
+    let d = Delivery {
+        key: 1, subscription: "sub_x", principal: "a", url: "https://hooks.example", secrets: ["whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"],
+        message: "msg_p5jXN8AQM9LWM0D4loKWxJek", body: "{\"test\": 2432232314}", attempt: 1, since_ns: 0,
+    }
+    let h = sign_webhook(d, 1614265330)
+    assert h[2].1 == "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+    assert webhook_key("whsec_c2hvcnQ=") is .None && webhook_key("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw") is .None
+}
+
+test "callbacks must be public https" {
+    let strict = CallbackRule { trust: .Verify }
+    assert (try check_callback("https://hooks.example/a", strict)).is_ok()
+    for url in [
+        "http://hooks.example/a", "https://127.0.0.1/a", "https://10.1.2.3/", "https://169.254.169.254/latest", "https://[::1]/",
+        "https://[fd00::1]/", "https://localhost/", "https://LOCALHOST:8443/", "https://a.localhost/", "https://user@hooks.example/", "ftp://hooks.example/", "",
+    ] {
+        assert (try check_callback(url, strict)).is_err()
+    }
+}
+
+test "webhooks need a caller, and somewhere to send" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        let p = r#""name":"n","delivery":{"mode":"webhook","url":"https://hooks.example/a","secret":"whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"}"#
+        assert ask_feeds("events/subscribe", p)[0].contains("-32024")
+        assert ask_feeds("events/subscribe", p, "a")[0].contains("-32602")
+        assert ask_feeds("events/unsubscribe", p, "a")[0].contains("\"kind\":\"subscription\"")
+    }
+}
+
+/// Policies that nobody should set, and that must not end the process either.
+priv layer Endless: Webhooks {
+    fn rule(_principal: str, _url: str) -> CallbackRule { CallbackRule { trust: .Trust } }
+    fn retry(url: str) -> RetryPolicy {
+        let most = std.u64.MAX
+        let ever = std.time.Duration { ns: std.i64.MAX }
+        match url {
+            "all" => RetryPolicy { attempts: most, first_delay: ever, factor: most, window: ever },
+            "factor" => RetryPolicy { attempts: most, first_delay: std.time.seconds(1), factor: 10, window: ever },
+            "none" => RetryPolicy { attempts: most, first_delay: std.time.seconds(1), factor: 0, window: ever },
+            _ => RetryPolicy {},
+        }
+    }
+    fn post(_url: str, _headers: Vec<(str, str)>, _body: str, _insecure: bool) -> Posted { .Blocked }
+}
+
+priv fn failed_try(url: str, attempt: u64) -> Delivery needs { std.sys.Clock } {
+    Delivery { key: 1, subscription: "s", principal: "p", url: url.clone(), secrets: [], message: "m", body: "{}", attempt, since_ns: std.sys.Clock.now() }
+}
+
+test "retry policies of any size neither overflow nor retry too soon" {
+    provide { std.sys.Clock.Test, Endless } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000))
+        let now = std.sys.Clock.now()
+        // The longest delay there is, once. Then its product is too large.
+        assert next_try(failed_try("all", 1)) == .Some(now + 1_000_000_000_000_000_000) && next_try(failed_try("all", 40)) is .None
+        assert next_try(failed_try("factor", 3)) == .Some(now + 100_000 * 1_000_000)
+        for n in 1u64..200 { if next_try(failed_try("factor", n)) is .Some(at) { assert at > now } }
+        assert next_try(failed_try("none", 5)) == .Some(now)
+        // The default: 2, 8, 32 and 128 seconds, and then no more.
+        assert next_try(failed_try("", 1)) == .Some(now + 2_000 * 1_000_000) && next_try(failed_try("", 4)) == .Some(now + 128_000 * 1_000_000)
+        assert next_try(failed_try("", 5)) is .None
+    }
+}
+
+test "a caller gets 60 callback checks a minute, and so does a host" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, EventLog.Memory, Events.Memory } {
+        // Many names can lead to one slow endpoint.
+        for i in 0..60 { assert Events.may_challenge("h$i", "a") }
+        assert !Events.may_challenge("h60", "a") && Events.may_challenge("h60", "b")
+        for i in 0..59 { assert Events.may_challenge("same", "c$i") }
+        assert Events.may_challenge("same", "d") && !Events.may_challenge("same", "e")
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        assert Events.may_challenge("h60", "a") && Events.may_challenge("same", "e")
+    }
+}

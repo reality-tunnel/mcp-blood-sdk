@@ -1,5 +1,5 @@
-/// `mcp`: a Model Context Protocol server SDK for protocol revision 2026-07-28, over
-/// Streamable HTTP and stdio.
+/// `mcp`: Model Context Protocol servers and clients for revision 2026-07-28, over Streamable HTTP
+/// and stdio.
 Package {
     name: "mcp"
     version: "0.1.0"

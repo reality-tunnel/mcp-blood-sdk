@@ -1,4 +1,4 @@
-/// The `events/*` methods, and the loop that moves events from the log to subscribers.
+/// The `events/*` methods.
 namespace mcp
 
 priv fn unsupported_mode(mode: str) -> RpcError {

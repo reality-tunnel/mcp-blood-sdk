@@ -98,6 +98,15 @@ priv fn is_surplus(shop: Shop) -> bool {
 /// Busy clients answer within this, and are spared two thread switches per request.
 priv const LINGER_NS: u64 = 2_000_000
 
+/// Lets go of a worker that has signed off.
+priv fn dismiss(mut workers: Vec<Worker>, id: u64) needs { std.tasks.Tasks } {
+    for i in 0..workers.len_linear() {
+        if workers[i].id != id { continue }
+        if move (try workers.swap_remove(i)).ok() is .Some(w) { join_worker(move w) }
+        return
+    }
+}
+
 priv fn sign_off(shop: Shop, id: u64) {
     let _ = shop.workers.fetch_sub(1, .AcqRel)
     let _ = shop.left.send(id)

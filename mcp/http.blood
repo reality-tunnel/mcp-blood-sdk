@@ -141,6 +141,23 @@ pub fn Server.run(move s: Server, move stop: Stop)
     provide { Interrupt.Never } { serve_until(move s, move stop)? }
 }
 
+/// Takes in everybody who is waiting to connect. False if there was nobody.
+priv fn accept_all(shop: Shop, listener: std.os.Fd, config: Config) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let any = false
+    while (try std.sys.Net.accept_nonblocking(listener)).ok() is .Some(fd) {
+        any = true
+        if shop.open.fetch_add(1, .AcqRel) >= config.max_connections {
+            let _ = shop.open.fetch_sub(1, .AcqRel)
+            let _ = try std.sys.Net.send(fd, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n")
+            std.sys.Net.close_quiet(move fd)
+        } else {
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            offer(shop, new_conn(move fd, std.sys.Clock.now()))
+        }
+    }
+    any
+}
+
 priv fn serve_until(move s: Server, move stop: Stop)
     needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Interrupt }
     fails { std.sys.IoError }
@@ -173,27 +190,9 @@ priv fn serve_until(move s: Server, move stop: Stop)
             // While requests queue it looks more often, to see how fast the queue moves.
             let n = std.sys.Poll.wait(mut poll, mut ready, .Some(if staff.queued { MS } else { SLICE_NS })) ?? 0
             let calls = ready.any({ e => e.token.raw == 0 })
-            let accepted = false
-            while (try std.sys.Net.accept_nonblocking(listener)).ok() is .Some(fd) {
-                accepted = true
-                if shop.open.fetch_add(1, .AcqRel) >= config.max_connections {
-                    let _ = shop.open.fetch_sub(1, .AcqRel)
-                    let _ = try std.sys.Net.send(fd, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n")
-                    std.sys.Net.close_quiet(move fd)
-                } else {
-                    let _ = try std.sys.Net.set_nonblocking(fd, true)
-                    offer(shop, new_conn(move fd, std.sys.Clock.now()))
-                }
-            }
+            let accepted = accept_all(shop, listener, config)
             shop.rung.store(false, .Release)
-            while shop.left.try_recv() is .Ok(id) {
-                for i in 0..workers.len_linear() {
-                    if workers[i].id == id {
-                        if move (try workers.swap_remove(i)).ok() is .Some(w) { join_worker(move w) }
-                        break
-                    }
-                }
-            }
+            while shop.left.try_recv() is .Ok(id) { dismiss(mut workers, id) }
             for _i in 0..workers_wanted(mut staff, shop, most, std.sys.Clock.now()) {
                 let _ = shop.workers.fetch_add(1, .AcqRel)
                 let id = next_id

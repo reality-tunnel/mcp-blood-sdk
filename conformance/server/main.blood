@@ -33,13 +33,12 @@ fn tool(name: str, description: str) -> mcp.Tool {
 }
 
 /// Asks for one line of text.
-fn form(key: str, message: str, field: str) -> mcp.InputRequest { ask_for(key, message, "\"$field\":{\"type\":\"string\"}", field) }
+fn form(key: str, message: str, field: str) -> mcp.InputRequest { ask_for(key, message, "{\"type\":\"object\",\"properties\":{\"$field\":{\"type\":\"string\"}},\"required\":[\"$field\"]}") }
 
-fn yes_or_no(key: str, message: str, field: str) -> mcp.InputRequest { ask_for(key, message, "\"$field\":{\"type\":\"boolean\"}", field) }
+fn yes_or_no(key: str, message: str, field: str) -> mcp.InputRequest { ask_for(key, message, "{\"type\":\"object\",\"properties\":{\"$field\":{\"type\":\"boolean\"}},\"required\":[\"$field\"]}") }
 
-fn ask_for(key: str, message: str, property: str, field: str) -> mcp.InputRequest {
-    let schema = "{\"type\":\"object\",\"properties\":{$property},\"required\":[\"$field\"]}"
-    mcp.InputRequest { key: key.clone(), kind: .Form { message: message.clone(), schema } }
+fn ask_for(key: str, message: str, schema: str) -> mcp.InputRequest {
+    mcp.InputRequest { key: key.clone(), kind: .Form { message: message.clone(), schema: schema.clone() } }
 }
 
 fn sampling(key: str, text: str, max_tokens: u64) -> mcp.InputRequest {

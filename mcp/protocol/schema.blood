@@ -143,92 +143,91 @@ priv fn check_combinators(root: std.json.Value, schema: std.json.Value, value: s
     true
 }
 
+/// Applies a subschema to a member of the value, which has nothing to do with what its owner looked at.
+priv fn fits(root: std.json.Value, schema: std.json.Value, value: std.json.Value, at: str, depth: u64, mut w: Walk) -> bool fails { SchemaError } {
+    let own = Seen { names: Set.new(), items: Set.new() }
+    check_schema(root, schema, value, at, depth + 1, mut w, mut own)?
+}
+
+/// The first of `names` that `value` does not have.
+priv fn first_missing(value: std.json.Value, names: std.json.Value) -> Option<str> {
+    for i in 0..names.len() {
+        if names.at_view(i) is .Some(n) {
+            let name = n.as_str() ?? ""
+            if value.get_view(name) is .None { return .Some(name) }
+        }
+    }
+    .None
+}
+
+/// Whether `n` is within the limits that the keywords `least` and `most` set.
+priv fn check_count(schema: std.json.Value, least: str, most: str, n: u64, what: str, at: str, mut w: Walk) -> bool {
+    if count_of(schema, least) is .Some(m) { if n < m { return miss(mut w, at, "must have at least $m $what") } }
+    if count_of(schema, most) is .Some(m) { if n > m { return miss(mut w, at, "must have at most $m $what") } }
+    true
+}
+
 priv fn check_object(root: std.json.Value, schema: std.json.Value, value: std.json.Value, at: str, depth: u64, mut w: Walk, mut seen: Seen) -> bool
     fails { SchemaError }
 {
-    let .Object { keys, values } = value else { return true }
-    if schema.get_view("required") is .Some(required) {
-        for i in 0..required.len() {
-            if required.at_view(i) is .Some(r) {
-                let name = r.as_str() ?? ""
-                if value.get_view(name) is .None { return miss(mut w, at, "missing required property \"$name\"") }
-            }
-        }
+    let .Object { keys, .. } = value else { return true }
+    if schema.get_view("required") is .Some(names) {
+        if first_missing(value, names) is .Some(name) { return miss(mut w, at, "missing required property \"$name\"") }
     }
-    if count_of(schema, "minProperties") is .Some(m) {
-        if value.len() < m { return miss(mut w, at, "must have at least $m properties") }
-    }
-    if count_of(schema, "maxProperties") is .Some(m) {
-        if value.len() > m { return miss(mut w, at, "must have at most $m properties") }
-    }
+    if !check_count(schema, "minProperties", "maxProperties", keys.len(), "properties", at, mut w) { return false }
     if schema.get_view("dependentRequired") is .Some(deps) {
         for i in 0..keys.len() {
-            if deps.get_view(keys[i]) is .Some(needs_list) {
-                for j in 0..needs_list.len() {
-                    if needs_list.at_view(j) is .Some(r) {
-                        let name = r.as_str() ?? ""
-                        if value.get_view(name) is .None {
-                            return miss(mut w, at, "\"${keys[i]}\" also requires \"$name\"")
-                        }
-                    }
-                }
-            }
+            let .Some(names) = deps.get_view(keys[i]) else { continue }
+            if first_missing(value, names) is .Some(name) { return miss(mut w, at, "\"${keys[i]}\" also requires \"$name\"") }
         }
     }
     if schema.get_view("dependentSchemas") is .Some(deps) {
         for i in 0..keys.len() {
-            if deps.get_view(keys[i]) is .Some(s) {
-                if !apply(root, s, value, at, depth, mut w, mut seen)? { return false }
-            }
+            let .Some(s) = deps.get_view(keys[i]) else { continue }
+            if !apply(root, s, value, at, depth, mut w, mut seen)? { return false }
         }
     }
     w.steps += keys.len()
     if w.steps > MAX_SCHEMA_STEPS { fail SchemaError { reason: "the value has too many properties" } }
+    check_properties(root, schema, value, at, depth, mut w, mut seen)?
+}
+
+/// The keywords that judge each property by its name.
+priv fn check_properties(root: std.json.Value, schema: std.json.Value, value: std.json.Value, at: str, depth: u64, mut w: Walk, mut seen: Seen) -> bool
+    fails { SchemaError }
+{
+    let .Object { keys, values } = value else { return true }
     for i in 0..keys.len() {
-        let key = keys[i].clone()
-        let here = "$at/$key"
+        let here = "$at/${keys[i]}"
         let covered = false
         if schema.get_view("propertyNames") is .Some(s) {
-            let ignored = Seen { names: Set.new(), items: Set.new() }
-            let name = std.json.Value.Str(key.clone())
-            if !check_schema(root, s, name, here, depth + 1, mut w, mut ignored)? { return false }
+            if !fits(root, s, std.json.Value.Str(keys[i].clone()), here, depth, mut w)? { return false }
         }
-        if schema.get_view("properties") is .Some(props) {
-            if props.get_view(key) is .Some(s) {
+        if schema.get_view("properties") is .Some(all) {
+            if all.get_view(keys[i]) is .Some(s) {
                 covered = true
-                let ignored = Seen { names: Set.new(), items: Set.new() }
-                if !check_schema(root, s, values[i], here, depth + 1, mut w, mut ignored)? { return false }
+                if !fits(root, s, values[i], here, depth, mut w)? { return false }
             }
         }
-        if schema.get_view("patternProperties") is .Some(props) {
-            if props is .Object { keys: patterns, values: subs } {
-                for j in 0..patterns.len() {
-                    if matches_pattern(patterns[j], key)? {
-                        covered = true
-                        let ignored = Seen { names: Set.new(), items: Set.new() }
-                        if !check_schema(root, subs[j], values[i], here, depth + 1, mut w, mut ignored)? { return false }
-                    }
-                }
-            }
-        }
-        if !covered {
-            if schema.get_view("additionalProperties") is .Some(s) {
+        if schema.get_view("patternProperties") is .Some(.Object { keys: patterns, values: schemas }) {
+            for j in 0..patterns.len() {
+                if !matches_pattern(patterns[j], keys[i])? { continue }
                 covered = true
-                if s.as_bool() == .Some(false) { return miss(mut w, here, "unknown property") }
-                let ignored = Seen { names: Set.new(), items: Set.new() }
-                if !check_schema(root, s, values[i], here, depth + 1, mut w, mut ignored)? { return false }
+                if !fits(root, schemas[j], values[i], here, depth, mut w)? { return false }
             }
+        }
+        if !covered && schema.get_view("additionalProperties") is .Some(s) {
+            covered = true
+            if s.as_bool() == .Some(false) { return miss(mut w, here, "unknown property") }
+            if !fits(root, s, values[i], here, depth, mut w)? { return false }
         }
         if covered { let _ = seen.names.insert(i) }
     }
-    if schema.get_view("unevaluatedProperties") is .Some(s) {
-        for i in 0..keys.len() {
-            if !seen.names.contains(i) {
-                let ignored = Seen { names: Set.new(), items: Set.new() }
-                if !check_schema(root, s, values[i], "$at/${keys[i]}", depth + 1, mut w, mut ignored)? { return false }
-                let _ = seen.names.insert(i)
-            }
-        }
+    let .Some(rest) = schema.get_view("unevaluatedProperties") else { return true }
+    for i in 0..keys.len() {
+        if seen.names.contains(i) { continue }
+        if !fits(root, rest, values[i], "$at/${keys[i]}", depth, mut w)? { return false }
+        let _ = seen.names.insert(i)
     }
     true
 }
@@ -237,66 +236,55 @@ priv fn check_array(root: std.json.Value, schema: std.json.Value, value: std.jso
     fails { SchemaError }
 {
     let .List { items } = value else { return true }
-    if count_of(schema, "minItems") is .Some(m) {
-        if items.len() < m { return miss(mut w, at, "must have at least $m items") }
-    }
-    if count_of(schema, "maxItems") is .Some(m) {
-        if items.len() > m { return miss(mut w, at, "must have at most $m items") }
-    }
+    if !check_count(schema, "minItems", "maxItems", items.len(), "items", at, mut w) { return false }
     if schema.get_view("uniqueItems") is .Some(u) {
-        if u.as_bool() == .Some(true) {
-            for i in 0..items.len() {
-                for j in 0..i {
-                    w.steps += 1
-                    if w.steps > MAX_SCHEMA_STEPS { fail SchemaError { reason: "the schema is too costly to apply" } }
-                    if same_json(items[i], items[j]) { return miss(mut w, at, "items $j and $i are equal") }
-                }
-            }
+        if u.as_bool() == .Some(true) && !check_unique(value, at, mut w)? { return false }
+    }
+    // Each item is for the schema at its place in `prefixItems`, or else for `items`.
+    for i in 0..items.len() {
+        let judge: Option<view std.json.Value> = if schema.get_view("prefixItems") is .Some(p) { p.at_view(i) } else { .None }
+        if judge is .None { judge = schema.get_view("items") }
+        let .Some(s) = judge else { continue }
+        if !fits(root, s, items[i], "$at/$i", depth, mut w)? { return false }
+        let _ = seen.items.insert(i)
+    }
+    if !check_contains(root, schema, value, at, depth, mut w, mut seen)? { return false }
+    let .Some(rest) = schema.get_view("unevaluatedItems") else { return true }
+    for i in 0..items.len() {
+        if seen.items.contains(i) { continue }
+        if !fits(root, rest, items[i], "$at/$i", depth, mut w)? { return false }
+        let _ = seen.items.insert(i)
+    }
+    true
+}
+
+priv fn check_unique(value: std.json.Value, at: str, mut w: Walk) -> bool fails { SchemaError } {
+    let .List { items } = value else { return true }
+    for i in 0..items.len() {
+        for j in 0..i {
+            w.steps += 1
+            if w.steps > MAX_SCHEMA_STEPS { fail SchemaError { reason: "the schema is too costly to apply" } }
+            if same_json(items[i], items[j]) { return miss(mut w, at, "items $j and $i are equal") }
         }
     }
-    let prefix: u64 = 0
-    if schema.get_view("prefixItems") is .Some(p) {
-        prefix = p.len()
-        for i in 0..items.len() {
-            if p.at_view(i) is .Some(s) {
-                let ignored = Seen { names: Set.new(), items: Set.new() }
-                if !check_schema(root, s, items[i], "$at/$i", depth + 1, mut w, mut ignored)? { return false }
-                let _ = seen.items.insert(i)
-            }
+    true
+}
+
+priv fn check_contains(root: std.json.Value, schema: std.json.Value, value: std.json.Value, at: str, depth: u64, mut w: Walk, mut seen: Seen) -> bool
+    fails { SchemaError }
+{
+    let .Some(s) = schema.get_view("contains") else { return true }
+    let .List { items } = value else { return true }
+    let hits: u64 = 0
+    for i in 0..items.len() {
+        let ignored = Seen { names: Set.new(), items: Set.new() }
+        if probe(root, s, items[i], "$at/$i", depth, mut w, mut ignored)? {
+            hits += 1
+            let _ = seen.items.insert(i)
         }
     }
-    if schema.get_view("items") is .Some(s) {
-        for i in 0..items.len() {
-            if i >= prefix {
-                let ignored = Seen { names: Set.new(), items: Set.new() }
-                if !check_schema(root, s, items[i], "$at/$i", depth + 1, mut w, mut ignored)? { return false }
-                let _ = seen.items.insert(i)
-            }
-        }
-    }
-    if schema.get_view("contains") is .Some(s) {
-        let hits: u64 = 0
-        for i in 0..items.len() {
-            let ignored = Seen { names: Set.new(), items: Set.new() }
-            if probe(root, s, items[i], "$at/$i", depth, mut w, mut ignored)? {
-                hits += 1
-                let _ = seen.items.insert(i)
-            }
-        }
-        let least = count_of(schema, "minContains") ?? 1
-        if hits < least { return miss(mut w, at, "must contain at least $least matching items") }
-        if count_of(schema, "maxContains") is .Some(m) {
-            if hits > m { return miss(mut w, at, "must contain at most $m matching items") }
-        }
-    }
-    if schema.get_view("unevaluatedItems") is .Some(s) {
-        for i in 0..items.len() {
-            if !seen.items.contains(i) {
-                let ignored = Seen { names: Set.new(), items: Set.new() }
-                if !check_schema(root, s, items[i], "$at/$i", depth + 1, mut w, mut ignored)? { return false }
-                let _ = seen.items.insert(i)
-            }
-        }
-    }
+    let least = count_of(schema, "minContains") ?? 1
+    if hits < least { return miss(mut w, at, "must contain at least $least matching items") }
+    if count_of(schema, "maxContains") is .Some(m) { if hits > m { return miss(mut w, at, "must contain at most $m matching items") } }
     true
 }

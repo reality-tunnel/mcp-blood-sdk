@@ -1,0 +1,93 @@
+namespace mcp
+
+/// Runs the next queued task, if there is one.
+priv fn run_next() -> bool needs { Handler, Hub, TaskStore, Waits } {
+    if move TaskStore.next(0) is .Some(run) {
+        let parking = Parking.new()
+        run_task(run, Options {}, parking)
+        Parking.close(move parking)
+        TaskRun.close(move run)
+        return true
+    }
+    false
+}
+
+test "a task asks twice under different keys, then finishes" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        let made = ask_feeds("tools/call", r#""name":"twice""#, "a")[0].clone()
+        assert member(made, "resultType") == "task" && member(made, "status") == "working"
+        let id = member(made, "taskId")
+        assert id.len() == 32
+        let named = "\"taskId\":\"$id\""
+        assert run_next()
+        let first = ask_feeds("tasks/get", named, "a")[0].clone()
+        assert member(first, "status") == "input_required" && member(first, "inputRequests").starts_with("{\"q\":")
+        // Unknown keys are ignored, and strangers see nothing.
+        let _ = ask_feeds("tasks/update", "$named,\"inputResponses\":{\"zzz\":{}}", "a")
+        assert !run_next()
+        assert ask_feeds("tasks/update", "$named,\"inputResponses\":{\"q\":{}}", "b")[0].contains("-32602")
+        assert ask_feeds("tasks/get", named)[0].contains("-32602") && ask_feeds("tasks/cancel", named, "b")[0].contains("-32602")
+        assert member(ask_feeds("tasks/update", "$named,\"inputResponses\":{\"q\":{\"n\":1}}", "a")[0], "resultType") == "complete"
+        assert run_next()
+        assert member(ask_feeds("tasks/get", named, "a")[0], "inputRequests").starts_with("{\"q-2\":")
+        let _ = ask_feeds("tasks/update", "$named,\"inputResponses\":{\"q-2\":{\"n\":2}}", "a")
+        assert run_next()
+        let done = ask_feeds("tasks/get", named, "a")[0].clone()
+        assert member(done, "status") == "completed" && done.contains(r#"{\"n\":2}"#)
+        assert ask_feeds("tasks/cancel", named, "a")[0].contains("complete")
+        assert member(ask_feeds("tasks/get", named, "a")[0], "status") == "completed"
+        std.sys.Clock.Test.advance(std.time.seconds(3_599))
+        assert member(ask_feeds("tasks/get", named, "a")[0], "status") == "completed"
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert ask_feeds("tasks/get", named, "a")[0].contains("-32602")
+    }
+}
+
+test "a listener hears nothing older than it already has" {
+    provide { Hub.Memory } {
+        let out: std.sync.Channel<Frame> = std.sync.Channel.new<Frame>(16)
+        let _ = Hub.subscribe("1", Filter { tasks: ["t"] }, out.sink())
+        for n in [2u64, 1, 2, 3, 0] { Hub.publish(.TaskChanged { id: "t", task: "{\"n\":$n}", revision: n }) }
+        let heard: str = ""
+        while out.try_recv().ok() is .Some(f) { if f is .Notify(text) { heard.push(text) } }
+        assert heard.contains("\"n\":2") && heard.contains("\"n\":3") && heard.contains("\"n\":0") && !heard.contains("\"n\":1")
+        Hub.close_all()
+        std.sync.Channel.release(move out)
+    }
+}
+
+priv fn task_of(who: str) -> NewTask {
+    NewTask { call: Call { id: "1", method: "tools/call", params: .Null, principal: who.clone() }, inputs: .Null, state: .None, ttl: std.time.seconds(1), poll: std.time.millis(1), most: 2 }
+}
+
+test "one caller cannot take all the room for tasks" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, TaskStore.Memory } {
+        assert TaskStore.create(task_of("a")) is .Some(_) && TaskStore.create(task_of("a")) is .Some(_)
+        assert TaskStore.create(task_of("a")) is .None && TaskStore.create(task_of("b")) is .Some(_)
+        for _i in 0..3 { assert TaskStore.create(task_of("")) is .Some(_) }
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert TaskStore.create(task_of("a")) is .Some(_)
+    }
+}
+
+test "a cancelled task stays cancelled" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        let id = member(ask_feeds("tools/call", r#""name":"twice""#)[0], "taskId")
+        let .Some(run) = TaskStore.next(0) else { fail std.NotFound {} }
+        let _ = ask_feeds("tasks/cancel", "\"taskId\":\"$id\"")
+        assert std.sync.Shared.with(run.gone, { g => g.load(.Acquire) })
+        assert TaskStore.finish(run.id, .Done("{}")) is .None
+        TaskRun.close(move run)
+        assert member(ask_feeds("tasks/get", "\"taskId\":\"$id\"")[0], "status") == "cancelled"
+    }
+}
+
+test "a task may be kept for longer than the clock can count" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, TaskStore.Memory } {
+        let task = task_of("a")
+        task.ttl = std.time.Duration { ns: std.i64.MAX }
+        let .Some(v) = TaskStore.create(task) else { fail std.NotFound {} }
+        std.sys.Clock.Test.advance(std.time.seconds(1_000_000))
+        assert TaskStore.get(v.id, "a") is .Some(_)
+    }
+}

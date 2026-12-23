@@ -38,7 +38,7 @@ priv struct Nest {
     scratch: std.bytes.Bytes,
 }
 
-/// The keeper. See the top of `serve_until`.
+/// Holds connections until they have something to read, and helps answers along that take a while.
 priv fn keep(shop: Shop, config: Config, hatch: std.sync.Channel<std.sys.Waker>)
     needs { mcp.Hub, mcp.Events, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
