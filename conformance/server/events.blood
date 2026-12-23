@@ -145,12 +145,15 @@ fn all_events() -> Vec<mcp.EventType> needs { Fixture } {
 
 /// Emits every type, over and over, but slower than the heartbeat the suite asks for.
 fn make_events(over: std.sync.Atomic<bool>, every_ms: u64) needs { mcp.Events, Fixture, std.sys.Clock } {
+    let since = std.time.Timer.start()
     let n: u64 = 0
     while !over.load(.Acquire) {
         std.time.sleep(std.time.millis(every_ms.to_i64()))
-        n += 1
-        for t in all_events() {
-            mcp.Events.emit(mcp.Event { name: t.name.clone(), data: "{\"count\":$n}", id: "tick-$n" })
+        // As many as are due by the clock, because a short sleep can take much longer than it should.
+        let due = since.elapsed_ms() / std.num.max(every_ms, 1)
+        while n < due {
+            n += 1
+            for t in all_events() { mcp.Events.emit(mcp.Event { name: t.name.clone(), data: "{\"count\":$n}", id: "tick-$n" }) }
         }
     }
 }

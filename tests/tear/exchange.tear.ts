@@ -49,7 +49,7 @@ const server = host<App, Act, string, Snap>({
     }
     if (a.op === "drain") {
       const c = app.conns[a.conn];
-      if (c) await until(() => c.got.length >= c.asked.length || c.closed, 1000);
+      if (c) await until(() => c.got.length >= c.asked.length || c.closed, 10_000);
       await pause(3);
       return "";
     }

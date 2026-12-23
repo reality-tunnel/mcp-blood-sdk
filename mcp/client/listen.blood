@@ -82,13 +82,13 @@ priv fn backoff_ms(failed: u64) -> u64 needs { std.sys.Random } {
 
 /// Sleeps in short steps, so that cancelling the task ends it.
 priv fn nap(ms: u64) needs { std.sys.Clock } fails { Failure } {
-    let left = ms
+    // By the clock, because short sleeps can take much longer than they should, and that adds up.
+    let since = std.time.Timer.start()
     loop {
         if std.tasks.scope_cancelled() { fail .Network("cancelled") }
-        if left == 0 { return }
-        let step = std.num.min(left, 200)
-        std.time.sleep(std.time.millis(step.to_i64()))
-        left -= step
+        let gone = since.elapsed_ms()
+        if gone >= ms { return }
+        std.time.sleep(std.time.millis(std.num.min(ms - gone, 200).to_i64()))
     }
 }
 
