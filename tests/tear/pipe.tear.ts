@@ -33,7 +33,7 @@ type Act =
 
 interface Life { socket: Socket; pid: number; gone: boolean; requests: Map<string, number> }
 interface Call {
-  tag: string; line: number; big: boolean; began: number; heard: number; ended?: number; how?: string; again?: boolean;
+  tag: string; line: number; big: boolean; began: number; heard: number; before?: number; ended?: number; how?: string; again?: boolean;
   answered?: number; cancelled?: number;
   /// For a subscription: when the server agreed to it, the changes it then sent for sure and perhaps, and what the client made of them.
   feed: boolean; early?: boolean; agreed?: number; sure: number; perhaps: number; changes: string[];
@@ -164,7 +164,7 @@ const client = host<App, Act, string, Snap>({
       if (id === undefined || life(app).gone) return "";
       if (a.op === "progress") {
         say(app, JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: id, progress: 1 } }) + "\n");
-        if (c.ended === undefined) c.heard = now;
+        if (c.ended === undefined) { c.before = c.heard; c.heard = now; }
         await pause(10);
         return "";
       }
@@ -296,7 +296,8 @@ export default test<Act, State, { client: typeof client }>({
         assert(!s.cancels[c.tag], "answered-is-not-cancelled", `${c.tag} was answered and then cancelled`);
         w.collect("answered");
       } else if (c.how.includes("was cancelled")) { assert(c.cancelled !== undefined, "fitting-failure", `${c.tag}: ${c.how}`); w.collect("cancelled"); }
-      else if (c.how.includes("said nothing")) { assert(took > QUIET - 60, "fitting-failure", `${c.tag} after ${Math.round(took)} ms: ${c.how}`); w.collect("timed-out"); }
+      // The last message may still have been on its way when the client gave up.
+      else if (c.how.includes("said nothing")) { assert(took > QUIET - 60 || (took < SOON && c.before !== undefined && c.ended! - c.before > QUIET - 60), "fitting-failure", `${c.tag} after ${Math.round(took)} ms: ${c.how}`); w.collect("timed-out"); }
       else if (c.how.includes("exit code 3") || c.how.includes("closed its")) { assert(c.lost, "fitting-failure", `${c.tag}: ${c.how}`); w.collect("server-ended"); }
       else if (c.how.includes("other than JSON-RPC")) { assert(c.rubbish, "fitting-failure", `${c.tag}: ${c.how}`); w.collect("rubbish"); }
       else if (c.how.includes("was restarted")) { assert(c.restarted, "fitting-failure", `${c.tag}: ${c.how}`); w.collect("restarted"); }
