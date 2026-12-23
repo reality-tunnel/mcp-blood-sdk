@@ -54,13 +54,7 @@ The [guide](docs/guide.md) covers every feature. [`examples/hello`](examples/hel
 
 ## Install
 
-You need Blood 0.0.19. Run this in your project:
-
-```sh
-blood pkg add github:reality-tunnel/mcp-blood-sdk@v0.1.0 --path mcp
-```
-
-Then give the package and its dependencies the permissions they use, in `package.blood`:
+You need Blood 0.0.19. Add the package to `package.blood`, with the permissions it and its dependencies use:
 
 ```blood
 Package {
