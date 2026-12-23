@@ -8,7 +8,11 @@ test: build suites
 [parallel]
 suites: lint security stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-client-streams e2e-client-auth tear-server tear-tasks tear-webhooks tear-client hostile properties conformance conformance-client events
 
-unit:
+# What `package.lock` pins. Quick once it is there
+packages:
+    blood pkg fetch
+
+unit: packages
     blood check
     blood test
 
@@ -17,7 +21,7 @@ lint: unit
     blood lint
     shellcheck scripts/*.sh
 
-build:
+build: packages
     mkdir -p build
     blood build conformance.server.main -o {{server}}
     blood build conformance.client.main -o {{client}}

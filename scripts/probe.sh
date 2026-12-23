@@ -13,4 +13,5 @@ cp tests/probe/*.blood "$tree/tests/probe/"
 cp package.lock "$tree/"
 sed 's|members: .*|members: ["mcp", "tests/probe"]|' workspace.blood > "$tree/workspace.blood"
 cd "$tree"
+blood pkg fetch
 blood build probe.main -o "$out"
