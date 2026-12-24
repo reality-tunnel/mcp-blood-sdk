@@ -57,7 +57,8 @@ pub enum Started {
 
 @derive(Copy)
 pub struct Waiting {
-    /// When to give up, if ever. The task goes on.
+    /// Bounds pauses and status retries. A final poll or an in-flight request
+    /// can still return a result after this time. The task goes on if we give up.
     pub most: Option<std.time.Duration> = .None,
     /// Lets the server report changes of a slow task, instead of asking for them again and again.
     pub listen: bool = true,
@@ -242,7 +243,7 @@ priv fn wait_from(c: Client, id: str, how: Waiting, first_ms: u64) -> mcp.ToolRe
         let t: Task = if std.mem.replace(mut news, .None) is .Some(n) { n } else {
             nap(if limit == 0 { pause } else { std.num.min(pause, limit) })?
             looks += 1
-            look(c, id)?
+            look(c, id, since, limit)?
         }
         if take_in(c, mut w, t)? is .Some(r) { return r }
         let gone = since.elapsed_ms()
@@ -263,14 +264,24 @@ priv fn wait_from(c: Client, id: str, how: Waiting, first_ms: u64) -> mcp.ToolRe
 }
 
 /// `get_task`, not giving up on the first broken connection.
-priv fn look(c: Client, id: str) -> Task
+priv fn look(c: Client, id: str, since: std.time.Timer, limit: u64) -> Task
     needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
     fails { Failure }
 {
     for n in 1..MAX_SENDS {
         match (try c.get_task(id)) {
             .Ok(t) => return t.clone(),
-            .Err(.Network(_)) => nap(backoff_ms(n))?,
+            .Err(.Network(_)) => {
+                // A final poll can still finish the wait. A broken connection
+                // must not start a fresh retry window after that poll.
+                let delay = backoff_ms(n)
+                if limit == 0 { nap(delay)? } else {
+                    nap(std.num.min(delay, limit.saturating_sub(since.elapsed_ms())))?
+                    if since.elapsed_ms() >= limit {
+                        fail .NoResult { task: id.clone(), why: .StillRunning }
+                    }
+                }
+            }
             .Err(e) => fail e,
         }
     }

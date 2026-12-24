@@ -546,6 +546,13 @@ def test_task_fakes():
     check("an unknown status is an error, and the task is cancelled", r.code == 1 and "status" in r.err and s.count("tasks/cancel") == 1, r)
     r, _ = go(tasks_that(lambda n: -32602 if n > 1 else task("working")), how="wait")
     check("a task can vanish", r.has("no result, same task true: the server does not have the task, or no longer"), r)
+    # Lose only the first status reply. A retry would see a completed task,
+    # but the shortest retry delay is longer than this caller's whole wait.
+    r, s = go(tasks_that(lambda n: None if n == 1 else DONE), how="wait", deaf=True, most=20)
+    check("a status retry stops at the wait limit", r.code == 0 and r.has("no result, same task true: the task is still running")
+          and s.count("tasks/get") == 1 and not s.count("tasks/cancel"), (r, s.count("tasks/get")))
+    r, s = go(tasks_that(lambda n: None if n == 1 else DONE), how="wait", deaf=True, most=5000)
+    check("a retry can finish within the wait limit", r.has("result fine") and s.count("tasks/get") == 2, r)
     r, _ = go(tasks_that(lambda n: None if n in (1, 2) else DONE))
     check("a broken connection is not the end of a task", r.has("result fine"), r)
     r, s = go(tasks_that(lambda n: None))

@@ -753,7 +753,8 @@ match c.start_tool("count_words", args)? {
 }
 ```
 
-- `wait_task` asks as often as the server suggests, but between twice a second and once a minute. For slow tasks it listens for changes instead, if the server can do that. `Waiting { most: .Some(std.time.seconds(5)) }` limits the wait.
+- `wait_task` asks as often as the server suggests, but between twice a second and once a minute. For slow tasks it listens for changes instead, if the server can do that.
+- `Waiting { most: .Some(std.time.seconds(5)) }` limits how long the client pauses between polls and retries a lost status reply. At the end of the wait it can still make a final poll. An answer to that poll or to a request already in flight can arrive later and still count. The limit does not interrupt an application callback. If a retry would start after the limit, the client returns `.StillRunning` and leaves the task available under the same id.
 - A task that gives no result is `Failure.NoResult`, whose `why` is `.Cancelled`, `.Vanished` or `.StillRunning`. A request that failed inside the task is `Failure.Rpc`, as it would be without one.
 - If `wait_task` fails for any other reason, the task goes on. Wait for it again with the same id.
 - Some servers let anyone who knows a task's id use the task. Store ids like secrets.
