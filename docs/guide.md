@@ -19,7 +19,73 @@ The protocol has no sessions. Do not infer anything from earlier requests, even 
 
 ## Tools
 
-`tools` lists them and `call_tool` runs one. `input_schema` is JSON Schema text. The SDK checks arguments against it first and tells the model what is wrong, so `call_tool` only sees valid arguments.
+A service with `@derive(mcp.Tools)` is a set of tools. Each function is one: its doc comment is the description, its parameters are the arguments, and what it returns is the result. The schemas are made from the types while compiling.
+
+```blood
+/// How to order what was found
+@derive(mcp.Schema)
+enum Sort { Newest, BestMatch }
+
+@derive(mcp.Schema)
+struct Search {
+    /// What to look for
+    @mcp.Schema(min_len: 1)
+    words: str,
+    limit: u32 = 20,
+    sort: Option<Sort>,
+}
+
+@derive(mcp.Schema)
+struct Found { titles: Vec<str>, more: bool }
+
+@derive(mcp.Tools)
+shareable service Library {
+    /// Searches the library
+    @mcp.tool(read_only: true)
+    fn search(query: Search) -> Found fails { mcp.ToolError };
+
+    /// Lends a book
+    @mcp.params(days: "For how long. A week if left out")
+    fn lend(cx: mcp.Context, title: str, days: Option<u8>) -> str;
+}
+
+layer Shelves: Library { ... }
+```
+
+A server that has only tools is then complete: `provide { Shelves, Library.Server(mcp.Implementation { name: "library", version: "1.0.0" }) }`. For one with resources, prompts or anything else, write a `Handler` without `tools` and `call_tool`, and put the tools beside it: `provide { Books, Shelves, Library.Added }`. One layer can be both, `layer Books: mcp.Handler, Library`, and then they share its state. `Added` also turns on the capabilities that the tools need. A function whose body is in the service needs none in the layer, as in [`examples/hello`](../examples/hello/main.blood).
+
+What a function returns decides what the client gets:
+
+| Return | The client gets |
+|---|---|
+| `str`, a number or a `bool` | Text |
+| A struct with `@derive(mcp.Schema)` | Structured content, with an output schema |
+| `mcp.Said<T>` of such a struct | The same, with your own text for the model instead of the JSON |
+| Nothing | "Done" |
+| `mcp.ToolResult` or `mcp.ToolReply` | What you put in, such as images or a question |
+
+`fail mcp.ToolError { text }` tells the model about something it could fix. `fail mcp.RpcError` is for a request that was wrong in itself, and the model does not see it.
+
+A parameter of type `mcp.Context` is not an argument. If the only other parameter is a struct, its fields are the arguments. That is the way to give them defaults, because a derive cannot see those of parameters. `@mcp.tool(..)` sets a `name`, a `title`, hints such as `read_only`, `task`, and the `page`.
+
+| Type | Schema |
+|---|---|
+| `str`, `bool`, `f64` | `string`, `boolean`, `number` |
+| `i64`, `i32`, `u64` to `u8` | `integer` with the limits of the type |
+| `type Percent = u64 where self <= 100` | The limits of its rule. A rule that is not a comparison with a number does not compile |
+| `Option<T>`, or a field with a default | Not required. The default is in the schema if it is a literal |
+| `Vec<T>` | `array` |
+| An enum without payloads | `enum` of its names in snake_case |
+| A struct | `object` that refuses other properties |
+| `std.json.Value` | Anything |
+
+On a field, `@mcp.Schema(..)` takes `name`, `title`, `min`, `max`, `min_len`, `max_len`, `pattern`, `format`, `unique` and `header`. Maps, enums with payloads and types that contain themselves do not compile. Take a `std.json.Value` for those.
+
+The same types work elsewhere: `mcp.form<T>(message)` asks the user for one and `cx.form<T>(key)` reads it, `mcp.schema_of<T>()` is the schema for an event type, `mcp.read<T>(value)` reads any other JSON, and `mcp.json_of(x)` writes an event's data.
+
+### Tools by hand
+
+If the tools are only known when the server runs, `Handler.tools` lists them and `Handler.call_tool` runs one. `input_schema` is JSON Schema text. The SDK checks arguments against it first and tells the model what is wrong, so `call_tool` only sees valid arguments. Mind that `1.0` is a valid integer in JSON Schema, and that `Value.as_i64` does not read it.
 
 | To say | Return |
 |---|---|
@@ -49,7 +115,7 @@ The validator covers JSON Schema 2020-12, the only dialect supported. A schema t
 
 ### Header parameters
 
-Mark a property with `"x-mcp-header": "Region"` and HTTP clients repeat it in the `Mcp-Param-Region` header, where a proxy can see it. The SDK refuses requests whose headers and body disagree.
+Mark a property with `"x-mcp-header": "Region"`, or a field with `@mcp.Schema(header: "Region")`, and HTTP clients repeat it in the `Mcp-Param-Region` header, where a proxy can see it. The SDK refuses requests whose headers and body disagree.
 
 ## Resources
 
@@ -68,15 +134,15 @@ Turn on `completions`. `complete` suggests values for a prompt argument or a tem
 A handler cannot wait for the user. It returns what it needs, and the client sends the whole request again with the answers. Look for the answer first, and ask if it is missing:
 
 ```blood
-let .Some(form) = cx.accepted("confirm") else {
+let .Some(form) = cx.form<Confirm>("confirm") else {
     return .NeedInput(mcp.InputRequired {
-        requests: [mcp.InputRequest { key: "confirm", kind: .Form { message: "Really?", schema: CONFIRM } }],
+        requests: [mcp.InputRequest { key: "confirm", kind: mcp.form<Confirm>("Really?") }],
         state: .Some("step-1"),
     })
 }
 ```
 
-- `cx.accepted(key)` is the submitted form, or nothing if the user declined. `cx.input(key)` is the whole answer, including a refusal, so use it when you must tell "no" from "not asked yet".
+- `Confirm` is a struct with `@derive(mcp.Schema)`, and `cx.form<Confirm>(key)` is what the user submitted, or nothing if they declined. By hand, write `.Form { message, schema }` and read `cx.accepted(key)`. `cx.input(key)` is the whole answer, including a refusal, so use it when you must tell "no" from "not asked yet".
 - `.Url` sends the user to a web page. `.Sampling` asks for a completion and `.Roots` for the client's folders. The protocol has deprecated the last two.
 - If the client never declared the capability a request needs, the SDK reports that instead of asking. Check with `cx.client_supports("sampling")` to offer an alternative.
 - The SDK refuses a form that does not fit its `schema`, and drops answers to questions you did not ask. It knows both from the request state, which clients must send back. One that leaves it out gets around the check, so read the answers with care where it matters.

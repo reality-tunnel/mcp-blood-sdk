@@ -14,41 +14,24 @@ It implements protocol revision `2026-07-28`: servers and [clients](docs/guide.m
 ```blood
 namespace hello
 
-const ADD: str = r#"{
-  "type": "object",
-  "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
-  "required": ["a", "b"]
-}"#
-
-layer Hello: mcp.Handler {
-    fn info() -> mcp.Implementation { mcp.Implementation { name: "hello", version: "1.0.0" } }
-
-    fn tools(_cx: mcp.Context) -> Vec<mcp.Tool> {
-        [mcp.Tool { name: "add", description: "Adds two integers", input_schema: ADD }]
-    }
-
-    fn call_tool(_cx: mcp.Context, name: str, args: std.json.Value) -> mcp.ToolReply fails { mcp.RpcError } {
-        if name != "add" { fail mcp.RpcError.invalid_params("Unknown tool: $name") }
-        // The arguments already match the schema.
-        let a = int_arg(args, "a")
-        let b = int_arg(args, "b")
-        let sum = std.i64.checked_add(a, b) catch { std.Overflow => return .Done(mcp.ToolResult.error("That sum is too large")) }
-        .Done(mcp.ToolResult.text("$sum"))
+@derive(mcp.Tools)
+shareable service Sums {
+    /// Adds two integers
+    fn add(a: i64, b: i64) -> i64 fails { mcp.ToolError } {
+        std.i64.checked_add(a, b) catch { std.Overflow => fail mcp.ToolError { text: "That sum is too large" } }
     }
 }
 
-fn int_arg(args: std.json.Value, name: str) -> i64 {
-    if args.get_view(name) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
-}
+layer Live: Sums {}
 
 pub fn main() fails { std.sys.IoError, std.os.Errno } {
-    provide { std.sys.Host, std.tasks.PoolTasks, mcp.Local, Hello } {
+    provide { std.sys.Host, std.tasks.PoolTasks, mcp.Local, Live, Sums.Server(mcp.Implementation { name: "hello", version: "1.0.0" }) } {
         mcp.stdio.serve(mcp.stdio.Config {})?
     }
 }
 ```
 
-To serve HTTP instead, provide `mcp.http.Auth.Open` as well and call `mcp.http.serve(mcp.http.Config { port: 3000 })`.
+The schemas come from the types, and the arguments arrive decoded. To serve HTTP instead, provide `mcp.http.Auth.Open` as well and call `mcp.http.serve(mcp.http.Config { port: 3000 })`.
 
 The [guide](docs/guide.md) covers every feature. [`examples/hello`](examples/hello/main.blood) is the server above, and [`examples/notes`](examples/notes/main.blood) uses most of the server side. [`examples/dice`](examples/dice/main.blood) has a page to roll its dice on, and [`examples/library`](examples/library/main.blood) serves skills. [`examples/tools`](examples/tools/main.blood) is a client.
 

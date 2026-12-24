@@ -44,6 +44,7 @@ Files that belong together form a folder, beside a file of the same name that ho
 |---|---|
 | `mcp/handler.blood`, `context.blood`, `options.blood` | What a server author sees |
 | `mcp/protocol/` | JSON-RPC, the types and their encoding, headers, JSON Schema |
+| `mcp/typed.blood`, `typed/` | `@derive(mcp.Tools)` and `@derive(mcp.Schema)`. The derivers run while compiling, and `typed/values.blood` is what their code calls |
 | `mcp/dispatch.blood`, `dispatch/` | Every method, and what is checked before it |
 | `mcp/tasks.blood`, `events.blood`, `waits.blood`, `hub.blood` | A service each. Except for the hub, its in-memory layer is in the folder |
 | `mcp/apps.blood` | Pages of tools: their types, and what of `_meta` they use |
@@ -61,6 +62,7 @@ What one process keeps is always a service: `TaskStore`, `EventLog`, `Events`, `
 - **Check and act together.** Counting under one lock and adding under another lets two callers through. So limits are checked where the entry is added.
 - **Text from the other side** goes through `mcp.client.printable` before it is shown.
 - **Public types.** Give one a private field that has to be released, such as a lock, and programs that copy or drop it no longer compile. Return what you own, and not a view into something: Blood infers what a view borrows from, so a change inside the function can break its callers.
+- **A new function of `Handler`** also goes into `typed/forward.blood`, or the layer `Added` would not pass it on. The compiler says so if you forget.
 - **A refresh token works once.** `Vault.take_turn` keeps programs that share a vault from using the same one.
 
 ## How it is tested
@@ -76,5 +78,6 @@ What one process keeps is always a service: `TaskStore`, `EventLog`, `Events`, `
 | `just memory` | Uses of memory after it was released, in the real programs, with Blood's `--asan` |
 | `tests/outside/` | Types that programs outside can no longer copy, drop or share |
 | `scripts/previous.sh` | Changes that break the example programs of the last release |
+| `scripts/refused.sh` | Mistakes with derived tools that compile, or that the compiler does not explain |
 
 A new model or script should be seen to fail first: plant the bug it is for in a copy.

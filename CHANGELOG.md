@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+New:
+
+- `@derive(mcp.Tools)` makes tools of a service, and `@derive(mcp.Schema)` makes a schema of a struct or an enum. Arguments arrive as the types you wrote. Handlers that write their schemas by hand work as before.
+
 ## 0.3.0 (2026-12-23)
 
 New:
