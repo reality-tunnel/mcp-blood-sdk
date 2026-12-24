@@ -82,7 +82,8 @@ def check(binary, mode):
         else:
             raise AssertionError("no refusal")
         assert held
-        if mode == "--budget":
+        # Told or not, the server knows its limit, and callers get their share of it and no more.
+        if mode != "--unbudgeted":
             assert len(held) <= LIMIT // 2, len(held)
         for c in held:
             c.close()
@@ -93,7 +94,7 @@ def check(binary, mode):
                 break
             time.sleep(.05)
         assert status == 405, "did not recover"
-        if mode == "--budget":
+        if mode != "--unbudgeted":
             check_fetches(port)
         server.terminate()
         assert server.wait(5) == 0
@@ -105,3 +106,4 @@ def check(binary, mode):
 if __name__ == "__main__":
     check(sys.argv[1], "--unbudgeted")
     check(sys.argv[1], "--budget")
+    check(sys.argv[1], "--measured")

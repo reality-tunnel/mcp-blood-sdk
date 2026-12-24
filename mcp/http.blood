@@ -20,7 +20,8 @@ pub struct Config {
     /// Beyond this many, new connections get `503`. The operating system's limit on open files
     /// applies too.
     pub max_connections: u64 = 10_000,
-    /// Soft open-file limit for this process. Zero means unknown. See Config.for_host.
+    /// Soft open-file limit for this process. With zero the server finds it out when it starts, by opening up
+    /// to 2,048 sockets: a higher limit than that counts as that. See Config.for_host, which reads it on Linux.
     pub file_limit: u64 = 0,
     /// Handlers that may run at once. Each needs a thread, and the rest wait in line. `0` uses as
     /// many as Blood allows a process: about 210, or more on machines with over 16 cores. A handler
@@ -286,6 +287,7 @@ priv fn serve_until(move s: Server, move stop: Stop)
     let bell = poll.waker(std.sys.Token { raw: 1 })?
     let ready: Vec<std.sys.PollEvent> = []
     let workers = worker_limit(config)
+    find_limit(mut config, workers)
     let fetches = fit(mut config, workers)
     let shop = new_shop(metadata_url(Auth.resource_metadata()), fetches)
     set_waker(shop.bell, move bell)

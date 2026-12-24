@@ -500,7 +500,9 @@ fn serve_as(first: str) -> u8
         } else {
             let port = std.num.parse_u64(first)?.to_u16()
             std.sys.Stdio.eprintln("listening on http://127.0.0.1:$port/mcp")
-            mcp.http.serve_on_host(mcp.http.Config { port, options })?
+            // A wrong limit on open files, for tests of what happens when the server runs out of them all the same.
+            let file_limit = std.num.parse_u64(std.os.env("MCP_FILE_LIMIT") ?? "") ?? 0
+            mcp.http.serve_on_host(mcp.http.Config { port, options, file_limit })?
         }
         0
     } catch {

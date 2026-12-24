@@ -131,7 +131,8 @@ layer NamedAuth: mcp.http.Auth {
 }
 
 /// `gate PORT --tokens ISSUER` takes the tokens of an authorization server on this machine, and
-/// `gate PORT --rate COUNT` lets each caller call that many tools in a second.
+/// `gate PORT --rate COUNT` lets each caller call that many tools in a second. `gate 0 --budget N` is told its
+/// limit on open files, `gate 0 --measured N` has to find it out, and `gate 0 --unbudgeted N` is told a wrong one.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, mcp.LocalWithWebhooks } {
         let args = std.os.args()
@@ -141,6 +142,9 @@ pub fn main() -> u8 {
         if how == "--budget" {
             config = mcp.http.Config.for_host(move config)
             if !(std.os.target() is .Linux) { config.file_limit = std.num.parse_u64(args[2]) ?? 0 }
+        } else if how == "--unbudgeted" {
+            // A program that believes in more descriptors than it has, so that the server runs out of them.
+            config.file_limit = 1_000_000
         } else if how == "--fallback" {
             config.allowed_origins = [args[2].clone()]
             config.max_body = 80_000
@@ -155,7 +159,7 @@ pub fn main() -> u8 {
         } else if how == "--fallback" {
             provide { Gate, NamedAuth, Extras } { try mcp.http.serve_with(config) }
         } else if port == 0 {
-            let fetch = if how == "--budget" {
+            let fetch = if how == "--budget" || how == "--measured" {
                 http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_total: 1024 }
             } else { mcp.FETCH_DEFAULTS }
             provide { Gate, NamedAuth, mcp.Waits.With(fetch) } { try {

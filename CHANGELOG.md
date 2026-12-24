@@ -13,8 +13,8 @@
 
 - `@derive(mcp.Tools)` turns a service into tools. `@derive(mcp.Schema)` generates schemas for structs and enums. Arguments arrive decoded. Test a handler directly with `Context.for_test` and `Context.close`.
 - The [stdio edition](docs/guide.md#without-the-network) needs Clock, Random, Scheduler and Stdio, with no dependency grants. `scripts/permissions.py` checks a server's permissions. The edition has its own manifest and release script.
-- [HTTP servers](docs/guide.md#http) can share a port with a fallback handler, report an assigned port before handling signals and budget open files across callers and outgoing fetches. Use `serve_on_host` to read the Linux file limit. Existing `serve` and `Server.run` keep their permission requirements.
-- The optional [durable package](docs/guide.md#durable-storage) recovers tasks, events and webhook subscriptions after a process restart. It needs a private directory and one writer. Data is plaintext and a power cut can still lose data.
+- [HTTP servers](docs/guide.md#http) can share a port with a fallback handler, report an assigned port before handling signals and budget open files across callers and outgoing fetches. Use `serve_on_host` to read the Linux file limit. A server that is not told its limit finds it out as it starts, up to 2,048 descriptors, so `serve` and `Server.run` with a default `max_connections` now refuse connections beyond their share of it. They keep their permission requirements.
+- The optional [durable package](docs/guide.md#durable-storage) recovers tasks, events and webhook subscriptions after a process restart. It needs a private directory and one writer. Data is plaintext and a power cut can still lose data. A commit that finds no file descriptor or disk space is tried again for five seconds before the server stops.
 - `ToolResult.both` pairs text with structured content. The client can [write complete JSON results](docs/guide.md#writing-results-as-json) for tools, resources and prompts. `Skill.file_uri` and `SkillBook.locate` map skill files to resource URIs and back.
 
 ### Reliability and performance

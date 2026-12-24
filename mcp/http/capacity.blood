@@ -24,6 +24,63 @@ priv fn open_files(limits: str) -> u64 {
     0
 }
 
+/// More descriptors than this are of no use to a server with this configuration: see `fit`.
+priv fn files_wanted(config: Config, workers: u64) -> u64 {
+    config.max_connections.saturating_mul(2).saturating_add(workers).saturating_add(32)
+}
+
+/// Sockets opened at most to find the limit. On a Mac 2,000 take about 20 ms, and 8,000 a quarter of a second.
+priv const PROBE_MOST: u64 = 2_048
+
+priv struct Measured {
+    /// 0 if nothing could be found out.
+    limit: u64,
+    /// The system refused a socket, so this is the limit. Otherwise the limit is this or more.
+    exact: bool,
+}
+
+/// The limit on open files of this process, for a server that was not told. It opens sockets until the system
+/// refuses one or `most` are open, and closes them again. Descriptors are handed out lowest first, so the number
+/// of the last one is the limit. Nothing else says so without procfs or C.
+///
+/// Until they are closed, other threads of the program may find no descriptor.
+priv fn measured_limit(most: u64) -> Measured needs { std.sys.Net } {
+    let held = Vec.new_linear<std.os.Fd>()
+    let highest: i32 = -1
+    let exact = false
+    let known = true
+    while held.len_linear() < most {
+        match move (try std.sys.Net.socket(.V4, .Datagram)) {
+            .Ok(fd) => {
+                highest = std.num.max(highest, fd.borrow().raw_fd())
+                held.push_linear(move fd)
+            }
+            .Err(e) => {
+                // Anything else is no answer: a sandbox that allows no sockets, or no memory for them.
+                exact = if e.kind is .Other { code } { code == std.os.EMFILE || code == std.os.ENFILE } else { false }
+                known = exact
+                break
+            }
+        }
+    }
+    for fd in move held { std.sys.Net.close_quiet(move fd) }
+    if !known { return Measured { limit: 0, exact: false } }
+    // Without a single socket, what is open already is all there is.
+    Measured { limit: if highest < 0 { 1 } else { highest.to_u64() + 1 }, exact }
+}
+
+/// Fills in `file_limit` for a server that was not told it. Callers must not get the last descriptors: whatever
+/// else the program opens later would fail, and a store on disk stops the server when it cannot open its next file.
+priv fn find_limit(mut config: Config, workers: u64) needs { std.sys.Net, Diagnostics } {
+    if config.file_limit != 0 { return }
+    let wanted = files_wanted(config, workers)
+    let found = measured_limit(std.num.min(wanted, PROBE_MOST))
+    config.file_limit = found.limit
+    if found.limit != 0 && !found.exact && found.limit < wanted {
+        Diagnostics.warn("mcp.http: this process may open ${found.limit} files or more, and the server did not look further. To serve more connections than fit into that, set Config.file_limit, or call Config.for_host on Linux.")
+    }
+}
+
 /// Keep room for stdio, the listener, pollers and wakers, signals, the runtime and
 /// the spare socket. Allow one poller per worker, then split the rest between
 /// clients and fetches. Spare client capacity can go to fetches.
