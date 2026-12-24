@@ -1,0 +1,62 @@
+namespace crash
+
+/// Save version 1 and then overwrite it. Recovery must see the same version
+/// and event count, including when the simulator gives the server a second life.
+priv layer Paired(split: bool): crashcheck.Subject needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, crashcheck.Notes,
+} {
+    fn work() {
+        let _: Option<()> = try {
+            provide { durable.Store("/srv"), mcp.EventLog.Stored, mcp.Events.Stored } {
+                let prior = mcp.EventLog.read("", 5).items.len()
+                for n in prior + 1..=prior + 2 {
+                    crashcheck.Notes.begin("$n/$n")
+                    let event = mcp.Event { name: "changed", id: "$n", data: "{}" }
+                    if split {
+                        // Control: the process can die after saving the version but before emitting.
+                        mcp.Journal.commit([mcp.JournalChange { key: "state", value: .Some(std.bytes.of_str("$n")) }])
+                        mcp.Events.emit(event)
+                    } else {
+                        mcp.Events.emit_with_checkpoint(event, "version", std.bytes.of_str("$n"))?
+                    }
+                    crashcheck.Notes.ack()
+                }
+            }
+        }
+    }
+
+    fn recover() -> str fails { crashcheck.Refused } {
+        try {
+            provide { durable.Store("/srv"), mcp.EventLog.Stored } {
+                let checkpoint: Option<Vec<u8>> = if split {
+                    let all = mcp.Journal.load("state")
+                    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+                } else { mcp.load_checkpoint("version") }
+                let version = if checkpoint is .Some(bytes) { std.text.from_utf8_slice(bytes) ?? "bad" } else { "0" }
+                let page = mcp.EventLog.read("", 5)
+                for i in 0..page.items.len() {
+                    if page.items[i].event.id != "${i + 1}" { return "out of order" }
+                }
+                "$version/${page.items.len()}"
+            }
+        } catch {
+            durable.OpenError.CannotOpen => fail crashcheck.Refused { why: "CannotOpen" },
+            durable.OpenError.WrongVersion => fail crashcheck.Refused { why: "WrongVersion" },
+            durable.OpenError.PrivateDirectoryRequired => fail crashcheck.Refused { why: "PrivateDirectoryRequired" },
+        }
+    }
+}
+
+test "a checkpoint and its event survive together or neither does" {
+    provide { crashcheck.World, Paired(true) } {
+        let control = crashcheck.run(.{ seeds: 1, bad_disk: false, cut_recovery: false })
+        assert control.broken.any({ b => b.case.fault is .Kill { .. } && b.got == "1/0" })
+    }
+    provide { crashcheck.World, Paired(false) } {
+        let report = crashcheck.run(.{ seeds: 2 })
+        assert report.confirmed == 2
+        // The same known torn-write exception as the full server model, only on power cuts.
+        report.broken.retain { b => !(b.case.fault is .Cut { .. } && b.why == KNOWN) }
+        report.assert_ok()
+    }
+}

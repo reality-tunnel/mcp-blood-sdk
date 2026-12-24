@@ -60,6 +60,9 @@ pub fn RpcError.schema_changed(part: str) -> RpcError {
 
 // ---- The log
 
+/// The selected event log cannot commit application state with an event.
+pub struct CheckpointUnavailable {}
+
 pub struct Logged {
     pub event: Event,
     /// The position just after this event.
@@ -80,6 +83,10 @@ pub struct LogPage {
 /// after a restart, and to share events between processes. Cursors are yours to design.
 pub shareable service EventLog {
     fn append(event: Event);
+    /// Store a checkpoint and append its event in one transaction, or do neither.
+    fn append_with_checkpoint(_event: Event, _key: str, _value: [u8]) fails { CheckpointUnavailable } {
+        fail CheckpointUnavailable {}
+    }
     /// The position after the newest event.
     fn head() -> str;
     /// Up to `max` events after `cursor`, or with `max` 0 only where `cursor` leads. A cursor that is unknown or too old continues from the
@@ -161,6 +168,11 @@ pub struct WebhookGrant {
 /// Emits events, and holds the streams and webhooks they go to.
 pub shareable service Events {
     fn emit(event: Event);
+    /// Like emit, with a named application checkpoint in the same journal commit.
+    /// Unsupported layers fail before emitting. Use load_checkpoint on restart.
+    fn emit_with_checkpoint(_event: Event, _key: str, _value: [u8]) fails { CheckpointUnavailable } {
+        fail CheckpointUnavailable {}
+    }
     /// Tells streams that something upstream failed for now. Subscriptions stay.
     fn report_error(which: Select, error: RpcError);
     /// Tells subscribers that events were missed and cannot be recovered.

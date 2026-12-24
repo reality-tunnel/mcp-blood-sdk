@@ -7,7 +7,18 @@ priv fn event_key(n: u64) -> str {
     "event/${zeros[s.len()..]}$s"
 }
 
-priv fn append_record(r: Ring, event: Event) needs { LogJournal } {
+// Journal.load scans by prefix. Length makes each checkpoint an exact lookup
+// even when one application key is a prefix of another.
+priv fn checkpoint_key(key: str) -> str { "checkpoint/${key.len()}/$key" }
+
+/// Load the last value committed for this key by Events.emit_with_checkpoint.
+pub fn load_checkpoint(key: str) -> Option<Vec<u8>> needs { Journal } {
+    let rows = Journal.load(checkpoint_key(key))
+    if rows.is_empty() { return .None }
+    .Some(rows[0].clone())
+}
+
+priv fn append_record(r: Ring, event: Event, checkpoint: Option<JournalChange>) needs { LogJournal } {
     let n = r.first + r.items.len()
     let b = std.bytes.Bytes.new()
     b.push_u64_le(n)
@@ -24,6 +35,7 @@ priv fn append_record(r: Ring, event: Event) needs { LogJournal } {
         batch.push(JournalChange { key: "epoch", value: .Some(std.bytes.of_str(r.writers[RING_SIZE])) })
         for i in 0..RING_SIZE { batch.push(JournalChange { key: event_key(r.first + i) }) }
     }
+    if checkpoint is .Some(c) { batch.push(c.clone()) }
     LogJournal.commit(batch)
 }
 

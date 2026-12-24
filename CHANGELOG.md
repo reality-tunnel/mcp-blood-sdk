@@ -12,6 +12,7 @@
 
 ### New
 
+- `Events.emit_with_checkpoint` commits one [application checkpoint](docs/guide.md#saving-state-with-an-event) and its event together. Use `mcp.load_checkpoint` on restart.
 - `ToolResult.arguments_rejected()` recognizes the [metadata](docs/guide.md#tools-by-hand) the SDK sets when validation rejects tool arguments before the implementation runs.
 - `@derive(mcp.Tools)` turns a service into tools. `@derive(mcp.Schema)` generates schemas for structs and enums. Arguments arrive decoded. Test a handler directly with `Context.for_test` and `Context.close`.
 - The [stdio edition](docs/guide.md#without-the-network) needs Clock, Random, Scheduler and Stdio, with no dependency grants. `scripts/permissions.py` checks a server's permissions. The edition has its own manifest and release script.

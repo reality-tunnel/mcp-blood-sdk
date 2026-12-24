@@ -232,3 +232,41 @@ test "an unknown cursor after restart replays retained events with a gap" {
         }
     }
 }
+
+test "checkpoints replace one application key and leave the emitted event public" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("log")?
+        let first: str = ""
+        let event = mcp.Event { name: "changed", data: "{}" }
+        provide { Store(path), mcp.EventLog.Stored, mcp.Events.Stored } {
+            first = mcp.EventLog.head()
+            assert mcp.load_checkpoint("epoch") is .None
+            mcp.Events.emit_with_checkpoint(event, "epoch", b"private")?
+            mcp.Events.emit_with_checkpoint(event, "epoch/1", b"")?
+            mcp.Events.emit_with_checkpoint(event, "epoch", b"revised")?
+        }
+        provide { Store(path), mcp.EventLog.Stored } {
+            let .Some(value) = mcp.load_checkpoint("epoch") else { fail std.NotFound {} }
+            assert std.bytes.eq(value, "revised")
+            let .Some(empty) = mcp.load_checkpoint("epoch/1") else { fail std.NotFound {} }
+            assert empty.is_empty() && mcp.load_checkpoint("epo") is .None
+            let page = mcp.EventLog.read(first, 4)
+            assert !page.lost && !page.more && page.items.len() == 3
+            for item in page.items {
+                assert item.event.data == "{}" && item.event.meta.is_empty()
+                assert !item.event.id.is_empty() && item.event.at is .Some(_)
+            }
+        }
+    }
+}
+
+test "an unsupported checkpoint emits nothing" {
+    provide { std.sys.Host, mcp.EventLog.Memory, mcp.Events.Memory } {
+        let first = mcp.EventLog.head()
+        let event = mcp.Event { name: "changed", data: "{}" }
+        assert (try mcp.Events.emit_with_checkpoint(event, "key", b"state")) is .Err(_)
+        assert mcp.EventLog.head() == first
+    }
+}

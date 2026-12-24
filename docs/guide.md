@@ -356,7 +356,22 @@ For webhooks, replace `mcp.Webhooks.Off` with `http.DnsLookup, mcp.Webhooks.Send
 - Completed results, errors and cancellations remain visible to the original caller until the original expiry. A task asking for input keeps its open questions, earlier answers, tool state and original caller scopes. HTTP request headers are discarded. A resumed tool should check current access itself if it can change. A task queued, running or parked on I/O becomes `failed` on restart. Its external effects are unknown. Repeating it is an application decision.
 - Cursors, including a cursor issued before the first event, keep their meaning. The log drops the oldest 4,096 entries on reaching 8,192, just like the memory layer. Gaps still occur when a reader falls behind that far.
 - Webhooks keep their expiry, rotation window, backlog and retry schedule. A POST may have reached its destination just before a crash. The receiver should deduplicate by `webhook-id` before acknowledging. An unacknowledged POST may return with the same id, subject to expiry, termination and the retry policy. Pending messages have already passed subscription authorization. End subscriptions explicitly on revocation. Callback challenge limits survive, while a new subscription or renewal may have to prove its URL again.
-- Open connections, stream subscriptions, listeners and waits belong to one process. Reconnect with the last cursor. Handler state and external side effects are separate from SDK commits. A task that emitted an event can fail after the event committed.
+- Open connections, stream subscriptions, listeners and waits belong to one process. Reconnect with the last cursor. Handler state is saved only when the application checkpoints it. External side effects are separate from SDK commits. A task that emitted an event can fail after the event committed.
+
+### Saving state with an event
+
+When the application state and its event must survive together, use `mcp.Events.emit_with_checkpoint` with `durable.Store` and `durable.Services`. The event and the new bytes for one key go into one journal transaction. The bytes stay in the store and never become event data. Ordinary `Events.emit` leaves checkpoints alone.
+
+```blood
+fn save_count(n: u64) needs { mcp.Events } fails { mcp.CheckpointUnavailable } {
+    let event = mcp.Event { name: "count.changed", data: "{}" }
+    mcp.Events.emit_with_checkpoint(event, "count", std.bytes.of_str("$n"))?
+}
+```
+
+At startup call `mcp.load_checkpoint("count")` with `mcp.Journal` provided by the same store. It returns `.None` for a missing key or `.Some(bytes)` for the latest value, including an empty value. Reserve the journal prefix `checkpoint/` for the SDK. Use a bounded set of keys. Checkpoints survive event eviction and each key keeps its latest value until replaced.
+
+Serialize application changes under your own lock. Compute the next state, commit it with the event, then publish the change in memory before releasing the lock. The memory log and layers without checkpoint support fail with `CheckpointUnavailable` before emitting. A process crash can lose the caller’s reply even after the pair committed. Check the saved state before retrying. Task completion, external writes and delivery acknowledgments have their own commits.
 
 ### When a receiver falls behind
 
