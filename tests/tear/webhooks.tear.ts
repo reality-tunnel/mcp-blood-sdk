@@ -85,6 +85,16 @@ async function untried(port: number, s: Sub, upto: number): Promise<number[]> {
   return out;
 }
 
+/** Whether the server made every attempt at this event, some of which may have broken off before they got here. */
+async function gaveUp(app: App, slot: number, s: Sub, count: number): Promise<boolean> {
+  const [id, m] = [...s.sent].find(([, x]) => x.count === count)!;
+  if (m.done) return false;
+  const tool = "events_conformance_webhook_retry";
+  const r = await post(app.server.port, "tools/call", { name: tool, arguments: { op: "status", url: url(app, slot), webhookId: id } }, tool);
+  const fate = JSON.parse(r.result?.content?.[0]?.text ?? "{}");
+  return fate.reason === "attempts" && fate.attempts === ATTEMPTS;
+}
+
 async function act(app: App, a: Act): Promise<string> {
   const { port } = app.server;
   if (a.op === "mode") { app.modes[a.slot] = a.mode; await pause(60); }
@@ -134,8 +144,10 @@ async function act(app: App, a: Act): Promise<string> {
       for (const n of missing) app.problems.push(`slot ${slot}: count ${n} was never tried`);
       for (const p of s.places.filter((x) => x.owed.length).slice(-3)) {
         const r = await post(port, "events/poll", { name: "clock.tick", arguments: {}, cursor: p.cursor, maxEvents: 1000 }, "clock.tick");
-        const after = (r.result?.events ?? []).map((e: any) => e.data.count);
-        const missed = p.owed.filter((n) => !after.includes(n));
+        if (!r.result) { app.problems.push(`slot ${slot}: polling: ${JSON.stringify(r)}`); continue; }
+        const after = r.result.events.map((e: any) => e.data.count);
+        const missed: number[] = [];
+        for (const n of p.owed) if (!after.includes(n) && !(await gaveUp(app, slot, s, n))) missed.push(n);
         if (missed.length) app.problems.push(`slot ${slot}: starting again from a cursor it was given misses ${missed}`);
         app.tally.resumed = 1;
       }
