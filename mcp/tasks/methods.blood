@@ -17,12 +17,20 @@ priv fn run_task_update(p: std.json.Value, cx: Context) -> str needs { Handler, 
     let id = task_id_of(cx, p)?
     let answers = need_object(p, "inputResponses")?
     let .Some(v) = TaskStore.get(id, cx.principal) else { fail no_task() }
+    // Only these go on. The task may ask its next question at any moment, and an answer to that one, sent ahead of
+    // time, has not been checked. A task never uses a key twice, so these cannot be mistaken for others.
+    let checked = std.json.Writer.new()
+    checked.begin_object()
     if v.state is .InputRequired(open) {
         for q in open {
-            if answers.get_view(q.0) is .Some(a) { check_form(q.0, form_of(q.1), a)? }
+            if answers.get_view(q.0) is .Some(a) {
+                check_form(q.0, form_of(q.1), a)?
+                checked.field_raw(q.0, a.encode())?
+            }
         }
     }
-    if !TaskStore.respond(id, cx.principal, answers) { fail no_task() }
+    checked.end_object()
+    if !TaskStore.respond(id, cx.principal, std.json.Value.parse(checked.finish())?) { fail no_task() }
     announce_task(id, cx.principal)
     empty_result()?
 }

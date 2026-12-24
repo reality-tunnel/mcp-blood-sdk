@@ -123,9 +123,11 @@ pub fn Client.extension(c: Client, name: str, limits: Limits = Limits {}) -> Opt
 {
     let known = c.extensions.with { mut e => e.clone() }
     let all: std.json.Value = if known is .Some(v) { v.clone() } else {
+        let age = c.memo.with { mut m => m.age }
         let d = c.discover(limits)?
         let found: std.json.Value = if d.capabilities.get_view("extensions") is .Some(v) { v.to_owned() } else { .Null }
-        c.extensions.with { mut e => e = .Some(found.clone()) }
+        // Not if it was all forgotten in the meantime: then this may be about an older server.
+        if c.memo.with({ mut m => m.age == age }) { c.extensions.with { mut e => e = .Some(found.clone()) } }
         found
     }
     let .Some(v) = all.get_view(name) else { return .None }

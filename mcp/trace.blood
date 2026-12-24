@@ -14,22 +14,23 @@ pub struct Trace {
 }
 
 /// The id that all spans of the trace share. Empty if there is none.
-pub fn Trace.trace_id(t: Trace) -> str { if t.parent.is_empty() { "" } else { t.parent[3..35].clone() } }
+pub fn Trace.trace_id(t: Trace) -> str { if is_traceparent(t.parent) { t.parent[3..35].clone() } else { "" } }
 
 /// The id of the span that made the request. Empty if there is none.
-pub fn Trace.span_id(t: Trace) -> str { if t.parent.is_empty() { "" } else { t.parent[36..52].clone() } }
+pub fn Trace.span_id(t: Trace) -> str { if is_traceparent(t.parent) { t.parent[36..52].clone() } else { "" } }
 
 /// The same trace, seen from a span of yours: what to send with the requests that it makes. `span_id` is 16 small
 /// hexadecimal digits. Nothing if it is not, or if there is no trace.
 pub fn Trace.within(t: Trace, span_id: str) -> Option<Trace> {
-    let own = Trace { parent: if t.parent.is_empty() { "" } else { "${t.parent[..36]}$span_id${t.parent[52..]}" }, state: t.state.clone(), baggage: t.baggage.clone() }
+    if !is_traceparent(t.parent) { return .None }
+    let own = Trace { parent: "${t.parent[..36]}$span_id${t.parent[52..]}", state: t.state.clone(), baggage: t.baggage.clone() }
     if is_traceparent(own.parent) { .Some(own) } else { .None }
 }
 
 /// As HTTP headers, for a request to another service. Baggage is only for your own services.
 pub fn Trace.headers(t: Trace, with_baggage: bool = false) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
-    if t.parent.is_empty() { return out }
+    if !is_traceparent(t.parent) { return out }
     out.push(("traceparent", t.parent.clone()))
     if !t.state.is_empty() { out.push(("tracestate", t.state.clone())) }
     if with_baggage && !t.baggage.is_empty() { out.push(("baggage", t.baggage.clone())) }

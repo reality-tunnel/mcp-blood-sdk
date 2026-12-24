@@ -75,7 +75,13 @@ priv const REMEMBERED_S: i64 = 300
 
 /// The token in `Bearer TOKEN`, or nothing.
 priv fn bearer_in(header: str) -> str {
-    if header.len() <= 7 || std.text.ascii_lower_str(header[..7].clone()) != "bearer " { return "" }
+    // Byte by byte, because cutting a text inside a character ends the program, and strangers write this one.
+    let word = "bearer "
+    if header.len() <= word.len() { return "" }
+    for i in 0..word.len() {
+        let b = header.byte(i)
+        if (if b >= 'A' && b <= 'Z' { b + 32 } else { b }) != word.byte(i) { return "" }
+    }
     header[7..].trim().clone()
 }
 

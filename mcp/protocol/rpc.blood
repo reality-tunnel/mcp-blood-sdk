@@ -37,7 +37,9 @@ pub fn RpcError.too_often(retry_after: std.time.Duration) -> RpcError {
 /// The caller may do this only with a token that allows all of `scopes`. Name every one that the operation
 /// needs, also those that the token has, so that the user is asked once. See `Context.require_scopes`.
 pub fn RpcError.needs_scopes(scopes: Vec<str>) -> RpcError {
-    RpcError { code: FORBIDDEN, message: "This needs a token with the scopes: ${std.text.join(scopes, " ")}", status: 403, scopes: scopes.clone() }
+    let w = std.json.Writer.new()
+    w.object { mut o => o.field_array("requiredScopes") { mut a => for s in scopes { a.str(s) } } }
+    RpcError { code: FORBIDDEN, message: "This needs a token with the scopes: ${std.text.join(scopes, " ")}", data: w.finish(), status: 403, scopes: scopes.clone() }
 }
 
 pub fn RpcError.invalid_params(message: str) -> RpcError {

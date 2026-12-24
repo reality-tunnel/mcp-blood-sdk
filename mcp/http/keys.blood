@@ -100,6 +100,8 @@ priv fn fetch_keys(rules: TokenRules) -> Vec<PublicKey> needs { http.Client } {
 /// Where the authorization server says that its keys are. Its metadata must be about itself.
 priv fn find_keys_url(issuer: str) -> str needs { http.Client } {
     let u = std.url.parse(issuer) catch { std.Malformed { .. } => return "" }
+    // Whoever can change the metadata on its way can name their own keys in it.
+    if !is_private_way(issuer, u) { return "" }
     let path = if u.path.ends_with("/") { u.path[..u.path.len() - 1].clone() } else { u.path.clone() }
     let base = u.origin()
     let places: Vec<str> = ["$base/.well-known/oauth-authorization-server$path", "$base/.well-known/openid-configuration$path"]

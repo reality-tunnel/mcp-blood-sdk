@@ -86,6 +86,7 @@ priv fn forget_changed(c: Client, change: Change) {
         }
         // It may be part of another resource, and only the server knows of which.
         .Resource(_) => forget_if(c.memo, "resources/read"),
-        .Events | .Task(_) => (),
+        .Events => forget_if(c.memo, "events/list"),
+        .Task(_) => (),
     }
 }

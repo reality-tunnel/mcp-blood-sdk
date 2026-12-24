@@ -59,7 +59,8 @@ pub fn Context.cancelled(cx: Context) -> bool {
 }
 
 /// Fails unless the caller's token allows all of `scopes`. A client over HTTP then asks its user for more,
-/// and tries again. Call this before `progress` or `log`: once an answer has begun, it is too late to ask.
+/// and tries again. Call this before `progress` or `log`: once an answer has begun, it is too late to ask. That goes for tasks as well, so for
+/// a tool that can be one, call it in `Handler.before_task` too.
 pub fn Context.require_scopes(cx: Context, scopes: Vec<str>) fails { RpcError } {
     for s in scopes { if !cx.scopes.contains(s) { fail RpcError.needs_scopes(scopes) } }
 }

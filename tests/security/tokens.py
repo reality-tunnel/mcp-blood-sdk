@@ -8,6 +8,7 @@ usage: tokens.py path/to/gate
 import base64
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -193,6 +194,15 @@ def test_tokens():
             got = ask(port, token)
             check(f"refused: {what}", status_of(got) == 401 and "resource_metadata=" in (head_of(got, "www-authenticate") or ""), got[:300])
         check("refused: another scheme", status_of(ask(port, good, scheme="Basic")) == 401)
+        # Cutting a text inside a character ends a Blood program, so no header may lead to that.
+        rng = random.Random(1)
+        odd = ["Beareré x", "Beareé x", "éBearer x", "Bearer é", "Bearer", "Bearer ", "\U0001f600" * 3] + ["".join(rng.choice("Bearer .é€\U0001f600\t=") for _ in range(rng.randrange(1, 14))) for _ in range(200)]
+        codes = set()
+        for h in odd:
+            codes.add(status_of(raw(port, f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAuthorization: {h}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())))
+            if not server.alive():
+                break
+        check("207 odd headers are refused, and the server lives", codes <= {400, 401} and server.alive(), (h, codes))
         got = ask(port, issuer.token(es, scope="notes:read"))
         check("a token without the scope that everybody needs gets a 403", status_of(got) == 403 and 'error="insufficient_scope"' in head_of(got, "www-authenticate") and 'scope="gate"' in head_of(got, "www-authenticate"), got[:300])
         got = ask(port, good, tool="write")

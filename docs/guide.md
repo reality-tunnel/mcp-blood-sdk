@@ -342,7 +342,7 @@ If a token allows some things and not others, return its `scopes` too, and let e
 cx.require_scopes(["notes:read", "notes:write"])?
 ```
 
-A caller whose token lacks one gets a `403` that names them all, and clients then ask their user for more and try again. Name every scope that the operation needs, or the user is asked twice. Do this first in the handler: once you have reported progress, the answer has begun, and it is too late for a `403`.
+A caller whose token lacks one gets a `403` that names them all, and clients then ask their user for more and try again. Name every scope that the operation needs, or the user is asked twice. Do this first in the handler: once you have reported progress, the answer has begun, and it is too late for a `403`. A tool that can run as a task has to do it in `before_task`, since the task's own errors come later.
 
 ### Limits for callers
 

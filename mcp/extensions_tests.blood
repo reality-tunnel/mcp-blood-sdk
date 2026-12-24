@@ -85,6 +85,8 @@ test "only well-formed trace context is passed on" {
         let kept = Trace { parent: bad.clone(), state: "a=1" }.checked()
         assert kept.parent == "" && kept.state == ""
     }
+    // Values that a program made up itself are not checked yet, and must do no harm.
+    for odd in ["x", "00-é", "é".repeat(40)] { assert Trace { parent: odd.clone() }.trace_id() == "" && Trace { parent: odd.clone() }.span_id() == "" && Trace { parent: odd.clone() }.within("00000000000000ff") is .None && Trace { parent: odd.clone() }.headers().is_empty() }
     // A later version may say more.
     assert Trace { parent: "01${PARENT[2..]}-more" }.checked().parent.ends_with("-more")
     assert Trace { baggage: "a=1\nb: 2" }.checked().baggage == "" && Trace { parent: PARENT.clone(), state: "x".repeat(513) }.checked().state == ""

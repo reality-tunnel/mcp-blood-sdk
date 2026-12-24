@@ -10,12 +10,14 @@ priv fn over_rate(call: Call, options: Options, parking: Parking) -> Option<RpcE
     if !(call.method == "tools/call" || call.method == "completion/complete" || is_foreign(call.method)) { return .None }
     if rate.count == 0 { return .Some(RpcError.too_often(rate.per)) }
     let now = std.sys.Clock.now()
+    // Under a name that nobody can predict, because a map can be made slow by whoever picks its keys.
+    let who = mac_of(options.state_key, 0, "rate", call.principal)
     parking.spent.with { mut held =>
         if held.is_empty() { if new_limiter(rate) is .Some(l) { held.push(l) } }
         // A limiter that cannot count stops nobody: the limit is there to protect the server from too much work, and
         // not to protect what it has.
         if held.is_empty() { return .None }
-        match (try held[0].check(call.principal, now)) {
+        match (try held[0].check(who, now)) {
             .Ok(.Denied { retry_after_ns }) => .Some(RpcError.too_often(std.time.nanos(std.num.min(retry_after_ns, DAY_NS)))),
             // Nothing is allowed at all.
             .Ok(.ExceedsBurst) => .Some(RpcError.too_often(rate.per)),

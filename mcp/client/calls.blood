@@ -327,7 +327,14 @@ priv fn answers_to(r: std.json.Value) -> str needs { App } fails { Failure } {
             let .Some(q) = mcp.read_input_request(keys[i], values[i]) else { fail .Unanswered(keys[i].clone()) }
             let .Some(a) = App.answer(q) else { fail .Unanswered(keys[i].clone()) }
             if q.kind is .Form { schema, .. } {
-                if mcp.form_problem(std.json.Value.parse(schema) ?? .Null, std.json.Value.parse(a) ?? .Null) is .Some(why) {
+                let wrong = mcp.form_problem(std.json.Value.parse(schema) ?? .Null, std.json.Value.parse(a) ?? .Null) catch {
+                    // The server will have to do it.
+                    mcp.SchemaError { reason } => {
+                        App.warn(printable("could not check the form ${keys[i]}: $reason"))
+                        .None
+                    }
+                }
+                if wrong is .Some(why) {
                     fail .Invalid("App.answer filled in a form wrongly: $why")
                 }
             }

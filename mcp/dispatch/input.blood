@@ -74,6 +74,12 @@ priv fn check_ask(cx: Context, need: InputRequired) fails { RpcError } {
     }
     for r in need.requests {
         if lacking(cx, r.kind) is .Some(caps) { fail missing(caps) }
+        if r.kind is .Form { schema, .. } {
+            // Better now than when the user has filled it in.
+            let _ = validate(std.json.Value.parse(schema) ?? .Null, std.json.Value.parse("{}") ?? .Null) catch {
+                SchemaError { reason } => fail RpcError.internal("The form ${r.key} has an unusable schema: $reason"),
+            }
+        }
     }
 }
 
@@ -94,16 +100,19 @@ priv fn note_asked(need: InputRequired) -> str fails { std.json.Bad } {
 }
 
 /// What is wrong with `answer`, if it is a filled-in form that does not fit `schema`.
-pub fn form_problem(schema: std.json.Value, answer: std.json.Value) -> Option<str> {
+///
+/// Fails if that cannot be found out, because the schema is not one that this SDK can use or the answer is too large.
+pub fn form_problem(schema: std.json.Value, answer: std.json.Value) -> Option<str> fails { SchemaError } {
     if !schema.is_object() || text_field(answer, "action") != .Some("accept") { return .None }
     let none = std.json.Value.parse("{}") ?? .Null
     let content: view std.json.Value = if answer.get_view("content") is .Some(c) { c } else { none }
-    // A schema that cannot be used says nothing about the answer.
-    validate(schema, content) catch { SchemaError { .. } => .None }
+    validate(schema, content)?
 }
 
 priv fn check_form(key: str, schema: std.json.Value, answer: std.json.Value) fails { RpcError } {
-    if form_problem(schema, answer) is .Some(why) { fail RpcError.invalid_params("The answer to $key does not fit its form: $why") }
+    // What cannot be checked is not let through: the handler counts on it.
+    let wrong = form_problem(schema, answer) catch { SchemaError { reason } => .Some(reason) }
+    if wrong is .Some(why) { fail RpcError.invalid_params("The answer to $key does not fit its form: $why") }
 }
 
 /// Those of the answers in `given` that were asked for.

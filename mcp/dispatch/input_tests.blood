@@ -41,6 +41,10 @@ test "answers have to fit what was asked" {
             let got = ask_asker("form", "$with{\"k\":{\"action\":\"accept\",\"content\":$bad}}")
             assert got.contains("-32602") && got.contains("does not fit its form")
         }
+        // What is too large to check is not let through either.
+        let many: str = "{\"sure\":\"no\""
+        for i in 0u64..200_001 { many.push(",\"$i\":0") }
+        assert ask_asker("form", "$with{\"k\":{\"action\":\"accept\",\"content\":$many}}}").contains("does not fit its form")
         // Saying no needs no content.
         assert ask_asker("form", "$with{\"k\":{\"action\":\"decline\"}}").contains("decline")
         // What was not asked for is as good as not there.
