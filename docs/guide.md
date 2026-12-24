@@ -231,6 +231,7 @@ match ends[0] {
 
 Anything can end as `.Failed(reason)` instead, and does if it takes longer than `timeout`, which is a minute unless you say otherwise. The reason can contain the URL, so log it rather than showing it to a model.
 
+- One call at a time can wait for a signal name on a transport. Once registered, that call gets the next signal even if a new wait arrives before the driver handles it. Another call asking for the same name before a signal arrives gets `.Failed`. Concurrent calls can register in either order.
 - To wait again, return another `.Wait`. Its `timeout` starts afresh. For a deadline across steps, keep the deadline in `state` and use the remaining time on each pass. The next call receives `cx.state`.
 - Code before the check for `cx.woken()` runs on every pass, so put anything that must happen once after it.
 - If the client leaves or cancels, the request is dropped and the handler does not run again.

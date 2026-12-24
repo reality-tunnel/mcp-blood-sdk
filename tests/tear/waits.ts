@@ -38,7 +38,7 @@ export const waits = (id: string, start: () => Promise<Server>) => {
   async function act({ s, admitted, port }: Awaited<ReturnType<typeof open>>, a: Act) {
     if (a.op === "wait") {
       // Workers may take two calls in either order, even over stdio. The
-      // wait driver issues this fetch as it registers the call's signal.
+      // wait driver issues this fetch after registering the call's signal.
       const urls = [`http://127.0.0.1:${port}/${a.id}`];
       s.ask(call(a.id, "wait_for", { signal: a.name, urls, ...(a.ms ? { ms: a.ms } : {}) }));
       assert(await until(() => admitted.has("/" + a.id), 3000), "admitted", a.id);
@@ -119,7 +119,7 @@ export const waits = (id: string, start: () => Promise<Server>) => {
         if (!w.state.settled) continue;
         w.collect(x.refused ? "refused" : "signaled");
         const end = x.refused ? "failed: Another call is waiting for this signal" : `signal ${x.value}`;
-        const want = (x.ms ? "slept\n" : "") + "200 ready\n" + end;
+        const want = (x.ms ? "slept\n" : "") + end + "\n200 ready";
         assert(got[0] === want, "right-answer", `${x.id} wants ${JSON.stringify(want)}, got ${JSON.stringify(got[0] ?? null)}`);
       }
     },
