@@ -34,6 +34,7 @@ lint: unit
     BLOOD_RT_NOCACHE=1 blood test mcp --asan --all-reaching --skip-tag vm-only
     BLOOD_RT_NOCACHE=1 blood test mcp --tsan --all-reaching --skip-tag vm-only
     scripts/previous.sh
+    scripts/refused.sh
 
 # The real programs with every use of memory checked. Blood's ownership checker has gaps, and strangers talk to these
 memory: packages

@@ -1,0 +1,99 @@
+/// Mistakes that must not compile, each behind what the compiler has to say about it. `scripts/refused.sh` checks
+/// them all at once.
+namespace refused
+
+type Even = u64 where self % 2 == 0
+type Small = u64 where self <= 9
+
+// want: the rule of Even cannot be said in JSON Schema
+@derive(mcp.Schema)
+struct OddRule { n: Even }
+
+// want: maps are not supported
+@derive(mcp.Schema)
+struct WithMap { all: Map<str, i64> }
+
+// want: a type that contains itself
+@derive(mcp.Schema)
+struct Tree { below: Vec<Tree> }
+
+// want: Hen) (in
+@derive(mcp.Schema)
+struct Hen { eggs: Vec<Egg> }
+
+// want: Egg) (in
+@derive(mcp.Schema)
+struct Egg { hatches: Option<Hen> }
+
+// want: a list cannot have gaps
+@derive(mcp.Schema)
+struct Gaps { all: Vec<Option<str>> }
+
+// want: `pattern` means nothing for this type
+@derive(mcp.Schema)
+struct WrongLimit {
+    @mcp.Schema(pattern: "^a")
+    n: i64,
+}
+
+// want: two members are called "b" in JSON
+@derive(mcp.Schema)
+struct Twice {
+    @mcp.Schema(name: "b")
+    a: i64,
+    b: i64,
+}
+
+// want: a list of Small needs an `impl mcp.Schema`
+@derive(mcp.Schema)
+struct SmallOnes { all: Vec<Small> }
+
+// want: a variant with fields
+@derive(mcp.Schema)
+enum Shape { Dot, Circle { r: f64 } }
+
+// want: a tool needs a doc comment
+@derive(mcp.Tools)
+shareable service Silent { fn a() -> str; }
+
+// want: a tool returns text, a number, a struct
+@derive(mcp.Tools)
+shareable service Lists {
+    /// Lists
+    fn a() -> Vec<str>;
+}
+
+struct Oops { why: str }
+
+// want: a tool fails with ToolError, which the model reads, or RpcError
+@derive(mcp.Tools)
+shareable service OwnError {
+    /// Fails
+    fn a() -> str fails { Oops };
+}
+
+// want: names `nmae`, which is not an argument
+@derive(mcp.Tools)
+shareable service Misspelled {
+    /// Greets
+    @mcp.params(nmae: "Whom")
+    fn a(name: str) -> str;
+}
+
+// want: @mcp.tool(..) does not know `readonly`
+@derive(mcp.Tools)
+shareable service WrongHint {
+    /// Reads
+    @mcp.tool(readonly: true)
+    fn a() -> str;
+}
+
+// want: two tools are called b
+@derive(mcp.Tools)
+shareable service SameName {
+    /// One
+    @mcp.tool(name: "b")
+    fn a() -> str;
+    /// Two
+    fn b() -> str;
+}
