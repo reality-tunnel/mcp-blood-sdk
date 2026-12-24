@@ -13,7 +13,9 @@ rm -rf "$results"
 mkdir -p "$results"
 
 one() {
-  "$server" "$2" 2>"$results/$1.server.log" &
+  # The parent can poll before the background shell opens its redirection.
+  : >"$results/$1.server.log"
+  "$server" "$2" 2>>"$results/$1.server.log" &
   pid=$!
   i=0
   until grep -q listening "$results/$1.server.log" || [ "$i" -ge 50 ]; do i=$((i + 1)); sleep 0.1; done
