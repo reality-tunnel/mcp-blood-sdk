@@ -169,14 +169,18 @@ priv fn check_basics(schema: std.json.Value, value: std.json.Value, at: str, mut
             if !is_multiple(value, m) { return miss(mut w, at, "must be a multiple of ${limit_text(schema, "multipleOf")}") }
         }
     }
-    if value.as_str() is .Some(s) {
-        let n: u64 = 0
-        for _c in s.chars() { n += 1 }
-        if count_of(schema, "minLength") is .Some(m) {
-            if n < m { return miss(mut w, at, "must have at least $m characters") }
-        }
-        if count_of(schema, "maxLength") is .Some(m) {
-            if n > m { return miss(mut w, at, "must have at most $m characters") }
+    if value.as_str_view() is .Some(s) {
+        let least = count_of(schema, "minLength")
+        let most = count_of(schema, "maxLength")
+        if least is .Some(_) || most is .Some(_) {
+            let n: u64 = 0
+            for _c in s.chars() { n += 1 }
+            if least is .Some(m) {
+                if n < m { return miss(mut w, at, "must have at least $m characters") }
+            }
+            if most is .Some(m) {
+                if n > m { return miss(mut w, at, "must have at most $m characters") }
+            }
         }
         if text_field(schema, "pattern") is .Some(p) {
             if !matches_pattern(p, s)? { return miss(mut w, at, "must match $p") }

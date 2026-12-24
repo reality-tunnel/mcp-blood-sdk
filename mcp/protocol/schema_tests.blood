@@ -28,6 +28,14 @@ test "numbers and strings" {
     assert verdict(r#"{"enum":[{"a":1,"b":2}]}"#, r#"{"b":2,"a":1}"#) == "ok"
 }
 
+test "length bounds count Unicode characters, independently of pattern" {
+    let limits = r#"{"minLength":2,"maxLength":2,"pattern":"^é"}"#
+    assert verdict(limits, r#""é🌙""#) == "ok"
+    assert verdict(limits, r#""é""#) == "arguments: must have at least 2 characters"
+    assert verdict(limits, r#""é🌙x""#) == "arguments: must have at most 2 characters"
+    assert verdict(limits, r#""xx""#) == "arguments: must match ^é"
+}
+
 test "combinators" {
     assert verdict(r#"{"oneOf":[{"type":"integer"},{"minimum":2}]}"#, "3") != "ok"
     assert verdict(r#"{"oneOf":[{"type":"integer"},{"minimum":2}]}"#, "1") == "ok"
