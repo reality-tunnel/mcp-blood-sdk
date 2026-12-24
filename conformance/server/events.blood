@@ -151,7 +151,9 @@ fn make_events(over: std.sync.Atomic<bool>, every_ms: u64) needs { mcp.Events, F
         std.time.sleep(std.time.millis(every_ms.to_i64()))
         // As many as are due by the clock, because a short sleep can take much longer than it should.
         let due = since.elapsed_ms() / std.num.max(every_ms, 1)
-        while n < due {
+        // A slow sink can leave thousands of ticks due. Once the transport
+        // has stopped there is no client to catch up for.
+        while n < due && !over.load(.Acquire) {
             n += 1
             for t in all_events() { mcp.Events.emit(mcp.Event { name: t.name.clone(), data: "{\"count\":$n}", id: "tick-$n" }) }
         }
