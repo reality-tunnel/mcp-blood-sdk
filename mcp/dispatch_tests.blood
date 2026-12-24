@@ -103,6 +103,9 @@ test "lists come in pages" {
         assert first.contains("r:1") && !first.contains("r:2") && first.contains("\"nextCursor\":\"Mg\"")
         let last = only(ask_sample("resources/list", r#""cursor":"NA""#))
         assert last.contains("r:4") && !last.contains("r:3") && !last.contains("nextCursor")
+        // From the fourth of five, two are left, which is a whole page: there is nothing after it to ask for.
+        let full = only(ask_sample("resources/list", r#""cursor":"Mw""#))
+        assert full.contains("r:3") && full.contains("r:4") && !full.contains("nextCursor")
         assert only(ask_sample("resources/list", r#""cursor":"bogus""#)).contains("Invalid cursor")
         assert only(ask_sample("resources/list", r#""cursor":"OTk""#)).contains("Invalid cursor")
         assert only(ask_sample("resources/list", r#""cursor":"""#)).contains("Invalid cursor")
