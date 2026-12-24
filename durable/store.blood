@@ -3,7 +3,66 @@ namespace durable
 
 pub enum OpenError { PrivateDirectoryRequired, CannotOpen, WrongVersion }
 
-priv fn open_store(dir: str) -> std.sync.Mutex<kv.KvDb> needs { std.sys.Fs } fails { OpenError } {
+/// File descriptors kept back for the store. A new table needs one for itself, one for the next log and one or
+/// two for the manifest, all at once, and compaction as many again. A server knows its limit and keeps callers
+/// to their share of it, but the rest of the program opens files as well.
+priv const SPARE_FILES: u64 = 8
+/// How long a commit that the store had no room for is tried again before the process stops.
+priv const PATIENCE_MS: u64 = 5_000
+priv const RETRY_MS: u64 = 50
+
+priv linear struct Opened {
+    db: kv.KvDb,
+    spare: Vec<std.os.Fd>,
+}
+
+/// Takes as many spare descriptors as there are to be had, up to `SPARE_FILES`.
+priv fn hold_spares(mut spare: Vec<std.os.Fd>, dir: str) needs { std.sys.Fs } {
+    while spare.len_linear() < SPARE_FILES {
+        match move (try std.sys.Fs.open("$dir/CURRENT", .Read)) {
+            .Ok(fd) => spare.push_linear(move fd),
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn drop_spares(mut spare: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    while move (try spare.pop_linear()).ok() is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+/// False if the batch cannot be written, and the process has to stop.
+///
+/// `kv` rejects a write that it cannot make room for before it appends anything: no descriptor for the next
+/// table, or a full disk. Such a write can be tried again, first with the spare descriptors let go, and then for
+/// as long as `PATIENCE_MS`, in case the shortage passes. Any other failure leaves the store uncertain.
+priv fn write_all(mut o: Opened, dir: str, writes: kv.WriteBatch) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let waited: u64 = 0
+    let said = false
+    loop {
+        match (try o.db.write_batch(writes)) {
+            .Ok(_) => {
+                if said { std.sys.Stdio.eprintln("MCP storage: the commit went through after $waited ms") }
+                hold_spares(mut o.spare, dir)
+                return true
+            }
+            .Err(e) => {
+                if !(e is .Io) || waited >= PATIENCE_MS { return false }
+                if !said {
+                    said = true
+                    std.sys.Stdio.eprintln("MCP storage: no room for a commit (open files or disk space). Trying again for $PATIENCE_MS ms")
+                }
+                if o.spare.is_empty_linear() {
+                    std.time.sleep(std.time.millis(RETRY_MS.to_i64()))
+                    waited += RETRY_MS
+                } else {
+                    drop_spares(mut o.spare)
+                }
+            }
+        }
+    }
+}
+
+priv fn open_store(dir: str) -> std.sync.Mutex<Opened> needs { std.sys.Fs } fails { OpenError } {
     if !(std.sys.Fs.exists(dir) ?? true) {
         std.sys.Fs.create_dir_mode(dir, 448) catch { std.sys.IoError { .. } => fail OpenError.CannotOpen }
     }
@@ -20,11 +79,15 @@ priv fn open_store(dir: str) -> std.sync.Mutex<kv.KvDb> needs { std.sys.Fs } fai
         if (db.count() ?? 1) != 0 { fail OpenError.WrongVersion }
         db.put("version", "mcp/1") catch { _ => fail OpenError.CannotOpen }
     }
-    std.sync.Mutex.new(move db)
+    let spare = Vec.new_linear<std.os.Fd>()
+    hold_spares(mut spare, dir)
+    std.sync.Mutex.new(Opened { db: move db, spare: move spare })
 }
 
-priv fn close_store(move store: std.sync.Mutex<kv.KvDb>) needs { std.sys.Fs } {
-    kv.KvDb.close_quiet(std.sync.Mutex.into_inner(move store))
+priv fn close_store(move store: std.sync.Mutex<Opened>) needs { std.sys.Fs } {
+    let Opened { db, spare } = std.sync.Mutex.into_inner(move store)
+    for fd in move spare { std.sys.Fs.close_quiet(move fd) }
+    kv.KvDb.close_quiet(move db)
 }
 
 priv fn stop(reason: str) needs { std.sys.Stdio, std.sys.Process } {
@@ -32,15 +95,15 @@ priv fn stop(reason: str) needs { std.sys.Stdio, std.sys.Process } {
     std.sys.Process.exit(1)
 }
 
-pub layer Store(dir: str): mcp.Journal needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { OpenError } {
-    let store: std.sync.Mutex<kv.KvDb> = open_store(dir)?
+pub layer Store(dir: str): mcp.Journal needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { OpenError } {
+    let store: std.sync.Mutex<Opened> = open_store(dir)?
     defer close_store(move store)
 
     fn damaged() { stop("invalid record") }
 
     fn load(prefix: str) -> Vec<Vec<u8>> {
-        store.with { mut db =>
-            let .Ok(rows) = try db.scan_prefix(prefix) else { stop("read failed"); return [] }
+        store.with { mut o =>
+            let .Ok(rows) = try o.db.scan_prefix(prefix) else { stop("read failed"); return [] }
             let out: Vec<Vec<u8>> = []
             for row in move rows { out.push(move row.value) }
             out
@@ -53,8 +116,8 @@ pub layer Store(dir: str): mcp.Journal needs { std.sys.Fs, std.sys.Stdio, std.sy
         for c in batch {
             if c.value is .Some(v) { writes.put(c.key, v) } else { writes.delete(c.key) }
         }
-        store.with { mut db =>
-            if (try db.write_batch(writes)) is .Err(_) { stop("commit failed") }
+        store.with { mut o =>
+            if !write_all(mut o, dir, writes) { stop("commit failed") }
         }
     }
 }
