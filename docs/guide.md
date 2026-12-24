@@ -302,6 +302,23 @@ The server listens on `127.0.0.1` and accepts only local `Host` and `Origin` val
 
 Clients that run in a browser, such as some hosts of [pages](#pages), are web pages of another origin. List each in `allowed_origins`, like `https://app.example.com`. The server then sends the headers (CORS) without which browsers keep the answers from them. Pages on your own machine need that too: list `http://localhost:8080`, for example.
 
+### Other HTTP paths
+
+Set `fallback: true` in `mcp.http.Config` to serve a page, health check or webhook on the same port. Add a direct dependency on `http` as in the [tools client](../examples/tools/package.blood), then implement this method in your `mcp.Handler` layer.
+
+```blood
+fn http_fallback(mut req: http.Request, _principal: str, _scopes: Vec<str>) -> http.Response {
+    if req.method() is .Get && std.text.from_utf8_lossy(req.path()) == "/health" {
+        return http.Response.text(200, "ok")
+    }
+    http.Response.status(404)
+}
+```
+
+The server still owns the MCP path, OAuth resource metadata and CORS preflights. A rejected MCP request never reaches the fallback. Other paths default to 404. With the fallback on, the same Host, Origin, CORS, `Auth.check`, body, connection, worker and timeout settings apply. The handler gets the authenticated principal and scopes. Check any extra permissions, rate limits and webhook signatures there. `Options.rate` covers MCP methods only.
+
+The request has the decoded body (`req.body_bytes()`) and headers (`req.header("name")`). No router has run. Return a buffered `http.Response`. The worker stays busy until you return.
+
 ### Authorization
 
 Provide your own `mcp.http.Auth` layer in place of `Auth.Open`:

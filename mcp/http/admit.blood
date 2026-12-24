@@ -87,8 +87,14 @@ priv fn scope_challenge(scopes: Vec<str>, metadata: str) -> str {
     "WWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"${std.text.join(named, " ")}\"$where\r\n"
 }
 
+/// Decided once, even when a large request is admitted before its body arrives.
+priv enum Route {
+    Mcp(Caller),
+    Other(Caller),
+}
+
 /// Checks everything outside the JSON-RPC message, and names the caller.
-priv fn admit(req: Request, config: Config) -> Caller needs { Auth } fails { Reply } {
+priv fn admit(req: Request, config: Config) -> Route needs { Auth } fails { Reply } {
     if req.refused != 0 { fail Reply { status: req.refused } }
     if !host_allowed(header_of(req, "host") ?? "", config) {
         fail rpc_refusal(.None, 403, mcp.INVALID_REQUEST, "Host not allowed")
@@ -101,24 +107,27 @@ priv fn admit(req: Request, config: Config) -> Caller needs { Auth } fails { Rep
     if path == RESOURCE_METADATA || path == "${RESOURCE_METADATA}${config.path}" {
         let doc = Auth.resource_metadata()
         if !doc.is_empty() && req.head.method is .Get { fail Reply { status: 200, body: doc } }
+        if path != config.path { fail Reply { status: 404 } }
     }
-    if path != config.path { fail Reply { status: 404 } }
-    if !(req.head.method is .Post) { fail Reply { status: 405, extra: "Allow: POST\r\n" } }
+    let other = path != config.path
+    if other && !config.fallback { fail Reply { status: 404 } }
+    if !other && !(req.head.method is .Post) { fail Reply { status: 405, extra: "Allow: POST\r\n" } }
     let who = Auth.check(header_of(req, "authorization")) catch {
         Denied { status, challenge } => {
             let extra: str = if challenge.is_empty() { "" } else { "WWW-Authenticate: $challenge\r\n" }
             fail Reply { status, extra }
         }
     }
+    if other { return .Other(who) }
     let kind = std.text.ascii_lower_str(header_of(req, "content-type") ?? "")
     if !kind.starts_with("application/json") {
         fail rpc_refusal(.None, 415, mcp.INVALID_REQUEST, "Content-Type must be application/json")
     }
-    who
+    .Mcp(who)
 }
 
 /// Names the caller, or refuses the request.
-priv fn verdict_on(req: Request, config: Config) -> Caller needs { Auth } fails { Reply } {
+priv fn verdict_on(req: Request, config: Config) -> Route needs { Auth } fails { Reply } {
     match req.verdict {
         .Some(.Ok(who)) => who.clone(),
         .Some(.Err(r)) => fail Reply { status: r.status, body: r.body.clone(), extra: r.extra.clone() },

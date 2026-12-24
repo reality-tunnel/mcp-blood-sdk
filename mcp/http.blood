@@ -9,6 +9,9 @@ pub struct Config {
     /// `0` picks a free port.
     pub port: u16 = 3000,
     pub path: str = "/mcp",
+    /// Send other paths to Handler.http_fallback after the same host, origin and authorization checks.
+    /// OAuth resource metadata keeps its own paths. Off by default (404).
+    pub fallback: bool = false,
     /// `Host` values to accept, without ports. Empty accepts only this machine's own names, which
     /// stops DNS rebinding; list your public names when serving others.
     pub allowed_hosts: Vec<str> = [],
