@@ -12,8 +12,9 @@ git archive "$version" examples bench/blood conformance tests/security/gate work
 patch="tests/previous/$version.patch"
 [ ! -f "$patch" ] || git apply --directory="$tree" "$patch"
 cp -R mcp "$tree/mcp"
-cp package.lock "$tree/"
 cd "$tree"
-blood pkg fetch
+# Only the SDK is in this workspace. A copied lock would also grant the
+# optional durable package's kv dependency access to the filesystem.
+blood pkg lock --offline
 blood check
 echo "the programs of $version still compile"

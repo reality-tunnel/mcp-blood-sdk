@@ -10,8 +10,9 @@ cp -R mcp "$tree/mcp"
 cp tests/probe/mcp/*.blood "$tree/mcp/"
 mkdir "$tree/tests/probe"
 cp tests/probe/*.blood "$tree/tests/probe/"
-cp package.lock "$tree/"
 sed 's|members: .*|members: ["mcp", "tests/probe"]|' workspace.blood > "$tree/workspace.blood"
 cd "$tree"
-blood pkg fetch
+# Only the SDK is in this workspace. A copied lock would also grant the
+# optional durable package's kv dependency access to the filesystem.
+blood pkg lock --offline
 blood build probe.main -o "$out"

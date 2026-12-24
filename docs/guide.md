@@ -206,9 +206,9 @@ Not implemented, and optional in the extension: subscriptions that never expire,
 
 ## Durable storage
 
-The optional [`mcp-durable`](../durable/package.blood) package stores tasks, events and webhook subscriptions in a directory. See [`examples/restart`](../examples/restart/main.blood) for a server that asks a question as a task and emits an event on receiving the answer. To try it, run `blood build restart.main -o build/restart` and start `build/restart` in a directory you control. Restart in the same directory while the task is waiting, then send `tasks/update` with its id.
+The optional [`durable`](../durable/package.blood) package stores tasks, events and webhook subscriptions in a directory. See [`examples/restart`](../examples/restart/main.blood) for a server that asks a question as a task and emits an event on receiving the answer. To try it, run `blood build restart.main -o build/restart` and start `build/restart` in a directory you control. Restart in the same directory while the task is waiting, then send `tasks/update` with its id.
 
-Add `mcp-durable` next to `mcp` in your dependencies. This workspace uses [these declarations](../examples/restart/package.blood). When fetching from Git, use the same revision of the SDK for both, with path `durable` for the second, and grant `[.Fs]` via `["mcp-durable", "kv"]`. Replace `mcp.Local` with these three providers and handle `durable.OpenError` at startup.
+Add `durable` next to `mcp` in your dependencies. This workspace uses [these declarations](../examples/restart/package.blood). When fetching from Git, use the same revision of the SDK for both, with path `durable` for the second, and grant `[.Fs]` via `["durable", "kv"]`. Replace `mcp.Local` with these three providers and handle `durable.OpenError` at startup.
 
 ```blood
 provide { std.sys.Host, std.tasks.PoolTasks, durable.Store("my-state"), durable.Services, mcp.Webhooks.Off, MyHandler } {
