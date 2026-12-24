@@ -4,7 +4,7 @@ import { createServer, type Server, type ServerResponse } from "node:http";
 import { post } from "./rpc";
 
 export type Mode = "ok" | "slow" | "fail" | "cut" | "gone" | "hang";
-export interface Delivery { path: string; id: string; subscription: string; body: any; at: number; signed: (secret: string) => boolean; answer: (mode: Mode) => Promise<void> }
+export interface Delivery { path: string; id: string; subscription: string; body: any; at: number; /** When it was signed, in whole seconds, as its header says. */ stamp: number; signed: (secret: string) => boolean; answer: (mode: Mode) => Promise<void> }
 
 const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -18,7 +18,7 @@ export async function receiver(got: (d: Delivery) => void, challenged: (path: st
     if (body.type === "verification") { if (challenged(q.url!)) reply(200, { challenge: body.challenge }); return; }
     const h = q.headers as Record<string, string>;
     got({
-      path: q.url!, id: h["webhook-id"], subscription: h["x-mcp-subscription-id"], body, at: performance.now(),
+      path: q.url!, id: h["webhook-id"], subscription: h["x-mcp-subscription-id"], body, at: performance.now(), stamp: Number(h["webhook-timestamp"]),
       signed(secret) {
         const sum = createHmac("sha256", Buffer.from(secret.slice(6), "base64")).update(`${h["webhook-id"]}.${h["webhook-timestamp"]}.`).update(raw).digest("base64");
         return (h["webhook-signature"] ?? "").split(" ").includes(`v1,${sum}`);
