@@ -111,7 +111,8 @@ pub fn Client.read_directory(c: Client, uri: str, limits: Limits = Limits {}) ->
     let w = std.json.Writer.new()
     w.object { mut o => o.field_str("uri", uri) }
     for v in list_all(c, "resources/directory/read", "resources", limits, w.finish())? {
-        if mcp.read_resource(v) is .Some(r) { out.push(r) }
+        let .Some(r) = mcp.read_resource(v) else { fail .Protocol("resources/directory/read returned an invalid resource") }
+        out.push(r)
     }
     out
 }

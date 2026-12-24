@@ -557,6 +557,11 @@ def test_task_fakes():
     check("another task's result is not taken", r.code == 1 and "another task" in r.err, r)
     r, _ = go(tasks_that(lambda n: task("completed")))
     check("a result that is missing is an error", r.code == 1 and "not a task" in r.err, r)
+    r, _ = go(tasks_that(lambda n: task("completed", result={"content": [{"type": "extra"}]})))
+    check("a completed task cannot lose a result block", r.code == 1 and "not a task" in r.err, r)
+    with fake(lambda h, m: h.result(m, content={})) as s:
+        r = run("task", s.url, tasks_on=True, how="wait", tool="t")
+        check("start_tool checks direct answers too", r.code == 1 and "content" in r.err, r)
     with fake(tasks_that(lambda n: DONE)) as s:
         r = run("task", s.url, how="call", tool="t")
         check("a task nobody asked for is an error", r.code == 1 and "unexpected result type task" in r.err and len(s.asked) == 1, r)
@@ -613,12 +618,28 @@ def test_event_fakes():
         h.note(m, "events/active", cursor="1", truncated=False, **beat)
         h.note(m, "events/event", sub=99, **event, cursor="2")
         h.note(m, "events/event", **{**event, "name": "other"}, cursor="3")
-        h.note(m, "events/event", **{**event, "data": 5}, cursor="4")
         h.note(m, "events/event", **event, cursor="5")
         h.finish(m)
     with fake(picky) as s:
         r = run("events", s.url, name="n")
         check("only this stream's events count", r.lines == ["active gap=false cursor=true", 'event n {"a":1} at=true meta=', "ended by server", "cursor 5", "bye"], r)
+
+    def malformed(h, m):
+        h.stream()
+        h.note(m, "events/active", cursor="1", truncated=False, **beat)
+        h.note(m, "events/event", **{**event, "data": 5}, cursor="4")
+        h.note(m, "events/heartbeat", cursor="5")
+        h.finish(m)
+    with fake(malformed) as s:
+        r = run("events", s.url, name="n")
+        check("the stream stops before a malformed event", "broke: the server does not speak MCP" in r.out and "cursor 1" in r.lines and "quiet" not in r.lines, r)
+    with fake(lambda h, m: h.result(m, events=[{"name": "n", "inputSchema": {}, "delivery": {}}])) as s:
+        r = run("poll", s.url, name="n", list=True, times=0)
+        check("an unreadable event type fails the list", r.code == 1 and "events/list" in r.err, r)
+    for events in [{}, [event, {"name": "n"}]]:
+        with fake(lambda h, m: h.result(m, events=events, cursor="c")) as s:
+            r = run("poll", s.url, name="n")
+            check("a poll cannot advance past bad events", r.code == 1 and "event" in r.err, r)
 
     def slow(h, m):
         h.stream()

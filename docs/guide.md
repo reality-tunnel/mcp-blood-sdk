@@ -373,6 +373,8 @@ provide { http.Client.Reactor(mcp.client.reach(url)), mcp.client.App.Quiet, mcp.
 
 - One `Client` can be shared by many threads. Make one for each server.
 - `list_tools`, `list_resources`, `list_templates` and `list_prompts` fetch every page. `call_tool`, `read`, `get_prompt`, `complete` and `discover` do what they say.
+- A missing array, an unreadable item or an unknown content block fails the whole typed call with `Failure.Protocol`. An empty `content` array is valid. Older servers may omit `resultType`. To inspect a result the SDK cannot represent, use `Client.call` from the start. Repeating a tool call may repeat its effects.
+- Lists fail on malformed entries. Exceptions that the client filters with `App.warn` include invalid HTTP header mappings and invalid skills.
 - A tool that fails returns a result with `is_error`, for the model to read. Everything else that goes wrong is a `mcp.client.Failure`.
 - `reach(url)` allows `https` to public addresses, or this machine if that is where the server is. Servers tell clients where to sign in, so do not replace it with something looser.
 - A result that does not fit the output schema its tool declared is a `Failure`. The client knows the schema once you have called `list_tools`.
@@ -495,7 +497,7 @@ c.stream_events("note.saved", args, mcp.client.Since { cursor: last.clone() }) {
 }?
 ```
 
-A stream that breaks is `Failure.Network`. Wait a moment, and call `stream_events` again with the newest cursor. If the server takes your access away, that is `Failure.Rpc`.
+A malformed event fails the poll or stream with `Failure.Protocol`. Keep the last cursor you processed. A stream that breaks is `Failure.Network`. Wait a moment, and call `stream_events` again with the newest cursor. If the server takes your access away, that is `Failure.Rpc`.
 
 ### Webhooks
 

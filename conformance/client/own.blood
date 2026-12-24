@@ -73,6 +73,10 @@ fn steps(c: mcp.client.Client, context: std.json.Value)
         let what = if w.len() > 1 { w[1].clone() } else { "" }
         let ended: Result<str, mcp.client.Failure> = match w[0] {
             "tools" => match (try c.list_tools()) { .Ok(all) => .Ok("${all.len()}"), .Err(e) => .Err(e) },
+            "resources" => match (try c.list_resources()) { .Ok(all) => .Ok("${all.len()}"), .Err(e) => .Err(e) },
+            "templates" => match (try c.list_templates()) { .Ok(all) => .Ok("${all.len()}"), .Err(e) => .Err(e) },
+            "prompt" => match (try c.get_prompt(what)) { .Ok(r) => .Ok("${r.messages.len()}"), .Err(e) => .Err(e) },
+            "complete" => match (try c.complete(.Prompt(what), "arg", "")) { .Ok(r) => .Ok("${r.values.len()}"), .Err(e) => .Err(e) },
             "prompts" => match (try c.list_prompts()) { .Ok(all) => .Ok("${all.len()}"), .Err(e) => .Err(e) },
             "skills" => match (try c.list_skills()) { .Ok(all) => .Ok("${all.len()}"), .Err(e) => .Err(e) },
             "skill" => match (try c.get_skill(what)) { .Ok(s) => .Ok(s.name()), .Err(e) => .Err(e) },

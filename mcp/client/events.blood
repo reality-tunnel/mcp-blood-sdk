@@ -49,8 +49,7 @@ pub fn Client.list_events(c: Client) -> Vec<mcp.EventType>
     let seen: Vec<Mirrored> = []
     for v in list_all(c, "events/list", "events")? {
         let .Some(t) = read_event_type(v) else {
-            App.warn("ignored an event type without a name or an input schema")
-            continue
+            fail .Protocol("events/list returned an invalid event type")
         }
         let mirrors = mcp.mirrors_of(std.json.Value.parse(t.input_schema) ?? .Null) catch {
             mcp.BadMirror { reason } => {
@@ -74,9 +73,13 @@ pub fn Client.poll_events(c: Client, name: str, args: std.json.Value, since: Sin
     let more: str = if max == 0 { "" } else { ",\"maxEvents\":$max" }
     let r = ask_events(c, "events/poll", name, args, event_params(name, args, since, more)?)?
     let .Some(all) = r.get_view("events") else { fail .Protocol("the answer to events/poll has no events") }
+    if !all.is_array() { fail .Protocol("events/poll must return an array of events") }
     let events: Vec<mcp.Event> = []
     for i in 0..all.len() {
-        if all.at_view(i) is .Some(v) { if read_event(v, name) is .Some(e) { events.push(e.clone()) } }
+        let .Some(v) = all.at_view(i) else { fail .Protocol("events/poll omitted an event") }
+        let .Some(e) = event_of(v) else { fail .Protocol("events/poll returned an invalid event") }
+        if e.name != name { fail .Protocol("events/poll returned an event of another type") }
+        events.push(e)
     }
     let cursor = mcp.text_field(r, "cursor")
     let gap = is_gap(r, since.cursor, cursor)
@@ -145,6 +148,7 @@ priv fn stream_once(c: Client, name: str, args: std.json.Value, params: str, mut
     let open = std.time.Timer.start()
     let late = false
     let warned = false
+    let malformed = false
     let got = follow_for(c, "events/stream", params, event_headers(c, name, args)?, patience) { id, method, p =>
         if !r.active && patience.first_ms > 0 && open.elapsed_ms() > patience.first_ms {
             late = true
@@ -174,7 +178,17 @@ priv fn stream_once(c: Client, name: str, args: std.json.Value, params: str, mut
         }
         if !r.active { return true }
         match method {
-            "notifications/events/event" => if read_event(p, name) is .Some(e) { each(.Event { event: e.clone(), cursor }) } else { true },
+            "notifications/events/event" => {
+                let .Some(e) = event_of(p) else {
+                    malformed = true
+                    return false
+                }
+                if e.name != name {
+                    App.warn("ignored an event that was not subscribed to")
+                    return true
+                }
+                each(.Event { event: e, cursor })
+            }
             "notifications/events/heartbeat" => each(.Quiet { cursor }),
             "notifications/events/error" => each(.Trouble(error_in(p))),
             "notifications/events/terminated" => {
@@ -184,6 +198,7 @@ priv fn stream_once(c: Client, name: str, args: std.json.Value, params: str, mut
             _ => true,
         }
     }?
+    if malformed { fail .Protocol("invalid event on the stream") }
     if r.ended is .Some(e) { fail .Rpc(e.clone()) }
     if r.slower { return .None }
     if late || (got is .Some(_) && !r.active) { fail .Protocol("it never confirmed the subscription") }
@@ -317,7 +332,7 @@ priv fn ask_events(c: Client, method: str, name: str, args: std.json.Value, para
         }
         .Err(e) => fail e,
     }
-    if (mcp.text_field(r, "resultType") ?? "complete") != "complete" { fail .Protocol("unexpected result type for $method") }
+    require_complete(r, method)?
     r
 }
 
@@ -338,7 +353,11 @@ priv fn time_in(v: std.json.Value, key: str) -> Option<std.time.Timestamp> {
 priv fn read_event_type(v: std.json.Value) -> Option<mcp.EventType> {
     let .Some(name) = mcp.text_field(v, "name") else { return .None }
     let .Some(schema) = v.get_view("inputSchema") else { return .None }
+    if !schema.is_object() { return .None }
+    let .Some(delivery) = v.get_view("delivery") else { return .None }
+    if !delivery.is_array() { return .None }
     let ways = texts(v, "delivery")
+    if ways.len() != delivery.len() { return .None }
     let t = mcp.EventType {
         name, title: mcp.text_field(v, "title") ?? "", description: mcp.text_field(v, "description") ?? "", input_schema: schema.encode(),
         poll: ways.contains("poll"), push: ways.contains("push"), webhook: ways.contains("webhook"),
@@ -346,14 +365,6 @@ priv fn read_event_type(v: std.json.Value) -> Option<mcp.EventType> {
     if v.get_view("payloadSchema") is .Some(p) { t.payload_schema = p.encode() }
     if v.get_view("_meta") is .Some(m) { t.meta = m.encode() }
     .Some(t)
-}
-
-/// An event called `name`. An empty `name` takes any.
-priv fn read_event(v: std.json.Value, name: str) -> Option<mcp.Event> needs { App } {
-    let e = event_of(v)
-    if e is .Some(got) { if name.is_empty() || got.name == name { return .Some(got.clone()) } }
-    App.warn("ignored an event that has no id or data, or was not subscribed to")
-    .None
 }
 
 priv fn event_of(v: std.json.Value) -> Option<mcp.Event> {
