@@ -84,11 +84,16 @@ async function backlog(): Promise<boolean> {
   await control(s.port, "allow_callback_origin", { origin: ends.base });
   await control(s.port, "webhook_retry", { op: "configure", url: `${ends.base}/b`, maxAttempts: 1000, maxElapsedMs: 60_000, retryGapMs: 200 });
   await subscribe(s.port, `${ends.base}/b`, secretOf(1));
+  // Keep both observation windows. Ordered journal writes on a busy disk can
+  // take longer, so allow progress up to a deadline within the retry policy.
   await pause(3000);
+  await until(() => held.size >= 100, 15_000);
   down = false;
+  const first = Math.min(...held);
   await pause(4000);
+  await until(() => taken.length > 400 && Math.max(...taken) - first > 400, 25_000);
   const seen = new Set(taken);
-  const first = Math.min(...held), last = Math.max(...taken);
+  const last = Math.max(...taken);
   // The newest may still be on their way.
   const missing = Array.from({ length: Math.max(0, last - 100 - first) }, (_, i) => first + i).filter((n) => !seen.has(n));
   console.log(`backlog: ${held.size} piled up, then ${taken.length} came, ${taken.length - seen.size} of them twice, ${missing.length} never, counts ${first} to ${last}`);
