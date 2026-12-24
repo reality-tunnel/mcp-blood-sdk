@@ -134,7 +134,21 @@ priv linear struct Listener {
     filter: Filter,
     /// The last revision sent, by task.
     told: Map<str, u64>,
+    /// Whether the acknowledgment is out. Until then nothing else may be, and what changes is kept in `early`.
+    acked: bool,
+    early: Vec<str>,
     out: std.sync.Sink<Frame>,
+}
+
+/// As many as wait in the queue of a client that reads slowly.
+priv const MAX_EARLY: u64 = 1_024
+
+/// Passes a change on. If there is no room for it, returns false.
+priv fn Listener.tell(mut l: Listener, note: str) -> bool {
+    if l.acked { return l.out.try_send(.Notify(note.clone())) is .Ok(_) }
+    if l.early.len() >= MAX_EARLY { return false }
+    l.early.push(note.clone())
+    true
 }
 
 /// Whether the listener wants `c` and has not heard of anything newer.
@@ -185,21 +199,36 @@ pub layer Hub.Memory: Hub {
                 let wanted = s.all[i].takes(change)
                 // A listener too slow to drain its queue is cut off, so it reconnects and
                 // refetches rather than silently missing a change.
-                let keep = !wanted || s.all[i].out.try_send(.Notify(encode_change(s.all[i].id, change))) is .Ok(_)
+                let keep = !wanted || s.all[i].tell(encode_change(s.all[i].id, change))
                 if keep { i += 1 } else if move s.all.try_remove(i) is .Some(l) { Listener.close(move l) }
             }
         }
     }
 
     fn subscribe(id: str, filter: Filter, move out: std.sync.Sink<Frame>) -> u64 {
-        let _ = out.send(.Notify(encode_ack(id, filter)))
-        state.with { mut s =>
+        // It listens before it is told so, or a change in between would reach nobody. The lock is not held while the
+        // acknowledgment waits for room: over stdio all share one queue.
+        let key = state.with { mut s =>
             let key = s.next
             s.next += 1
-            let l = Listener { key, id: id.clone(), filter: filter.clone(), told: Map.new(), out: move out }
-            if s.closed { Listener.finish(move l) } else { s.all.push_linear(move l) }
+            s.all.push_linear(Listener { key, id: id.clone(), filter: filter.clone(), told: Map.new(), acked: false, early: [], out: std.sync.Sink.share(out) })
             key
         }
+        let _ = out.send(.Notify(encode_ack(id, filter)))
+        std.sync.Sink.release(move out)
+        state.with { mut s =>
+            for i in 0..s.all.len_linear() {
+                if s.all[i].key != key { continue }
+                s.all[i].acked = true
+                let keep = true
+                for note in std.mem.take(mut s.all[i].early) { keep = keep && s.all[i].tell(note) }
+                if s.closed || !keep {
+                    if move s.all.try_remove(i) is .Some(l) { if s.closed { Listener.finish(move l) } else { Listener.close(move l) } }
+                }
+                break
+            }
+        }
+        key
     }
 
     fn unsubscribe(key: u64) {
@@ -218,7 +247,11 @@ pub layer Hub.Memory: Hub {
     fn close_all() {
         state.with { mut s =>
             s.closed = true
-            while move s.all.try_remove(0) is .Some(l) { Listener.finish(move l) }
+            // Those that wait for their acknowledgment end themselves after it.
+            let i: u64 = 0
+            while i < s.all.len_linear() {
+                if !s.all[i].acked { i += 1 } else if move s.all.try_remove(i) is .Some(l) { Listener.finish(move l) }
+            }
         }
     }
 }
