@@ -313,7 +313,7 @@ Clients that run in a browser, such as some hosts of [pages](#pages), are web pa
 
 ### Other HTTP paths
 
-Set `fallback: true` in `mcp.http.Config` to serve a page, health check or webhook on the same port. Add a direct dependency on `http` as in the [tools client](../examples/tools/package.blood), then implement this method in your `mcp.Handler` layer.
+Set `fallback: true` in `mcp.http.Config` to serve a page, health check or webhook on the same port. Add a direct dependency on `http` as in the [client manifest](../README.md#standalone-client), then implement this method in your `mcp.Handler` layer.
 
 ```blood
 fn http_fallback(mut req: http.Request, _principal: str, _scopes: Vec<str>) -> http.Response {

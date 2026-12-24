@@ -78,6 +78,32 @@ Package {
 
 Then run `blood pkg lock`.
 
+### Standalone client
+
+Copy [the tools client](examples/tools/main.blood) into a new directory as `main.blood`. Save this beside it as `package.blood` and run `blood pkg lock`, then `blood build tools.main -o tools`.
+
+```blood
+Package {
+    name: "tools"
+    entry: "tools.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep {
+            name: "mcp"
+            source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "v0.3.0", path: "mcp" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+The client uses `http` directly. Its permissions belong on the `Dep`, and grants for its dependencies start at `["http", ...]`. The same applies to servers that import `http` themselves.
+
 ## Limits
 
 - Connections are cheap: `Config.max_connections` defaults to 10,000. So are slow tools that return [`.Wait`](docs/guide.md#waiting-without-a-thread) while they sleep or call another service. A handler that blocks is not: it holds a thread, and a process can run about 210 of those at once. The rest wait in line.
