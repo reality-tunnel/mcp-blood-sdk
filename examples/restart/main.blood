@@ -1,0 +1,35 @@
+/// An HTTP server on localhost. Restart it while an elicitation is open,
+/// then answer it by task id. Poll decisions from the last cursor.
+namespace restart
+
+layer Decisions: mcp.Handler needs { mcp.Events } {
+    fn info() -> mcp.Implementation { mcp.Implementation { name: "decisions", version: "1.0.0" } }
+    fn capabilities() -> mcp.Capabilities { mcp.Capabilities { tools: true, tasks: true, events: true } }
+
+    fn events(_principal: str) -> Vec<mcp.EventType> {
+        [mcp.EventType { name: "decision", description: "Someone answered a question" }]
+    }
+
+    fn tools(_cx: mcp.Context) -> Vec<mcp.Tool> {
+        [mcp.Tool { name: "ask", description: "Ask for a decision", task: .Required }]
+    }
+
+    fn call_tool(cx: mcp.Context, _name: str, _args: std.json.Value) -> mcp.ToolReply {
+        if cx.input("decision") is .None {
+            return .NeedInput(mcp.InputRequired {
+                requests: [mcp.InputRequest { key: "decision", kind: .Form {
+                    message: "Shall we continue?",
+                    schema: r#"{"type":"object","properties":{"yes":{"type":"boolean"}},"required":["yes"]}"#,
+                } }],
+            })
+        }
+        mcp.Events.emit(mcp.Event { name: "decision", data: "{}" })
+        .Done(mcp.ToolResult.text("Answer received"))
+    }
+}
+
+pub fn main() fails { durable.OpenError, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, durable.Store("decisions.db"), durable.Services, mcp.Webhooks.Off, mcp.http.Auth.Open, Decisions } {
+        mcp.http.serve(mcp.http.Config { port: 3000 })?
+    }
+}

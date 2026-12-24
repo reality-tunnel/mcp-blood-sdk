@@ -181,7 +181,7 @@ You can emit from any task that `needs { mcp.Events }`. Keep `data` small, and l
 - `mcp.Events.end` ends subscriptions yourself, `report_gap` says that events were missed, and `report_error` says that the upstream is failing for now.
 - Set `replay: false` for events that cannot be caught up on. They cannot be polled.
 
-`EventLog.Memory` keeps the newest few thousand events. A client that reconnects after a restart is told that it may have missed some. To avoid that, write an `EventLog` layer over a database or message bus. It has three operations.
+`EventLog.Memory` keeps the newest few thousand events. A client that reconnects after a restart is told that it may have missed some. For replay after a restart, use [durable storage](#durable-storage) or write an `EventLog` layer over a database or message bus.
 
 ### Webhooks
 
@@ -198,11 +198,38 @@ layer OurCallbacks: mcp.Webhooks needs { mcp.Webhooks } {
 }
 ```
 
-Subscriptions live in memory for at most `Options.webhook_max_ttl`, and clients renew them. The first renewal after a restart brings a subscription back.
+With `LocalWithWebhooks`, subscriptions live in memory for at most `Options.webhook_max_ttl`, and clients renew them. The first renewal after a restart brings a subscription back.
 
 An endpoint accepts a delivery with any 2xx status. If it answers `204`, it must not send `Transfer-Encoding` or a `Content-Length` other than 0 with it: Blood's HTTP client refuses that, so the event would be sent again. `200` always works.
 
 Not implemented, and optional in the extension: subscriptions that never expire, `v1a` signatures, and the well-known receiver document.
+
+## Durable storage
+
+The optional [`mcp-durable`](../durable/package.blood) package stores tasks, events and webhook subscriptions in a directory. See [`examples/restart`](../examples/restart/main.blood) for a server that asks a question as a task and emits an event on receiving the answer. To try it, run `blood build restart.main -o build/restart` and start `build/restart` in a directory you control. Restart in the same directory while the task is waiting, then send `tasks/update` with its id.
+
+Add `mcp-durable` next to `mcp` in your dependencies. This workspace uses [these declarations](../examples/restart/package.blood). When fetching from Git, use the same revision of the SDK for both, with path `durable` for the second, and grant `[.Fs]` via `["mcp-durable", "kv"]`. Replace `mcp.Local` with these three providers and handle `durable.OpenError` at startup.
+
+```blood
+provide { std.sys.Host, std.tasks.PoolTasks, durable.Store("my-state"), durable.Services, mcp.Webhooks.Off, MyHandler } {
+    mcp.stdio.serve(mcp.stdio.Config {})?
+}
+```
+
+For webhooks, replace `mcp.Webhooks.Off` with `http.DnsLookup, mcp.Webhooks.Send`, and use an HTTP authentication layer that gives each caller a stable, distinct name. Keep the same authentication policy on restart. Treat unnamed task ids like secrets. Use a separate directory for each server and trust boundary.
+
+### What comes back
+
+- Completed results, errors and cancellations remain visible to the original caller until the original expiry. A task asking for input keeps its open questions, earlier answers, tool state and original caller scopes. A resumed tool should check current access itself if it can change. A task queued, running or parked on I/O becomes `failed` on restart. Its external effects are unknown. Repeating it is an application decision.
+- Cursors, including a cursor issued before the first event, keep their meaning. The log drops the oldest 4,096 entries on reaching 8,192, just like the memory layer. Gaps still occur when a reader falls behind that far.
+- Webhooks keep their expiry, rotation window, backlog and retry schedule. A POST may have reached its destination just before a crash. The receiver should deduplicate by `webhook-id` before acknowledging. An unacknowledged POST may return with the same id, subject to expiry, termination and the retry policy. Pending messages have already passed subscription authorization. End subscriptions explicitly on revocation. Callback challenge limits survive, while a new subscription or renewal may have to prove its URL again.
+- Open connections, stream subscriptions, listeners and waits belong to one process. Reconnect with the last cursor. Handler state and external side effects are separate from SDK commits. A task that emitted an event can fail after the event committed.
+
+### Operating the store
+
+Use a trusted local parent directory. The store creates the last directory with mode `0700` and refuses a symlink or group/other permission bits there. One running process owns it. Keep its whole contents private, including backups, old tables and write-ahead logs. **Data is plaintext**, including current and previous webhook signing secrets, callback URLs, task arguments, answers and results. Deletion and expiry do not securely erase historical bytes. Use encrypted storage where appropriate, restrict backup access, and rotate secrets after exposure. Stop the server before copying the directory. Restoring a backup can replay old messages and restore old grants.
+
+Blood's `kv` provides a checksummed write-ahead log. The server waits for ordered writes before acknowledging a change. This targets process crashes, including SIGKILL. Recent writes can be lost on power failure. Keep the wall clock accurate for deadlines across restarts. The server loads live records into memory at startup and keeps the usual in-memory limits. Budget extra space for log files, especially with slow webhook receivers. A storage read, decode or commit failure during service operation stops the process because the SDK cannot safely proceed with an uncertain commit. Check disk space, permissions and ownership before restarting.
 
 ## Pages
 
