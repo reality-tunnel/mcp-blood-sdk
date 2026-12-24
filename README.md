@@ -87,7 +87,7 @@ Then run `blood pkg lock`.
 
 ## Speed
 
-On an Apple M2, a small tool call over HTTP takes about 32 µs of CPU, against 84 µs with the official Rust SDK, 146 µs with TypeScript and 235 µs with Go. Slow tools keep up with the others too, as long as they use `.Wait`. See [the benchmark](bench/README.md).
+On an Apple M2, a small tool call over HTTP takes about 26 µs of CPU, against 85 µs with the official Rust SDK, 149 µs with TypeScript and 237 µs with Go. Slow tools keep up with the others too, as long as they use `.Wait`. See [the benchmark](bench/README.md).
 
 ## Project
 
