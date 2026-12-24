@@ -25,20 +25,38 @@ pub fn Held.release(h: Held, parking: Parking) needs { Hub, Events } {
     }
 }
 
+@derive(Copy)
+priv enum BackgroundWorker { Driver, Events, Task, Webhook }
+
 /// Runs tasks, holds calls that wait, and delivers events until `stop`. Transports run this beside their requests.
 pub fn background(options: Options, parking: Parking, stop: std.sync.Atomic<bool>)
     needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let caps = Handler.capabilities()
+    // Blood 0.0.21 rejects a fork after a conditional loop of forks when
+    // several services share one journal (BIR UseUninit). Use one fork site.
+    // Each thread claims a role once, before handling any work.
+    let workers: Vec<BackgroundWorker> = [.Driver]
+    if caps.tasks {
+        for _i in 0..std.num.max(options.task_workers, 1) { workers.push(.Task) }
+    }
+    if caps.events {
+        workers.push(.Events)
+        for _i in 0..options.webhook_workers { workers.push(.Webhook) }
+    }
+    let next = std.sync.Atomic.new(0u64)
     scope {
         let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        all.push_linear(fork { drive_waits(options, parking, stop) })
-        if caps.tasks {
-            for _i in 0..std.num.max(options.task_workers, 1) { all.push_linear(fork { work_tasks(options, parking, stop) }) }
-        }
-        if caps.events {
-            all.push_linear(fork { work_events(stop) })
-            for _i in 0..options.webhook_workers { all.push_linear(fork { work_webhooks(stop) }) }
+        for _i in 0..workers.len() {
+            all.push_linear(fork {
+                let i = next.fetch_add(1, .Relaxed)
+                match workers[i] {
+                    .Driver => drive_waits(options, parking, stop),
+                    .Events => work_events(stop),
+                    .Task => work_tasks(options, parking, stop),
+                    .Webhook => work_webhooks(stop),
+                }
+            })
         }
         for t in move all { t.join_ok() }
     }
