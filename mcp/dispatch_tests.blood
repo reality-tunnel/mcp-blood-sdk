@@ -169,6 +169,16 @@ test "messages are read strictly" {
     }
 }
 
+test "the last params wins and keeps exact numbers and duplicate members" {
+    let raw = r#"{"jsonrpc":"2.0","params":false,"params":{"n":1.00000000000000000001,"n":1e2},"id":3,"method":"m"}"#
+    let parsed = try parse_message(raw)
+    assert parsed is .Ok(.Request { .. })
+    if parsed is .Ok(.Request { params, .. }) {
+        assert params.encode() == r#"{"n":1.00000000000000000001,"n":1e2}"#
+    }
+    assert (try parse_message(r#"{"jsonrpc":"2.0","params":{},"params":false,"method":"m"}"#)).is_err()
+}
+
 test "messages never contain line breaks" {
     assert encode_result("1", "{\n\r\n}") == r#"{"jsonrpc":"2.0","id":1,"result":{   }}"#
     assert encode_notification("a\nb", "{\n}") == r#"{"jsonrpc":"2.0","method":"a\nb","params":{ }}"#

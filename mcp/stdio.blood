@@ -237,7 +237,9 @@ priv fn take_message(line: [u8], out: std.sync.Channel<mcp.Frame>, jobs: std.syn
                 refuse(out, .Some(id), mcp.RpcError { code: mcp.INVALID_REQUEST, message: "A request with this id is still running" })
                 return
             }
-            match move jobs.try_send(Job { call: mcp.Call { id: id.clone(), method, params }, gone: move gone }) {
+            // Keep the parser's buffers on this thread. Passing them to workers
+            // grew resident memory under sustained stdio load on Blood 0.0.21.
+            match move jobs.try_send(Job { call: mcp.Call { id: id.clone(), method, params: params.clone() }, gone: move gone }) {
                 .Ok(_) => (),
                 .Err(.Closed { item }) => Job.close(move item),
                 .Err(.Full { item }) => {
