@@ -369,9 +369,11 @@ def test_nonces():
     s = run("auth/twice", "client", context=SECRET, dpop=True, nonces="token mcp", lasts=1)
     # Both sides share an origin here, so only the very first request lacks a nonce.
     check("nonces are remembered, and learned from every answer", s.out == OK and len(s.forms) == 3 and len(s.shown) == 3, (s.out, len(s.forms), len(s.shown)))
-    s = run("auth/crowd", "client", context=SECRET, dpop=True, nonces="token mcp", lasts=25)
+    # These tokens end after so many calls, and not after a time. With fewer, a slow machine may let the other threads
+    # use up a token before the one that got it has its turn, again and again.
+    s = run("auth/crowd", "client", context=SECRET, dpop=True, nonces="token mcp", lasts=60)
     check("8 threads get through with nonces that work once", "failed 0" in s.out, (s.out, s.err[:300]))
-    check("asking for a nonce does not cause signing in", 8 <= s.issued <= 20, s.issued)
+    check("asking for a nonce does not cause signing in", 4 <= s.issued <= 12, s.issued)
     s = run("auth/twice", "client", context=SECRET, dpop=True, nonces="mcp", never="mcp")
     check("one more try at the server, not more", failed(s, "another nonce") and len(s.shown) == 4 and s.issued == 1, (s.out, len(s.shown), s.issued))
     s = run("auth/twice", "client", context=SECRET, dpop=True, nonces="token", never="token")

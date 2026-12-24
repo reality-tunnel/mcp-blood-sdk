@@ -89,7 +89,7 @@ class Issuer(ThreadingHTTPServer):
     def __init__(self, *keys, **change):
         super().__init__(("127.0.0.1", 0), Handler)
         self.base = f"http://127.0.0.1:{self.server_port}"
-        self.jwks, self.asked, self.down = [k.jwk for k in keys], [], False
+        self.jwks, self.asked, self.down, self.slow = [k.jwk for k in keys], [], False, 0
         self.about = {"issuer": self.base, "jwks_uri": self.base + "/keys", **change}
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -107,6 +107,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         s = self.server
         s.asked.append(self.path)
+        time.sleep(s.slow)
         v = {"/.well-known/oauth-authorization-server": s.about, "/keys": {"keys": s.jwks}}.get(self.path)
         data = json.dumps(v).encode()
         self.send_response(503 if s.down else 200 if v else 404)
@@ -224,6 +225,41 @@ def test_keys():
         check("20 first callers make it fetch the keys once", got == [200] * 20 and issuer.asked.count("/keys") == 1, (got, issuer.asked))
         issuer.down = True
         check("it needs no authorization server afterwards", status_of(ask(server.port, issuer.token(key, sub="bob"))) == 200)
+    finally:
+        server.stop()
+    # Everybody can make up a token with the name of a key that is not known yet, and that must not cost a thread.
+    issuer = Issuer(key)
+    server = Server(GATE, extra=["--tokens", issuer.base])
+    try:
+        good = issuer.token(key)
+        first = status_of(ask(server.port, good))
+        time.sleep(31)
+        issuer.slow = 3
+        made_up = issuer.token(key, head={"kid": "made up"})
+        took = []
+
+        def call(token):
+            start = time.time()
+            status = status_of(ask(server.port, token, scheme="Bearer"))
+            took.append((status, time.time() - start))
+
+        threads = [threading.Thread(target=call, args=(made_up,)) for _ in range(30)]
+        [t.start() for t in threads]
+        time.sleep(0.5)
+        start = time.time()
+        ok = status_of(ask(server.port, issuer.token(key, sub="carol")))
+        waited = time.time() - start
+        [t.join() for t in threads]
+        slow = sum(1 for _, s in took if s > 1)
+        check("made-up tokens hold up one thread at most", first == 200 and slow <= 1 and ok == 200 and waited < 1, (first, slow, ok, waited))
+    finally:
+        server.stop()
+    # Nor when there are no keys at all, after the first try.
+    issuer = Issuer(key, jwks_uri=None)
+    server = Server(GATE, extra=["--tokens", issuer.base])
+    try:
+        first = status_of(ask(server.port, issuer.token(key)))
+        check("without keys, callers are told at once", first == 503 and all(status_of(ask(server.port, issuer.token(key, sub=str(i)))) == 503 for i in range(5)) and len(issuer.asked) <= 3, (first, issuer.asked))
     finally:
         server.stop()
     for what, change in {"metadata about another server": {"issuer": "https://auth.example"}, "keys that anybody could change on the way": {"jwks_uri": "http://auth.example/keys"}, "no keys": {"jwks_uri": None}}.items():

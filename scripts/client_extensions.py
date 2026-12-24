@@ -76,7 +76,7 @@ class Shelf(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, skills, texts, extensions):
-        self.skills, self.texts, self.extensions, self.asked = skills, texts, extensions, []
+        self.skills, self.texts, self.extensions, self.asked, self.ttl, self.later, self.swap = skills, texts, extensions, [], 0, None, None
         super().__init__(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server_port}/mcp"
@@ -92,7 +92,12 @@ class Handler(BaseHTTPRequestHandler):
         q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         s, p = self.server, q["params"]
         s.asked.append(q["method"])
-        fresh = {"resultType": "complete", "ttlMs": 0, "cacheScope": "private"}
+        fresh = {"resultType": "complete", "ttlMs": s.ttl, "cacheScope": "private"}
+        # The skill changes once both of its files have been read.
+        if s.later and s.asked.count("resources/read") == 2 and q["method"] != "resources/read":
+            s.skills, s.texts = s.later
+        if s.swap and "resources/read" in s.asked:
+            s.skills = s.swap
         result = {
             "server/discover": lambda: {"supportedVersions": ["2026-07-28"], "capabilities": {"resources": {}, "extensions": s.extensions}},
             "skills/list": lambda: {"skills": s.skills},
@@ -141,6 +146,20 @@ def test_others():
     said, _ = go(s.url, "load skill://a/SKILL.md", "dir skill://a")
     check("a skill that is made up as it is read can be loaded", said["load skill://a/SKILL.md"] == str(len(text)), said)
     check("directories are only asked for where they are offered", "does not list directories" in said["dir skill://a"], said)
+    # Everything is fresh for a minute, and the skill changes in between.
+    old, new = md("a"), md("a", "version: 2\n")
+    s = Shelf([entry("skill://a", old, [("x", "old")])], {"skill://a/SKILL.md": old, "skill://a/x": "old"}, ours)
+    s.ttl, now = 60_000, {"skill://a/SKILL.md": new, "skill://a/x": "newer"}
+    s.later = ([entry("skill://a", new, [("x", "newer")], frontmatter={"name": "a", "description": "d", "version": 2})], now)
+    said, _ = go(s.url, "load skill://a/SKILL.md x", "skills", "load skill://a/SKILL.md x again", "forget", "skill skill://a/SKILL.md", "load skill://a/SKILL.md x once more")
+    check("what is kept fits together", said["load skill://a/SKILL.md x"] == "3" == said["load skill://a/SKILL.md x again"], (said, s.asked))
+    check("  and so does what is new", said["load skill://a/SKILL.md x once more"] == "5", (said, s.asked))
+    # The entry was kept, and the files are new: the first try says so, and the next one gets it right.
+    s = Shelf([entry("skill://a", old)], {"skill://a/SKILL.md": new}, ours)
+    s.ttl, s.later = 60_000, None
+    s.swap = [entry("skill://a", new, frontmatter={"name": "a", "description": "d", "version": 2})]
+    said, _ = go(s.url, "load skill://a/SKILL.md", "load skill://a/SKILL.md SKILL.md again")
+    check("a skill that changed is noticed, and its new entry works at once", "is not what its entry describes" in said["load skill://a/SKILL.md"] and said["load skill://a/SKILL.md SKILL.md again"] == str(len(new)), (said, s.asked))
     s = Shelf([], {}, {})
     said, _ = go(s.url, "skills")
     check("a server without skills is not asked for them", "has no skills" in said["skills"] and "skills/list" not in s.asked, (said, s.asked))

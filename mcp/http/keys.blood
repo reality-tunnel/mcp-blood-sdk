@@ -45,8 +45,13 @@ priv fn keys_for(rules: TokenRules, ring: std.sync.Mutex<KeyRing>, turn: std.syn
 {
     let have = pick(ring, head)
     if !have.is_empty() && !is_old(ring) { return have }
-    // One thread fetches. The others wait, unless what they have will do.
-    if have.is_empty() { let _ = turn.with { mut _t => refresh(rules, ring) } } else { let _ = turn.try_with { mut _t => refresh(rules, ring) } }
+    // One thread fetches, and only the very first callers wait for it. Afterwards that would let anybody tie up the
+    // whole server while the other one is slow: it takes no more than a token with the name of an unknown key.
+    if ring.with({ mut r => r.tried_ns == 0 }) { turn.with { mut _t => refresh(rules, ring) } } else {
+        let mine = turn.try_with { mut _t => refresh(rules, ring) }
+        // Perhaps the key is a new one that is just being fetched, so this says nothing against the token.
+        if have.is_empty() && mine is .None { fail NoKeys {} }
+    }
     let age = ring.with { mut r => if r.got_ns == 0 { std.u64.MAX } else { elapsed(r.got_ns) } }
     if age > STALE_NS { fail NoKeys {} }
     pick(ring, head)

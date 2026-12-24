@@ -49,10 +49,10 @@ pub fn Client.load_skill(c: Client, skill: mcp.Skill, limits: Limits = Limits {}
     fails { Failure }
 {
     let data = c.skill_file(skill, "SKILL.md", limits)?
-    let text = std.text.from_utf8(data) catch { std.Malformed { .. } => fail changed(skill, "SKILL.md is not text") }
-    let front = mcp.read_frontmatter(text) catch { mcp.BadSkill { reason } => fail changed(skill, reason) }
+    let text = std.text.from_utf8(data) catch { std.Malformed { .. } => fail changed(c, skill, "SKILL.md is not text") }
+    let front = mcp.read_frontmatter(text) catch { mcp.BadSkill { reason } => fail changed(c, skill, reason) }
     if !mcp.same_json(std.json.Value.parse(front) ?? .Null, std.json.Value.parse(skill.frontmatter) ?? .Null) {
-        fail changed(skill, "the frontmatter of SKILL.md is not that of the entry")
+        fail changed(c, skill, "the frontmatter of SKILL.md is not that of the entry")
     }
     text
 }
@@ -68,20 +68,35 @@ pub fn Client.skill_file(c: Client, skill: mcp.Skill, path: str, limits: Limits 
     let uri = file_uri(skill, path)?
     let want: Option<mcp.SkillFile> = .None
     if skill.files is .Some(files) {
-        let .Some(at) = files.find_index({ f => f.uri == uri }) else { fail changed(skill, "$path is not one of its files") }
+        let .Some(at) = files.find_index({ f => f.uri == uri }) else { fail changed(c, skill, "$path is not one of its files") }
         want = .Some(files[at].clone())
     }
+    let data = read_whole(c, uri, limits)?
+    let .Some(f) = want else {
+        if data.len() > mcp.MAX_SKILL_BYTES { fail .Protocol("$path is too large") }
+        return data
+    }
+    if fits(data, f) { return data }
+    // The entry may be newer than a file that was kept.
+    forget_if(c.memo, "resources/read")
+    let again = read_whole(c, uri, limits)?
+    if !fits(again, f) { fail changed(c, skill, if again.len() != f.size { "$path has another size" } else { "$path has other content" }) }
+    again
+}
+
+priv fn fits(data: Vec<u8>, f: mcp.SkillFile) -> bool { data.len() == f.size && mcp.skill_digest(data) == f.digest }
+
+/// The bytes of a resource.
+priv fn read_whole(c: Client, uri: str, limits: Limits) -> Vec<u8>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
     let got = c.read(uri, limits)?
     let .Some(at) = got.contents.find_index({ p => p.uri == uri }) else { fail .Protocol("the answer is not about $uri") }
-    let data: Vec<u8> = match got.contents[at].body {
+    match got.contents[at].body {
         .Text(t) => std.bytes.of_str(t),
         .Blob(b) => b.clone(),
     }
-    if want is .Some(f) {
-        if data.len() != f.size { fail changed(skill, "$path has another size") }
-        if mcp.skill_digest(data) != f.digest { fail changed(skill, "$path has other content") }
-    } else if data.len() > mcp.MAX_SKILL_BYTES { fail .Protocol("$path is too large") }
-    data
 }
 
 /// What is directly inside a directory of the server, such as `Skill.root`. The entry of a skill already has all its
@@ -124,7 +139,12 @@ priv fn need_skills(c: Client, limits: Limits)
     if c.extension(mcp.SKILLS_EXTENSION, limits)? is .None { fail .Invalid("the server has no skills") }
 }
 
-priv fn changed(s: mcp.Skill, why: str) -> Failure { .Protocol("the skill ${s.uri} is not what its entry describes: $why") }
+/// The entry and the files do not fit together. Either may be an old one that was kept, so they are fetched again next time.
+priv fn changed(c: Client, s: mcp.Skill, why: str) -> Failure {
+    forget_if(c.memo, "skills/")
+    forget_if(c.memo, "resources/read")
+    .Protocol("the skill ${s.uri} is not what its entry describes: $why")
+}
 
 /// The URI of a file, given as a path from the skill's directory. It cannot lead out of there.
 priv fn file_uri(s: mcp.Skill, path: str) -> str fails { Failure } {
