@@ -40,6 +40,7 @@ lint: unit
 # A server without the network, built as people outside would, and what the compiler has to refuse
 stdio-edition: unit
     scripts/stdio_edition.sh
+    test -z "$(find build/stdio -name .git -print)"
 
 # The real programs with every use of memory checked. Blood's ownership checker has gaps, and strangers talk to these
 memory: packages

@@ -25,16 +25,16 @@ commit() {
 # A repository with the SDK as it is now, and both tags of a release
 prepare() {
   rm -rf "$work"
-  mkdir -p "$work/release" "$work/tree"
-  cp -R mcp "$work/release/mcp"
-  commit "$work/release" v0
+  mkdir -p "$repos/release" "$work/tree"
+  cp -R mcp "$repos/release/mcp"
+  commit "$repos/release" v0
   (
-    cd "$work/release"
+    cd "$repos/release"
     export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
     export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=tag.gpgSign GIT_CONFIG_VALUE_0=false
     "$root/scripts/stdio_tag.sh" v0
   )
-  git -C "$work/release" archive v0-stdio | tar -x -C "$work/tree"
+  git -C "$repos/release" archive v0-stdio | tar -x -C "$work/tree"
   echo 'Workspace { members: ["mcp"] }' > "$work/tree/workspace.blood"
 }
 
@@ -50,7 +50,7 @@ tests() {
 server() {
   mkdir -p "$work/server"
   cp tests/stdio/server/main.blood "$work/server/"
-  sed "s|@SDK@|file://$work/release|" tests/stdio/server/package.blood.in > "$work/server/package.blood"
+  sed "s|@SDK@|file://$repos/release|" tests/stdio/server/package.blood.in > "$work/server/package.blood"
   cd "$work/server"
   blood pkg lock
   blood check
@@ -69,8 +69,9 @@ app() {
   echo "Package { name: \"dep\"$ffi }" > "$dir/dep/package.blood"
   source=
   if [ "$3" = external ]; then
-    commit "$dir/dep" v1
-    source=", source: .Git { url: \"file://$dir/dep\", tag: \"v1\" }"
+    mv "$dir/dep" "$repos/$1"
+    commit "$repos/$1" v1
+    source=", source: .Git { url: \"file://$repos/$1\", tag: \"v1\" }"
   else
     echo 'Workspace { members: ["dep", "app"] }' > "$dir/workspace.blood"
   fi
@@ -135,17 +136,26 @@ refusals() {
   mkdir -p "$dir"
   sed 's|fn ring(name: str) -> str {|fn ring(name: str) -> str { let _ = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {});|' \
     tests/stdio/server/main.blood > "$dir/main.blood"
-  sed "s|@SDK@|file://$work/release|" tests/stdio/server/package.blood.in > "$dir/package.blood"
+  sed "s|@SDK@|file://$repos/release|" tests/stdio/server/package.blood.in > "$dir/package.blood"
   if (cd "$dir" && blood pkg lock && blood check) > "$dir/log.txt" 2>&1; then fail "a tool used the network" "$dir/log.txt"
   elif grep -q 'add .needs { std.sys.Net }' "$dir/log.txt"; then echo "ok   refused: tool"
   else fail "the tool was refused, but for another reason" "$dir/log.txt"; fi
   [ ! -f "$work/failed" ]
 }
 
-if [ "$part" = all ]; then
+# Keep the test repositories outside the checkout. Worktree managers can mistake
+# even ignored nested repositories for additional projects.
+if [ "$#" -lt 2 ]; then
+  repos=$(mktemp -d)
+  trap 'rm -rf "$repos"' EXIT
   prepare
+else
+  repos=$2
+fi
+
+if [ "$part" = all ]; then
   # Three programs at once, and their output one after the other
-  for p in tests server refusals; do (if "$0" "$p" > "$work/$p.txt" 2>&1; then :; else touch "$work/$p.failed"; fi) & done
+  for p in tests server refusals; do (if "$0" "$p" "$repos" > "$work/$p.txt" 2>&1; then :; else touch "$work/$p.failed"; fi) & done
   wait
   code=0
   for p in tests server refusals; do
