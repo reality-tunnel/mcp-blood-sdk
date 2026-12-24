@@ -224,10 +224,11 @@ pub layer Events.Backed: Events needs { HookJournal, EventLog, std.sys.Random, s
     }
 
     fn report_gap(which: Select) {
-        let head = EventLog.head()
         let now = std.sys.Clock.now()
         let message = random_id("msg_gap_")
         state.with { mut r =>
+            // Read here, because a subscription that has gone past it meanwhile would be moved back.
+            let head = EventLog.head()
             for i in 0..r.streams.len_linear() {
                 if matches(which, r.streams[i].interest, "", r.streams[i].key) && r.streams[i].interest.replay {
                     r.streams[i].cursor = head.clone()
@@ -434,12 +435,13 @@ pub layer Events.Backed: Events needs { HookJournal, EventLog, std.sys.Random, s
         }
     }
 
-    fn deliver(key: u64, item: Option<Logged>, cursor: str, lost: bool) -> bool {
+    fn deliver(key: u64, from: str, item: Option<Logged>, cursor: str, lost: bool) -> bool {
         let now = std.sys.Clock.now()
         let message = random_id("msg_")
         state.with { mut r =>
             for i in 0..r.streams.len_linear() {
                 if r.streams[i].key == key {
+                    if r.streams[i].cursor != from { return false }
                     if lost {
                         r.streams[i].cursor = cursor.clone()
                         r.streams[i].gap = r.streams[i].interest.replay
@@ -458,6 +460,7 @@ pub layer Events.Backed: Events needs { HookJournal, EventLog, std.sys.Random, s
             }
             for i in 0..r.hooks.len() {
                 if r.hooks[i].key == key && !r.hooks[i].ended {
+                    if r.hooks[i].cursor != from { return false }
                     if lost {
                         if r.hooks[i].interest.replay {
                             let body = "{\"type\":\"gap\",\"cursor\":${cursor_json(cursor, true)}}"

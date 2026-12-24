@@ -13,11 +13,13 @@ priv fn work_events(stop: std.sync.Atomic<bool>) needs { Handler, EventLog, Even
 priv fn feed(r: Reader) needs { Handler, EventLog, Events } {
     let page = EventLog.read(r.cursor, 100)
     if page.lost {
-        let _ = Events.deliver(r.key, .None, EventLog.read(r.cursor, 0).cursor, true)
+        let _ = Events.deliver(r.key, r.cursor, .None, EventLog.read(r.cursor, 0).cursor, true)
         return
     }
     let i = r.interest.clone()
     let checked = false
+    // Where the subscription should still be. If it is not, a gap has moved it, and what was read here is out of date.
+    let at = r.cursor.clone()
     for item in page.items {
         if item.event.name == i.name {
             if !checked {
@@ -32,9 +34,10 @@ priv fn feed(r: Reader) needs { Handler, EventLog, Events } {
             }
             if Handler.event_for(i.principal, i.args, item.event) is .Some(e) {
                 let kept = Logged { event: e, cursor: item.cursor.clone() }
-                if !Events.deliver(r.key, .Some(kept), item.cursor, false) { return }
+                if !Events.deliver(r.key, at, .Some(kept), item.cursor, false) { return }
+                at = item.cursor.clone()
             }
         }
     }
-    let _ = Events.deliver(r.key, .None, page.cursor, false)
+    let _ = Events.deliver(r.key, at, .None, page.cursor, false)
 }
