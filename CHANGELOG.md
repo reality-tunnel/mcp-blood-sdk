@@ -6,6 +6,7 @@
 
 - Generated [tool inputs and structs](docs/guide.md#tools) reject unknown properties. Remove extra keys before switching to derived schemas. Existing handwritten handlers still work. When a derived tool added with `Added` shares a name with a handwritten tool, its schema and implementation both take precedence.
 - The [typed client](docs/guide.md#client) reports `Failure.Protocol` for incomplete results, incorrectly typed required fields and unknown content blocks. Return `content: []` for a successful tool call with no blocks. Use `Client.call` up front to inspect unmodeled results. Retrying a tool can repeat its side effects.
+- **High-concurrency HTTP servers** should [set a file budget](docs/guide.md#open-files). With the default `file_limit`, startup checks up to 2,048 sockets. Even on hosts with a higher limit, that allows about 900 simultaneous connections. Above the cap, new requests receive HTTP 503. On Linux, use `serve_on_host` or `Config.for_host` to read the process limit.
 - The example `tools` client now exits 3 when a tool reports `isError`. Client and RPC failures still exit 1.
 - The hello and dice examples now treat `3.0` as an integer. If you copied their old `int_arg`, use `mcp.read<i64>(value)` and handle out-of-range values.
 
@@ -13,7 +14,7 @@
 
 - `@derive(mcp.Tools)` turns a service into tools. `@derive(mcp.Schema)` generates schemas for structs and enums. Arguments arrive decoded. Test a handler directly with `Context.for_test` and `Context.close`.
 - The [stdio edition](docs/guide.md#without-the-network) needs Clock, Random, Scheduler and Stdio, with no dependency grants. `scripts/permissions.py` checks a server's permissions. The edition has its own manifest and release script.
-- [HTTP servers](docs/guide.md#http) can share a port with a fallback handler, report an assigned port before handling signals and budget open files across callers and outgoing fetches. Use `serve_on_host` to read the Linux file limit. A server that is not told its limit finds it out as it starts, up to 2,048 descriptors, so `serve` and `Server.run` with a default `max_connections` now refuse connections beyond their share of it. They keep their permission requirements.
+- [HTTP servers](docs/guide.md#http) can share a port with a fallback handler, report an assigned port before handling signals and budget open files across callers and outgoing fetches. Existing `serve` and `Server.run` keep their permission requirements.
 - The optional [durable package](docs/guide.md#durable-storage) recovers tasks, events and webhook subscriptions after a process restart. It needs a private directory and one writer. Data is plaintext and a power cut can still lose data. A commit that finds no file descriptor or disk space is tried again for five seconds before the server stops.
 - `ToolResult.both` pairs text with structured content. The client can [write complete JSON results](docs/guide.md#writing-results-as-json) for tools, resources and prompts. `Skill.file_uri` and `SkillBook.locate` map skill files to resource URIs and back.
 

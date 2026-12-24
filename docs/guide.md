@@ -482,13 +482,13 @@ Clients that run in a browser, such as some hosts of [pages](#pages), are web pa
 
 Use `mcp.http.serve_on_host(config)` for a standalone server. This calls `mcp.http.Config.for_host(move config)` before binding. For `serve_with` or `Server.bind`, call `Config.for_host` yourself. On Linux it reads the soft open-file limit from `/proc/self/limits` using `std.sys.Fs`. Elsewhere, or when procfs is unavailable, set `Config.file_limit` to your process budget if you know it. The SDK leaves process limits unchanged.
 
-With `file_limit` at zero, every entry point finds the limit out as it starts: it opens sockets until the system refuses one, at most 2,048, and closes them again. That adds about 1 ms with a limit of 256, 6 ms with 1,024 and up to 20 ms beyond, measured on a Mac, and for that long other threads of your program may find no descriptor. A limit above 2,048 counts as about 2,048 then, which is room for some 900 connections. To serve more, tell the server its limit.
+When `file_limit` is still zero at startup, the server estimates its budget by opening up to 2,048 sockets and closing them again. Other threads can run out of descriptors briefly during this check. On a Mac the check added about 1 ms with a limit of 256, 6 ms with 1,024 and up to 20 ms with higher limits. The estimate allows about 900 incoming connections even on a host that could support more. For higher concurrency, supply a budget as described above.
 
 With a known budget, the server reserves 32 descriptors for the runtime and listener, then up to a quarter of the remainder for worker pollers. Up to half the sockets left go to incoming connections, capped at `max_connections`. The rest cover active and idle fetches for `.Wait`. A single call can request many fetches. Those beyond the budget return `.Failed` individually. Allow extra space for files and sockets your own code opens by choosing a smaller `file_limit`.
 
 At the connection cap, every entry point sends HTTP 503 with `Retry-After: 1`. If the process runs out first, the server uses a spare descriptor to attempt the same reply. Other threads can still claim that descriptor first.
 
-`serve_on_host`, `serve_with`, `Server.run_on_signals`, `Server.run_on_signals_with` and `Server.run_with` log any reduction at startup and the first exhaustion to standard error. The original `serve` and `Server.run` work without file or console permissions. They respect an explicit `file_limit` and run quietly.
+`serve_on_host`, `serve_with`, `Server.run_on_signals`, `Server.run_on_signals_with` and `Server.run_with` log any reduction at startup and the first exhaustion to standard error. The original `serve` and `Server.run` work without file or console permissions. They apply the same budget without logging reductions.
 
 For example, check `ulimit -n` in the shell that starts the server. A budget of 1,024 cannot support 1,000 concurrent callers and their outgoing fetches. Set an adequate limit in the service manager before launch.
 
