@@ -121,9 +121,14 @@ priv fn settle_in(p: Parking, mut lot: Lot, move c: Parked, now: u64) needs { Wa
             .Sleep(ns) => spot.sleeps.push((i, now + ns)),
             .Over(w) => found = .Some(w),
             .Signal(name) => {
-                drop_if_gone(p, mut lot, name)
-                if Waits.take(name) is .Some(v) { found = .Some(.Signaled(v)) } else if lot.names.contains(name) {
+                // The signal and the next call may both have arrived while
+                // the driver slept. Give the registered waiter first claim.
+                // A repeated name in this same call has no spot yet.
+                if lot.names.get_cloned(name) is .Some(who) && who.0 != key { take_name(p, mut lot, name) }
+                if lot.names.contains(name) {
                     found = .Some(.Failed("Another call is waiting for this signal"))
+                } else if Waits.take(name) is .Some(v) {
+                    found = .Some(.Signaled(v))
                 } else {
                     lot.names.insert(name.clone(), (key, i))
                     spot.names.push(name)

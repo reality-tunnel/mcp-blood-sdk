@@ -35,3 +35,36 @@ test "a transport can name a wait before it starts but cannot take a live key" {
     leave(p, k)
     Parking.close(move p)
 }
+
+test "a queued signal belongs to the call already waiting for it" {
+    provide { std.sys.Host, Waits.Memory } {
+        let p = Parking.new()
+        let .Some(fetches) = move open_fetches(p) else { Parking.close(move p); assert false; return }
+        let lot = Lot {
+            fetches: move fetches, heap: std.sys.TimerHeap.new(), spots: Vec.new_linear<Option<Spot>>(), free: [], places: Map.new(), names: by_name(),
+        }
+        let call = Call { id: "1", method: "tools/call", params: .Null }
+        park(p, 1, call, Context.for_test(), Wait { on: [.Signal("a")] }, .None)
+        take_orders(p, mut lot, 0)
+        // The driver drains orders before signal notifications. Both can
+        // be waiting when it wakes, even if the signal was sent first.
+        assert Waits.signal("a", "first")
+        park(p, 2, call, Context.for_test(), Wait { on: [.Signal("a")] }, .None)
+        take_orders(p, mut lot, 1)
+        take_name(p, mut lot, "a")
+        let next = lot.names.get_cloned("a")
+        assert Waits.signal("a", "second")
+        take_name(p, mut lot, "a")
+        close_lot(move lot)
+        assert next is .Some(who) && who.0 == 2
+        for key in 1..3 {
+            let .Ok(c) = move p.ready.try_recv() else { Parking.close(move p); assert false; return }
+            let got = c.cx.woken()
+            let want = if key == 1 { "first" } else { "second" }
+            let right = c.key == key && got is .Some(all) && all[0] is .Signaled(v) && v == want
+            close_parked(move c)
+            assert right
+        }
+        Parking.close(move p)
+    }
+}

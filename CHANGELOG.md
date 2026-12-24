@@ -21,6 +21,8 @@
 ### Reliability and performance
 
 - The client counts task status retry delays against `Waiting.most`. A lost reply no longer lets a retry start after the wait has expired. A final poll or an in-flight request can still return a result.
+- `subscriptions/listen` registers the listener before acknowledging it. Changes that arrive during the acknowledgment are queued and delivered afterward.
+- A newly parked call can no longer take a queued signal from the call already waiting for it on the same transport.
 - An answer to a waiting stdio call now releases its request ID before the client can reuse it. Malformed event positions fail before advancing the client's cursor.
 - Moving request parameters and borrowing values during validation reduce copying. In isolated Linux HTTP comparisons against v0.3.0, CPU per call dropped 63% for a declared array of 1,500 rows, about 42% for a declared 64 KB escaped string and 28% for 8 KB. Small calls and 1 KB strings showed no meaningful gain. These figures describe the parsing and validation changes in isolation.
 
