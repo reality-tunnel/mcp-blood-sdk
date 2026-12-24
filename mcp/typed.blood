@@ -1,0 +1,145 @@
+/// Tools whose schemas come from their types, so that nobody writes JSON Schema by hand.
+///
+///     @derive(mcp.Tools)
+///     shareable service Sums {
+///         /// Adds two integers
+///         fn add(a: i64, b: i64) -> i64
+///     }
+///
+/// This makes the layer `Sums.Server(info)`, a whole `Handler` for a server that has only tools. For one that has
+/// more, `Sums.Added` adds the tools to the `Handler` beside it: `provide { Notes, Sums.Added }`. To do it by hand,
+/// there are `Sums.tools()` and `Sums.call(cx, name, args)`.
+///
+/// The SDK's validator checks arguments against the derived schema, as it does for one written by hand. Reading
+/// them afterwards fails only for what JSON Schema cannot say, such as a number that does not fit in 64 bits.
+namespace mcp
+
+/// What `@mcp.Schema(..)` may say about a field, or the name of an enum's variant.
+pub struct SchemaAttrs {
+    /// The name in JSON. Without it, a field has its own name, and a variant has its own in snake_case.
+    pub name: str = "",
+    pub title: str = "",
+    /// Limits of a number.
+    pub min: i64 = 0,
+    pub max: i64 = 0,
+    /// Limits of the characters in a text, or the items in a list.
+    pub min_len: i64 = 0,
+    pub max_len: i64 = 0,
+    /// A regular expression that a text must match.
+    pub pattern: str = "",
+    /// What a text is, such as `"date"`. Nothing checks it.
+    pub format: str = "",
+    /// Whether the items of a list must differ.
+    pub unique: bool = false,
+    /// The header in which HTTP clients repeat the argument: `"Region"` for `Mcp-Param-Region`.
+    pub header: str = "",
+}
+
+/// Where a value does not fit its type, as a JSON pointer, and why.
+pub struct Mismatch {
+    pub at: str,
+    pub reason: str,
+}
+
+/// A type that tools take or return as JSON. Derive it for a struct or an enum without payloads:
+///
+///     @derive(mcp.Schema)
+///     struct Search {
+///         /// What to look for
+///         @mcp.Schema(min_len: 1)
+///         words: str,
+///         limit: u32 = 20,
+///         sort: Option<Sort>,
+///     }
+///
+/// Doc comments become descriptions. A field may be left out if it is an `Option` or has a default. Properties that
+/// are not fields are refused. A field of a refined type such as `type Percent = u64 where self <= 100` has its limits.
+@deriver(
+    mcp.typed.derive_schema,
+    attrs: SchemaAttrs,
+    outputs: ["default", "const {T}_SCHEMA"],
+    uses: [
+        Mismatch, mcp.typed.join, mcp.typed.member, mcp.typed.need, mcp.typed.may, mcp.typed.set, mcp.typed.set_may, mcp.typed.has,
+        mcp.typed.put, mcp.typed.put_some, mcp.typed.text_of, mcp.typed.broken, mcp.typed.not_one_of,
+    ],
+)
+pub trait Schema {
+    /// The JSON Schema, without a description.
+    fn schema() -> str from {}
+    /// The type's doc comment. A field without one of its own is described by it.
+    fn about() -> str from {}
+    fn read(v: std.json.Value) -> Self from {} fails { Mismatch }
+    fn write(x: Self, mut w: std.json.Writer)
+}
+
+/// The JSON Schema of `T`, for `Tool.input_schema` or an `EventType`.
+pub fn schema_of<T: Schema>() -> str { T.schema() }
+
+/// Reads a `T`, such as a form that `Context.accepted` returned.
+pub fn read<T: Schema>(v: std.json.Value) -> T fails { Mismatch } { T.read(v)? }
+
+/// `x` as JSON text, for `ToolResult.json` or `Event.data`.
+pub fn json_of<T: Schema>(x: T) -> str {
+    let w = std.json.Writer.new()
+    Schema.write(x, mut w)
+    w.finish()
+}
+
+/// `why`, in the words the validator uses.
+pub fn Mismatch.text(m: Mismatch) -> str {
+    let place: str = if m.at.is_empty() { "arguments" } else { m.at.clone() }
+    "$place: ${m.reason}"
+}
+
+/// Data, and other words for it than its JSON: for the model, and for clients that show no structured content.
+pub struct Said<T> {
+    pub data: T,
+    pub text: str,
+}
+
+/// Asks the user for a `T`, whose fields are text, numbers, booleans or enums. `Context.form` reads the answer.
+pub fn form<T: Schema>(message: str) -> InputKind {
+    // The protocol lists what the schema of a form may have, and this is not on it.
+    let schema = T.schema().replace(",\"additionalProperties\":false}", "}")
+    .Form { message: message.clone(), schema }
+}
+
+/// The form that the user filled in for `key`, as a `T`. Nothing when they declined or cancelled, or when a client that
+/// gets around the SDK's check sent something else.
+pub fn Context.form<T: Schema>(cx: Context, key: str) -> Option<T> {
+    let .Some(form) = cx.accepted(key) else { return .None }
+    try { .Some(T.read(form)?) } catch { Mismatch { .. } => .None }
+}
+
+/// A failure that the model can read and recover from. A tool of `@derive(mcp.Tools)` fails with this.
+pub struct ToolError { pub text: str }
+
+/// What the model and the client should know about a tool, beyond its name, description and types:
+/// `@mcp.tool(name: "..", title: "..", read_only: true, destructive: false, idempotent: true, open_world: false,
+/// task: .Optional, page: "ui://..", for_model: false)`. See `Tool`, `ToolAnnotations` and `ToolUi`.
+pub trait tool {}
+
+/// Describes the parameters of a tool: `@mcp.params(title: "The note to delete")`.
+pub trait params {}
+
+/// Makes tools of a service. Each function is a tool: its doc comment is the description, its parameters are the
+/// arguments, and what it returns is the result.
+///
+/// - A parameter of type `Context` is not an argument. If the only other one is a struct, its fields are the arguments.
+/// - A struct as the result becomes structured content, with an output schema. A `Said` of one
+///   has words beside the data. Text and numbers become text. For anything else, return a `ToolResult` or a `ToolReply`.
+/// - `fail ToolError` is for the model, and `fail RpcError` for the client.
+///
+/// The service is `shareable`, because calls run at the same time.
+@deriver(
+    mcp.typed.derive_tools,
+    outputs: ["fn {T}.tools", "fn {T}.call", "layer {T}.Server", "layer {T}.Added", "const {T}_{op}_INPUT"],
+    uses: [
+        tool, params, Schema, Tool, ToolAnnotations, ToolUi, TaskSupport, ToolReply, ToolResult, ToolError, Said, RpcError, Mismatch, Handler,
+        Implementation, Capabilities, Context, std.json.Value, std.Vec,
+        mcp.typed.join, mcp.typed.member, mcp.typed.need, mcp.typed.may, mcp.typed.has, mcp.typed.broken,
+        mcp.typed.said, mcp.typed.gave, mcp.typed.answered, mcp.typed.done, mcp.typed.refused, mcp.typed.failed, mcp.typed.unknown, mcp.typed.both, mcp.typed.with_tools,
+        mcp.typed.with_tasks, mcp.typed.with_pages,
+    ],
+)
+pub trait Tools {}

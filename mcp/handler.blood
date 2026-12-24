@@ -8,6 +8,7 @@ namespace mcp
 ///
 /// A failure is a protocol error the model does not see. For something the model could fix, such
 /// as a city that does not exist, answer with `ToolResult.error`.
+@derive(mcp.typed.Forwarded)
 pub shareable service Handler {
     fn info() -> Implementation;
     fn capabilities() -> Capabilities { Capabilities { tools: true } }

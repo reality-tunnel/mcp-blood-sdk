@@ -1,0 +1,53 @@
+/// The functions of `mcp.Handler`, for the layer that passes them on.
+namespace mcp.typed
+
+priv struct HandlerFn { name: str, params: u64, can_fail: bool = false }
+
+/// A deriver sees nothing of a service but the one it is for, so `Handler` is described again here. `Forwarded` keeps
+/// this true.
+priv fn handler_fns() -> Vec<HandlerFn> {
+    [
+        HandlerFn { name: "info", params: 0 },
+        HandlerFn { name: "capabilities", params: 0 },
+        HandlerFn { name: "instructions", params: 0 },
+        HandlerFn { name: "tools", params: 1 },
+        HandlerFn { name: "call_tool", params: 3, can_fail: true },
+        HandlerFn { name: "before_task", params: 3, can_fail: true },
+        HandlerFn { name: "prompts", params: 1 },
+        HandlerFn { name: "get_prompt", params: 3, can_fail: true },
+        HandlerFn { name: "resources", params: 1 },
+        HandlerFn { name: "resource_templates", params: 1 },
+        HandlerFn { name: "read_resource", params: 2, can_fail: true },
+        HandlerFn { name: "authorize_resource", params: 2, can_fail: true },
+        HandlerFn { name: "skills", params: 1 },
+        HandlerFn { name: "find_skill", params: 2 },
+        HandlerFn { name: "read_directory", params: 2, can_fail: true },
+        HandlerFn { name: "extensions", params: 0 },
+        HandlerFn { name: "call_method", params: 3, can_fail: true },
+        HandlerFn { name: "complete", params: 1, can_fail: true },
+        HandlerFn { name: "events", params: 1 },
+        HandlerFn { name: "authorize_event", params: 3, can_fail: true },
+        HandlerFn { name: "event_for", params: 3 },
+    ]
+}
+
+/// Derived for `Handler`. Refuses to compile when `handler_fns` does not describe it. Otherwise a function that
+/// `Handler` gets later would do nothing in a server with derived tools, and nobody would be told.
+@deriver(check_forwarded, outputs: ["const {T}_FUNCTIONS"])
+pub trait Forwarded {}
+
+@budget(max_steps: 2000000)
+pub fn check_forwarded(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    let .Service { ops, .. } = info.shape else { return .Refuse { field: "", reason: "this is for mcp.Handler" } }
+    let known = handler_fns()
+    for op in ops {
+        let same = known.find_index({ k => k.name == op.sig.name && k.params == op.sig.params.len() && k.can_fail == !op.sig.fails.is_empty() })
+        if same is .None { return .Refuse { field: op.sig.name.clone(), reason: "describe this function in mcp/typed/forward.blood too" } }
+    }
+    if known.len() != ops.len() { return .Refuse { field: "", reason: "mcp/typed/forward.blood describes a function that is gone" } }
+    let b = std.meta.builder(s)
+    let ty = std.meta.u64_ty(mut b)
+    let value = std.meta.u64_lit(mut b, ops.len())
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items: [.Const { name: "${info.name}_FUNCTIONS", ty, value }] }
+}

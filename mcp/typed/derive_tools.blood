@@ -1,0 +1,381 @@
+/// `@derive(mcp.Tools)`: a service whose functions are tools.
+namespace mcp.typed
+
+/// What a tool returns.
+@derive(Copy)
+priv enum Gives {
+    Nothing,
+    /// Text or a number.
+    Words,
+    /// A struct, as structured content.
+    Data,
+    /// The same, with words beside it.
+    Told(std.meta.Ty),
+    Result,
+    Reply,
+}
+
+/// How a tool gets its arguments.
+priv enum Takes {
+    Nothing,
+    /// One struct that holds them all.
+    Whole(std.meta.Ty),
+    Each(Vec<Member>),
+}
+
+priv struct Plan {
+    /// The function's name, and the tool's.
+    own: str,
+    name: str,
+    doc: str,
+    /// Fields for `Tool` that `@mcp.tool(..)` gave.
+    more: Vec<std.meta.FieldInit>,
+    takes: Takes,
+    gives: Gives,
+    ret: std.meta.Ty,
+    params: Vec<std.meta.ParamSig>,
+    /// Whether it can fail at all, and with a `ToolError`.
+    can_fail: bool,
+    tool_error: bool,
+    /// Whether it may be a task, and whether it has a page.
+    tasks: bool,
+    pages: bool,
+}
+
+@budget(max_steps: 50000000)
+pub fn derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan_tools(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn use_of(s: std.meta.Schema, name: str) -> std.meta.Def fails { std.meta.Refused } { std.meta.declared_use(s, "mcp.$name")? }
+
+/// The full name of a type, or nothing for one that JSON has itself.
+priv fn path_of(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    match std.meta.ty_node(s, ty) {
+        .Named { def, .. } => {
+            let info = std.meta.def_info(s, def)
+            if info.generic_path.is_empty() { info.path } else { info.generic_path }
+        }
+        .View { elem } => path_of(s, elem),
+        _ => "",
+    }
+}
+
+priv fn is_struct(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    let .Named { def, .. } = std.meta.ty_node(s, ty) else { return false }
+    let info = std.meta.def_info(s, def)
+    !info.path.starts_with("std.") && !info.generic_path.starts_with("std.") && info.shape is .Struct { .. }
+}
+
+priv fn plan_tool(s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.OpSig) -> Plan fails { std.meta.Refused } {
+    let own = op.sig.name.clone()
+    let doc = op.doc.trim().clone()
+    if doc.is_empty() { fail no(own, "a tool needs a doc comment, because models choose tools by their description") }
+    let name = own.clone()
+    let more: Vec<std.meta.FieldInit> = []
+    let notes: Vec<std.meta.AttrArg> = []
+    for a in op.attrs {
+        if a.by.id == use_of(s, "tool")?.id { more = tool_fields(s, mut b, own, a.args, mut name)? }
+        else if a.by.id == use_of(s, "params")?.id { notes = a.args.clone() }
+        else { fail no(own, "only @mcp.tool(..) and @mcp.params(..) mean something here") }
+    }
+    let takes = plan_params(s, op, notes)?
+    let tool_error = false
+    for e in op.sig.fails {
+        match std.meta.def_info(s, e).path {
+            "mcp.ToolError" => tool_error = true,
+            "mcp.RpcError" => (),
+            _ => fail no(own, "a tool fails with ToolError, which the model reads, or RpcError, which the client gets"),
+        }
+    }
+    let ret = op.sig.return_type
+    let gives: Gives = match std.meta.ty_node(s, ret) {
+        .Unit => .Nothing,
+        .Str | .Bool | .Scalar { .. } => .Words,
+        _ => match path_of(s, ret) {
+            "mcp.ToolResult" => .Result,
+            "mcp.ToolReply" => .Reply,
+            "mcp.Said" => {
+                let .Some(data) = std.meta.instance_item(s, ret, "mcp.Said") else { fail no(own, "a Said of what?") }
+                if !is_struct(s, data) { fail no(own, "a Said holds a struct that derives mcp.Schema") }
+                .Told(data)
+            }
+            _ => {
+                if !is_struct(s, ret) { fail no(own, "a tool returns text, a number, a struct that derives mcp.Schema, a ToolResult or a ToolReply. Put a list or an enum into a struct") }
+                .Data
+            }
+        },
+    }
+    Plan {
+        tasks: more.find_index({ f => f.name == "task" }) is .Some(_), pages: more.find_index({ f => f.name == "ui" }) is .Some(_),
+        own, name, doc, more, takes, gives, ret, params: op.sig.params.clone(), can_fail: !op.sig.fails.is_empty(), tool_error,
+    }
+}
+
+priv fn plan_params(s: std.meta.Schema, op: std.meta.OpSig, notes: Vec<std.meta.AttrArg>) -> Takes fails { std.meta.Refused } {
+    let own = op.sig.name
+    let all: Vec<Member> = []
+    for p in op.sig.params {
+        if path_of(s, p.ty) == "mcp.Context" { continue }
+        if std.meta.is_inout(p.convention) { fail no(own, "`${p.name}` cannot be `mut`") }
+        let doc: str = ""
+        for n in notes {
+            if n.key != p.name { continue }
+            let .Str { value } = n.value else { fail no(own, "@mcp.params(${p.name}: ..) takes a text") }
+            doc = value.clone()
+        }
+        all.push(Member { own: p.name.clone(), name: p.name.clone(), ty: p.ty, refined: p.refined.clone(), doc })
+    }
+    for n in notes { if all.find_index({ m => m.own == n.key }) is .None { fail no(own, "@mcp.params(..) names `${n.key}`, which is not an argument") } }
+    if all.is_empty() { return .Nothing }
+    if all.len() == 1 && is_struct(s, all[0].ty) {
+        if !notes.is_empty() { fail no(own, "describe the fields of `${all[0].own}` with doc comments") }
+        return .Whole(all[0].ty)
+    }
+    .Each(all)
+}
+
+/// The fields of `Tool` that `@mcp.tool(..)` sets.
+priv fn tool_fields(s: std.meta.Schema, mut b: std.meta.Builder, own: str, args: Vec<std.meta.AttrArg>, mut name: str) -> Vec<std.meta.FieldInit> fails { std.meta.Refused } {
+    let out: Vec<std.meta.FieldInit> = []
+    let hints: Vec<std.meta.FieldInit> = []
+    let ui: Vec<std.meta.FieldInit> = []
+    for a in args {
+        match a.key {
+            "name" => name = std.meta.attr_str(args, "name", "")?,
+            "title" => out.push(std.meta.FieldInit { name: "title", value: std.meta.str_lit(mut b, std.meta.attr_str(args, "title", "")?) }),
+            "read_only" | "destructive" | "idempotent" | "open_world" => {
+                let yes = std.meta.bool_lit(mut b, std.meta.attr_bool(args, a.key)?)
+                hints.push(std.meta.FieldInit { name: a.key.clone(), value: quote { std.Option.Some { value: $yes } } })
+            }
+            "task" => {
+                let way = std.meta.attr_variant(args, "task")? ?? ""
+                if way != "Never" && way != "Optional" && way != "Required" { fail no(own, "`task` is .Never, .Optional or .Required") }
+                out.push(std.meta.FieldInit { name: "task", value: std.meta.enum_unit(mut b, use_of(s, "TaskSupport")?, way) })
+            }
+            "page" => ui.push(std.meta.FieldInit { name: "page", value: std.meta.str_lit(mut b, std.meta.attr_str(args, "page", "")?) }),
+            "for_model" | "for_page" => ui.push(std.meta.FieldInit { name: a.key.clone(), value: std.meta.bool_lit(mut b, std.meta.attr_bool(args, a.key)?) }),
+            _ => fail no(own, "@mcp.tool(..) does not know `${a.key}`"),
+        }
+    }
+    if !hints.is_empty() {
+        let made = std.meta.quote_record(mut b, use_of(s, "ToolAnnotations")?, hints)
+        out.push(std.meta.FieldInit { name: "annotations", value: quote { std.Option.Some { value: $made } } })
+    }
+    if !ui.is_empty() {
+        let made = std.meta.quote_record(mut b, use_of(s, "ToolUi")?, ui)
+        out.push(std.meta.FieldInit { name: "ui", value: quote { std.Option.Some { value: $made } } })
+    }
+    out
+}
+
+priv fn read_sig(name: str, ty: std.meta.Ty) -> std.meta.ParamSig { std.meta.ParamSig { name: name.clone(), ty, convention: .Read, attrs: [], refined: .None } }
+
+priv fn plan_tools(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Service { ops, mounts, .. } = info.shape else { fail no("", "mcp.Tools is for a service. Each of its functions becomes a tool") }
+    if !mounts.is_empty() { fail no("", "a service of tools cannot mount another one. Put their `tools()` into one list") }
+    let b = std.meta.builder(s)
+    let c = calls(s, use_of(s, "Schema")?)?
+    let plans: Vec<Plan> = []
+    for op in ops {
+        let p = plan_tool(s, mut b, op)?
+        for other in plans { if other.name == p.name { fail no(p.own, "two tools are called ${p.name}") } }
+        plans.push(p)
+    }
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    // The schemas are constants, because the tools are listed for every call.
+    let items: Vec<std.meta.Item> = []
+    let listed: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    for p in plans {
+        let fields: Vec<std.meta.FieldInit> = p.more.clone()
+        fields.push(std.meta.FieldInit { name: "name", value: std.meta.str_lit(mut b, p.name) })
+        fields.push(std.meta.FieldInit { name: "description", value: std.meta.str_lit(mut b, p.doc) })
+        let schema = match p.takes {
+            .Nothing => std.meta.str_lit(mut b, "{\"type\":\"object\",\"additionalProperties\":false}"),
+            .Whole(ty) => std.meta.trait_call_typed(mut b, c.schema, "schema", [ty], []),
+            .Each(all) => draw_object(s, mut b, c, all)?,
+        }
+        let kept = std.meta.emitted_def(items.len())
+        items.push(.Const { name: "${info.name}_${p.own}_INPUT", ty: str_ty, value: schema })
+        fields.push(std.meta.FieldInit { name: "input_schema", value: std.meta.push_expr(mut b, std.meta.ExprNode.Def { target: kept }) })
+        let data: Option<std.meta.Ty> = match p.gives { .Data => .Some(p.ret), .Told(ty) => .Some(ty), _ => .None }
+        if data is .Some(ty) {
+            fields.push(std.meta.FieldInit { name: "output_schema", value: std.meta.trait_call_typed(mut b, c.schema, "schema", [ty], []) })
+        }
+        listed.push(std.meta.quote_record(mut b, use_of(s, "Tool")?, fields))
+        let from = std.meta.str_pat(mut b, p.name)
+        arms.push(std.meta.arm(mut b, from, run_tool(s, mut b, c, p)?))
+    }
+    let tool_ty = std.meta.named_ty(mut b, use_of(s, "Tool")?)
+    let vec_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.Vec")?, args: [tool_ty] })
+    let reply_ty = std.meta.named_ty(mut b, use_of(s, "ToolReply")?)
+    let cx_ty = std.meta.named_ty(mut b, use_of(s, "Context")?)
+    let json_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "std.json.Value")?)
+    let info_ty = std.meta.named_ty(mut b, use_of(s, "Implementation")?)
+    let own_ty = std.meta.named_ty(mut b, s.target)
+
+    let tools_fn = std.meta.emitted_def(items.len())
+    let call_fn = std.meta.emitted_def(items.len() + 1)
+    items.push(.Fn { name: "${info.name}.tools", params: [], return_type: vec_ty, needs: [], overflow: .Default, body: quote { [..$listed] } })
+
+    let wanted = std.meta.param(mut b, 1)
+    let unknown = use_of(s, "typed.unknown")?
+    let error = quote { $unknown($wanted) }
+    let stop = std.meta.push_expr(mut b, std.meta.ExprNode.Fail { value: error })
+    let other = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, other, stop))
+    items.push(.Fn {
+        name: "${info.name}.call",
+        params: [read_sig("cx", cx_ty), read_sig("name", str_ty), read_sig("args", json_ty)],
+        return_type: reply_ty, needs: [own_ty], overflow: .Default, body: quote { match $wanted { ..$arms } },
+    })
+
+    let who = std.meta.local(mut b, "info")
+    let copied = std.meta.copy_expr(mut b, who)
+    let cx = std.meta.param(mut b, 0)
+    let args = std.meta.param(mut b, 2)
+    let none = std.meta.quote_record(mut b, use_of(s, "Capabilities")?, [])
+    items.push(.Layer {
+        name: "${info.name}.Server",
+        params: [read_sig("info", info_ty)],
+        needs: [own_ty],
+        ops: [
+            std.meta.ImplFn { name: "info", overflow: .Default, body: copied },
+            std.meta.ImplFn { name: "capabilities", overflow: .Default, body: needed_of(s, mut b, plans, none)? },
+            std.meta.ImplFn { name: "tools", overflow: .Default, body: quote { $tools_fn() } },
+            std.meta.ImplFn { name: "call_tool", overflow: .Default, body: quote { $call_fn($cx, $wanted, $args)? } },
+        ],
+        target: .Some(use_of(s, "Handler")?),
+    })
+    items.push(add_to_handler(s, mut b, plans, own_ty, tools_fn, call_fn)?)
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+/// The layer that adds the tools to a handler and passes on everything else.
+priv fn add_to_handler(s: std.meta.Schema, mut b: std.meta.Builder, plans: Vec<Plan>, own_ty: std.meta.Ty, tools_fn: std.meta.Def, call_fn: std.meta.Def) -> std.meta.Item
+    fails { std.meta.Refused }
+{
+    let handler = use_of(s, "Handler")?
+    let fns: Vec<std.meta.ImplFn> = []
+    for op in handler_fns() {
+        let args: Vec<std.meta.CallArg> = []
+        for i in 0..op.params { args.push(std.meta.read_arg(std.meta.param(mut b, i.to_u32()))) }
+        let passed = std.meta.push_expr(mut b, .Call { callee: handler, type_args: [], has_member: true, member: op.name.clone(), args })
+        let body = if op.can_fail { quote { $passed? } } else { passed }
+        if op.name == "capabilities" { body = needed_of(s, mut b, plans, body)? }
+        if op.name == "tools" {
+            let both = use_of(s, "typed.both")?
+            body = quote { $both($passed, $tools_fn()) }
+        }
+        if op.name == "call_tool" { body = pick_tool(mut b, plans, call_fn, body) }
+        fns.push(std.meta.ImplFn { name: op.name.clone(), overflow: .Default, body })
+    }
+    let handler_ty = std.meta.named_ty(mut b, handler)
+    .Layer { name: "${std.meta.def_info(s, s.target).name}.Added", params: [], needs: [handler_ty, own_ty], ops: fns, target: .Some(handler) }
+}
+
+/// Calls the tool if it is one of `plans`, and otherwise does `other`.
+priv fn pick_tool(mut b: std.meta.Builder, plans: Vec<Plan>, call_fn: std.meta.Def, other: std.meta.Expr) -> std.meta.Expr {
+    let cx = std.meta.param(mut b, 0)
+    let wanted = std.meta.param(mut b, 1)
+    let given = std.meta.param(mut b, 2)
+    let arms: Vec<std.meta.MatchArm> = []
+    for p in plans {
+        let name = std.meta.str_pat(mut b, p.name)
+        arms.push(std.meta.arm(mut b, name, quote { $call_fn($cx, $wanted, $given)? }))
+    }
+    let rest = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, rest, other))
+    quote { match $wanted { ..$arms } }
+}
+
+/// What a server can do, given what its tools ask for.
+priv fn needed_of(s: std.meta.Schema, mut b: std.meta.Builder, plans: Vec<Plan>, others: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let with_tools = use_of(s, "typed.with_tools")?
+    let all = quote { $with_tools($others) }
+    if plans.find_index({ p => p.tasks }) is .Some(_) {
+        let with_tasks = use_of(s, "typed.with_tasks")?
+        all = quote { $with_tasks($all) }
+    }
+    if plans.find_index({ p => p.pages }) is .Some(_) {
+        let with_pages = use_of(s, "typed.with_pages")?
+        all = quote { $with_pages($all) }
+    }
+    all
+}
+
+/// Reads the arguments, calls the function, and says what came of it.
+priv fn run_tool(s: std.meta.Schema, mut b: std.meta.Builder, c: Calls, p: Plan) -> std.meta.Expr fails { std.meta.Refused } {
+    let cx = std.meta.param(mut b, 0)
+    let args = std.meta.param(mut b, 2)
+    let steps: Vec<std.meta.Step> = []
+    let given: Vec<std.meta.CallArg> = []
+    let at: u64 = 0
+    for i in 0..p.params.len() {
+        let q = p.params[i]
+        if path_of(s, q.ty) == "mcp.Context" {
+            given.push(std.meta.read_arg(cx))
+            continue
+        }
+        let value: std.meta.Expr = match p.takes {
+            .Whole(ty) => {
+                let reading = std.meta.trait_call_typed(mut b, c.schema, "read", [ty], [std.meta.read_arg(args)])
+                quote { $reading? }
+            }
+            .Each(all) => read_member(s, mut b, c, all[at], args)?,
+            .Nothing => fail no(p.own, "an argument without a plan"),
+        }
+        at += 1
+        let local = std.meta.numbered("arg_", i)
+        steps.push(.Let { name: local.clone(), ty: q.ty, value })
+        given.push(std.meta.CallArg { convention: q.convention, value: std.meta.local(mut b, local) })
+    }
+    let call = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: s.target, type_args: [], has_member: true, member: p.own.clone(), args: given })
+    let got = if p.can_fail { quote { $call? } } else { call }
+    let ret = p.ret
+    let answer: std.meta.Expr = match p.gives {
+        .Nothing => { let said = use_of(s, "typed.said")?; quote { $got; $said::<str>("Done") } }
+        .Words => { let said = use_of(s, "typed.said")?; quote { let out: $(ret) = $got; $said::<$(ret)>(out) } }
+        .Data => { let gave = use_of(s, "typed.gave")?; quote { let out: $(ret) = $got; $gave::<$(ret)>(out) } }
+        .Told(ty) => { let answered = use_of(s, "typed.answered")?; quote { let out: $(ret) = $got; $answered::<$(ty)>(out) } }
+        .Result => { let done = use_of(s, "typed.done")?; quote { let out: $(ret) = $got; $done(out) } }
+        .Reply => got,
+    }
+    let i = steps.len()
+    let body = answer
+    while i > 0 {
+        i -= 1
+        if steps[i] is .Let { name, ty, value } { body = std.meta.let_expr(mut b, name, ty, value, body) }
+    }
+    let caught: Vec<std.meta.MatchArm> = []
+    if !(p.takes is .Nothing) {
+        let refused = use_of(s, "typed.refused")?
+        let tool = std.meta.str_lit(mut b, p.name)
+        let mismatch = use_of(s, "Mismatch")?
+        let at_pat = std.meta.bind_pat(mut b, "wrong_at")
+        let why_pat = std.meta.bind_pat(mut b, "wrong_why")
+        let pat = std.meta.push_pat(mut b, std.meta.PatNode.Struct { ty: mismatch, fields: [std.meta.PatField { name: "at", pat: at_pat }, std.meta.PatField { name: "reason", pat: why_pat }] })
+        let place = std.meta.local(mut b, "wrong_at")
+        let why = std.meta.local(mut b, "wrong_why")
+        caught.push(std.meta.arm(mut b, pat, quote { $refused($tool, $place, $why) }))
+    }
+    if p.tool_error {
+        let failed = use_of(s, "typed.failed")?
+        let text_pat = std.meta.bind_pat(mut b, "wrong_text")
+        let pat = std.meta.push_pat(mut b, std.meta.PatNode.Struct { ty: use_of(s, "ToolError")?, fields: [std.meta.PatField { name: "text", pat: text_pat }] })
+        let text = std.meta.local(mut b, "wrong_text")
+        caught.push(std.meta.arm(mut b, pat, quote { $failed($text) }))
+    }
+    if caught.is_empty() { return body }
+    let rpc_error = for d in [use_of(s, "RpcError")?] { if p.can_fail && fails_with(s, p.own, d) { break true } } else { false }
+    std.meta.push_expr(mut b, std.meta.ExprNode.Try { body, arms: caught, pass_on: rpc_error })
+}
+
+/// Whether the function `op` of the service says that it fails with `error`.
+priv fn fails_with(s: std.meta.Schema, op: str, error: std.meta.Def) -> bool {
+    let .Service { ops, .. } = std.meta.def_info(s, s.target).shape else { return false }
+    for o in ops { if o.sig.name == op { for e in o.sig.fails { if e.id == error.id { return true } } } }
+    false
+}

@@ -1,0 +1,172 @@
+/// `@derive(mcp.Schema)`: a struct or an enum without payloads, as JSON.
+namespace mcp.typed
+
+@budget(max_steps: 20000000)
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let info = std.meta.def_info(s, s.target)
+        if !info.type_args.is_empty() || !info.generic_path.is_empty() { fail no("", "mcp.Schema cannot be derived for a generic type") }
+        match info.shape {
+            .Struct { linear: false, fields } => plan_struct(s, info, fields)?,
+            .Enum { linear: false, variants } => plan_enum(s, info, variants)?,
+            _ => fail no("", "mcp.Schema can be derived for a struct or an enum"),
+        }
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+/// The constant with the schema, and the impl that hands it out.
+priv fn plan_all(s: std.meta.Schema, move b: std.meta.Builder, info: std.meta.DefInfo, schema: std.meta.Expr, about: str, read: std.meta.Expr, write: std.meta.Expr) -> std.meta.DerivePlan {
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let self_type = std.meta.named_ty(mut b, s.target)
+    let kept = std.meta.emitted_def(0)
+    let const_ref = std.meta.push_expr(mut b, std.meta.ExprNode.Def { target: kept })
+    let about_text = std.meta.str_lit(mut b, about)
+    let items: Vec<std.meta.Item> = [
+        .Const { name: "${info.name}_SCHEMA", ty: str_ty, value: schema },
+        .Impl {
+            trait_def: s.trait_def,
+            self_type,
+            fns: [
+                std.meta.ImplFn { name: "schema", overflow: .Default, body: const_ref },
+                std.meta.ImplFn { name: "about", overflow: .Default, body: about_text },
+                std.meta.ImplFn { name: "read", overflow: .Default, body: read },
+                std.meta.ImplFn { name: "write", overflow: .Default, body: write },
+            ],
+        },
+    ]
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+priv fn plan_struct(s: std.meta.Schema, info: std.meta.DefInfo, fields: Vec<std.meta.Field>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    if !std.meta.def_attrs(s, s.target).is_empty() { fail no("", "@mcp.Schema(..) belongs on a field") }
+    if std.meta.is_positional(fields) { fail no("", "mcp.Schema needs fields with names") }
+    let members: Vec<Member> = []
+    for f in fields {
+        let named = std.meta.attr_str(f.attrs, "name", "")?
+        members.push(Member {
+            own: f.name.clone(), name: if named.is_empty() { f.name.clone() } else { named }, ty: f.ty, refined: f.refined.clone(),
+            default: f.default.clone(), doc: f.doc.trim().clone(), attrs: f.attrs.clone(),
+        })
+    }
+    let b = std.meta.builder(s)
+    let c = calls(s, s.trait_def)?
+    let schema = draw_object(s, mut b, c, members)?
+    let read = read_struct(s, mut b, c, members)?
+    let write = write_struct(s, mut b, members)?
+    plan_all(s, move b, info, schema, info.doc, read, write)
+}
+
+/// Required fields are read first. The language fills in the defaults of the others, and then what is there replaces
+/// them. So a default is written once, even one that JSON cannot say.
+priv fn read_struct(s: std.meta.Schema, mut b: std.meta.Builder, c: Calls, members: Vec<Member>) -> std.meta.Expr fails { std.meta.Refused } {
+    let set = std.meta.declared_use(s, "mcp.typed.set")?
+    let set_may = std.meta.declared_use(s, "mcp.typed.set_may")?
+    let has = std.meta.declared_use(s, "mcp.typed.has")?
+    let v = std.meta.param(mut b, 0)
+    let made = std.meta.local(mut b, "made")
+    let inits: Vec<std.meta.FieldInit> = []
+    let steps: Vec<std.meta.Expr> = []
+    for m in members {
+        if m.default is .Required {
+            inits.push(std.meta.FieldInit { name: m.own.clone(), value: read_member(s, mut b, c, m, v)? })
+            continue
+        }
+        let name = std.meta.str_lit(mut b, m.name)
+        let slot = std.meta.field_expr(mut b, made, m.own)
+        if rule_of(s, m) is .Some(_) {
+            let value = read_member(s, mut b, c, m, v)?
+            steps.push(quote { if $has($v, $name) { $slot = $value } })
+        } else if std.meta.instance_item(s, m.ty, "std.Option") is .Some(inner) {
+            steps.push(quote { $set_may::<$(inner)>(mut $slot, $v, $name)? })
+        } else {
+            steps.push(quote { $set::<$(m.ty)>(mut $slot, $v, $name)? })
+        }
+    }
+    let target = s.target
+    let record = quote { $target { ..$inits } }
+    if steps.is_empty() { return record }
+    let body = quote { ..$steps; $made }
+    let ty = std.meta.named_ty(mut b, s.target)
+    std.meta.let_expr(mut b, "made", ty, record, body)
+}
+
+priv fn write_struct(s: std.meta.Schema, mut b: std.meta.Builder, members: Vec<Member>) -> std.meta.Expr fails { std.meta.Refused } {
+    let put = std.meta.declared_use(s, "mcp.typed.put")?
+    let put_some = std.meta.declared_use(s, "mcp.typed.put_some")?
+    let x = std.meta.param(mut b, 0)
+    let w = std.meta.param(mut b, 1)
+    let steps: Vec<std.meta.Expr> = [quote { std.json.Writer.begin_object(mut $w) }]
+    for m in members {
+        let name = std.meta.str_lit(mut b, m.name)
+        let slot = std.meta.field_expr(mut b, x, m.own)
+        if rule_of(s, m) is .Some(r) {
+            let base = r.base
+            if std.meta.instance_item(s, m.ty, "std.Option") is .None {
+                steps.push(quote { $put::<$(base)>(mut $w, $name, $slot) })
+                continue
+            }
+            let held = std.meta.bind_pat(mut b, "held")
+            let value = std.meta.local(mut b, "held")
+            steps.push(quote { match $slot { std.Option.Some { value: $held } => $put::<$(base)>(mut $w, $name, $value), _ => () } })
+        } else if std.meta.instance_item(s, m.ty, "std.Option") is .Some(inner) {
+            steps.push(quote { $put_some::<$(inner)>(mut $w, $name, $slot) })
+        } else {
+            steps.push(quote { $put::<$(m.ty)>(mut $w, $name, $slot) })
+        }
+    }
+    quote { ..$steps; std.json.Writer.end_object(mut $w) }
+}
+
+priv fn plan_enum(s: std.meta.Schema, info: std.meta.DefInfo, variants: Vec<std.meta.Variant>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let text_of = std.meta.declared_use(s, "mcp.typed.text_of")?
+    let not_one_of = std.meta.declared_use(s, "mcp.typed.not_one_of")?
+    let names: Vec<str> = []
+    let about = info.doc.trim().clone()
+    let reads: Vec<std.meta.MatchArm> = []
+    let writes: Vec<std.meta.MatchArm> = []
+    let target = s.target
+    let w = std.meta.param(mut b, 1)
+    for v in variants {
+        if !v.fields.is_empty() { fail no(v.name, "a variant with fields has no JSON that every model gets right. Use a struct with optional fields, or one tool for each") }
+        let named = std.meta.attr_str(v.attrs, "name", "")?
+        let name: str = if named.is_empty() { snake(v.name) } else { named }
+        if names.contains(json_str(name)) { fail no(v.name, "two variants are called \"$name\" in JSON") }
+        names.push(json_str(name))
+        if !v.doc.trim().is_empty() { about.push("${if about.is_empty() { "" } else { "\n" }}- $name: ${v.doc.trim()}") }
+        let text = std.meta.str_lit(mut b, name)
+        let value = std.meta.enum_unit(mut b, target, v.name)
+        let from = std.meta.str_pat(mut b, name)
+        reads.push(std.meta.arm(mut b, from, value))
+        let to = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: target, variant: v.name.clone(), fields: [] })
+        writes.push(std.meta.arm(mut b, to, quote { std.json.Writer.str(mut $w, $text) }))
+    }
+    let list = std.text.join(names, ",")
+    let list_text = std.meta.str_lit(mut b, "[$list]")
+    let error = quote { $not_one_of($list_text) }
+    let other = std.meta.wild_pat(mut b)
+    let stop = std.meta.push_expr(mut b, std.meta.ExprNode.Fail { value: error })
+    reads.push(std.meta.arm(mut b, other, stop))
+    let v = std.meta.param(mut b, 0)
+    let read = quote { match $text_of($v)? { ..$reads } }
+    let write = quote { match $v { ..$writes } }
+    let schema = std.meta.str_lit(mut b, "{\"type\":\"string\",\"enum\":[$list]}")
+    plan_all(s, move b, info, schema, about, read, write)
+}
+
+/// `InProgress` is `in_progress`, as models expect.
+priv fn snake(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 'A' || c > 'Z' {
+            out.push_byte(c)
+            continue
+        }
+        if i > 0 { out.push_byte('_') }
+        out.push_byte(c + 32)
+    }
+    out.to_str() ?? name.clone()
+}
