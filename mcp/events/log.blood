@@ -2,7 +2,7 @@
 namespace mcp
 
 priv struct Ring {
-    /// Tells this process's cursors from an earlier one's.
+    /// Tells one log's cursors from another's.
     epoch: str,
     first: u64,
     items: Vec<Event>,
@@ -15,8 +15,10 @@ priv fn new_epoch() -> str needs { std.sys.Random, std.sys.Clock } {
     std.enc.base64_str(raw, std.enc.Base64.UrlNoPad)
 }
 
-priv fn new_ring() -> std.sync.Mutex<Ring> needs { std.sys.Random, std.sys.Clock } {
-    std.sync.Mutex.new(Ring { epoch: new_epoch(), first: 0, items: [] })
+priv fn new_ring() -> std.sync.Mutex<Ring> needs { LogJournal, std.sys.Random, std.sys.Clock } {
+    let ring = Ring { epoch: new_epoch(), first: 0, items: [] }
+    if LogJournal.enabled() && restore_ring(mut ring) is .None { LogJournal.damaged() }
+    std.sync.Mutex.new(move ring)
 }
 
 priv fn ring_head(r: Ring) -> str { "${r.epoch}.${r.first + r.items.len()}" }
@@ -26,12 +28,18 @@ priv fn ring_now(m: std.sync.Mutex<Ring>) -> str { m.with { mut r => ring_head(r
 priv fn drop_ring(move m: std.sync.Mutex<Ring>) { let _ = std.sync.Mutex.into_inner(move m) }
 
 /// Keeps the newest few thousand events in this process.
-pub layer EventLog.Memory: EventLog needs { std.sys.Random, std.sys.Clock } {
+pub bundle mcp.EventLog.Memory = { LogJournal.Off, EventLog.Backed }
+
+/// Uses the same limits and transitions with a single-writer journal.
+pub bundle mcp.EventLog.Stored = { LogJournal.On, EventLog.Backed }
+
+pub layer EventLog.Backed: EventLog needs { LogJournal, std.sys.Random, std.sys.Clock } {
     let ring: std.sync.Mutex<Ring> = new_ring()
     defer drop_ring(move ring)
 
     fn append(event: Event) {
         ring.with { mut r =>
+            if LogJournal.enabled() { append_record(r, event) }
             r.items.push(event.clone())
             // Dropping half at a time keeps appends cheap.
             if r.items.len() >= RING_SIZE * 2 {

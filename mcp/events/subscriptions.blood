@@ -1,0 +1,148 @@
+/// Webhook snapshots include the outbox. Moving the cursor and queueing a POST
+/// are one write. A worker's claim on a POST lasts only until the process stops.
+namespace mcp
+
+/// A reboot resets the monotonic clock. Save its origin on the wall clock and
+/// translate times once at startup. Never compare monotonic readings across boots.
+priv fn clock_origin() -> i64 needs { std.sys.Clock } {
+    std.i64.checked_sub(std.sys.Clock.wall().ns, std.sys.Clock.now().to_i64()) ?? 0
+}
+
+priv fn read_time(mut r: std.bytes.Reader, delta: i64) -> Option<u64> {
+    let n = r.u64_le()?
+    if n > std.i64.MAX.to_u64() { return .None }
+    let at = (try std.i64.checked_add(n.to_i64(), delta)).ok()?
+    .Some(std.num.max(at, 0).to_u64())
+}
+
+priv fn read_origin(mut r: std.bytes.Reader) -> Option<i64> needs { std.sys.Clock } {
+    let saved = (try std.num.parse_i64(read_text(mut r)?)).ok()?
+    (try std.i64.checked_sub(saved, clock_origin())).ok()
+}
+
+priv fn hook_record(h: Hook) -> JournalChange needs { std.sys.Clock } {
+    let b = std.bytes.Bytes.new()
+    write_text(mut b, "${clock_origin()}")
+    b.push_u64_le(h.key)
+    write_text(mut b, h.id)
+    write_text(mut b, h.interest.principal)
+    write_text(mut b, h.interest.name)
+    write_text(mut b, h.interest.args.encode())
+    b.push_byte(if h.interest.replay { 1 } else { 0 })
+    write_text(mut b, h.url)
+    write_text(mut b, h.secret)
+    write_text(mut b, h.old_secret)
+    b.push_u64_le(h.old_until_ns)
+    b.push_u64_le(h.expires_ns)
+    write_text(mut b, h.cursor)
+    write_stamp(mut b, h.last_ok)
+    write_stamp(mut b, h.failing_since)
+    write_text(mut b, h.failure)
+    b.push_byte(if h.ended { 1 } else { 0 })
+    b.push_u64_le(h.pending.len())
+    for p in h.pending {
+        write_text(mut b, p.message)
+        write_text(mut b, p.head)
+        write_text(mut b, p.before)
+        write_text(mut b, p.after)
+        b.push_byte(if p.control { 1 } else { 0 })
+        b.push_u64_le(p.attempt)
+        b.push_u64_le(p.since_ns)
+        b.push_u64_le(p.due_ns)
+    }
+    JournalChange { key: "hook/${h.key}", value: .Some(b.into_vec()) }
+}
+
+priv fn save_hook(h: Hook) needs { HookJournal, std.sys.Clock } {
+    if HookJournal.enabled() { HookJournal.commit([hook_record(h)]) }
+}
+
+priv fn read_hook(bytes: [u8]) -> Option<Hook> needs { std.sys.Clock } {
+    let r = std.bytes.Reader.new(bytes)
+    let delta = read_origin(mut r)?
+    let key = r.u64_le()?
+    let id = read_text(mut r)?
+    let principal = read_text(mut r)?
+    let name = read_text(mut r)?
+    let args = (try std.json.Value.parse(read_text(mut r)?)).ok()?
+    let replay = r.u8()? == 1
+    let interest = Interest { principal, name, args, replay }
+    let url = read_text(mut r)?
+    let secret = read_text(mut r)?
+    let old_secret = read_text(mut r)?
+    let old_until_ns = read_time(mut r, delta)?
+    let expires_ns = read_time(mut r, delta)?
+    let cursor = read_text(mut r)?
+    let last_ok = read_stamp(mut r)?
+    let failing_since = read_stamp(mut r)?
+    let failure = read_text(mut r)?
+    let ended = r.u8()? == 1
+    let pending: Vec<Outgoing> = []
+    let n = r.u64_le()?
+    for _i in 0..n {
+        let message = read_text(mut r)?
+        let head = read_text(mut r)?
+        let before = read_text(mut r)?
+        let after = read_text(mut r)?
+        let control = r.u8()? == 1
+        let attempt = r.u64_le()?
+        let since = read_time(mut r, delta)?
+        let since_ns: u64 = if attempt == 0 { 0 } else { std.num.max(since, 1) }
+        let due_ns = read_time(mut r, delta)?
+        pending.push(Outgoing { message, head, before, after, control, attempt, since_ns, due_ns, busy: false })
+    }
+    if r.remaining() != 0 { return .None }
+    .Some(Hook {
+        key, id, interest, url, secret, old_secret, old_until_ns, expires_ns, cursor, pending,
+        last_ok, failing_since, failure, ended,
+    })
+}
+
+priv fn save_challenges(r: Registry) needs { HookJournal, std.sys.Clock } {
+    if !HookJournal.enabled() { return }
+    let b = std.bytes.Bytes.new()
+    write_text(mut b, "${clock_origin()}")
+    for c in r.challenged {
+        write_text(mut b, c.0)
+        b.push_u64_le(c.1)
+        write_text(mut b, c.2)
+    }
+    HookJournal.commit([JournalChange { key: "challenges", value: .Some(b.into_vec()) }])
+}
+
+priv fn restore_registry(mut registry: Registry) -> Option<()> needs { HookJournal, std.sys.Clock } {
+    for row in HookJournal.load("hook/") {
+        let h = read_hook(row)?
+        registry.next = std.num.max(registry.next, h.key + 1)
+        registry.hooks.push(move h)
+    }
+    let now = std.sys.Clock.now()
+    expire_hooks(mut registry, now)
+    for row in HookJournal.load("challenges") {
+        let r = std.bytes.Reader.new(row)
+        let delta = read_origin(mut r)?
+        while r.remaining() > 0 {
+            let host = read_text(mut r)?
+            let until = read_time(mut r, delta)?
+            let principal = read_text(mut r)?
+            if until > now { registry.challenged.push((host, until, principal)) }
+        }
+    }
+    .Some(())
+}
+
+priv fn expire_hooks(mut registry: Registry, now: u64) needs { HookJournal, std.sys.Clock } {
+    let changes: Vec<JournalChange> = []
+    registry.hooks.retain { h =>
+        let keep = if h.ended { !h.pending.is_empty() } else { h.expires_ns > now }
+        if !keep && HookJournal.enabled() { changes.push(JournalChange { key: "hook/${h.key}" }) }
+        keep
+    }
+    for i in 0..registry.hooks.len() {
+        if !registry.hooks[i].old_secret.is_empty() && registry.hooks[i].old_until_ns <= now {
+            registry.hooks[i].old_secret = ""
+            if HookJournal.enabled() { changes.push(hook_record(registry.hooks[i])) }
+        }
+    }
+    if !changes.is_empty() { HookJournal.commit(changes) }
+}

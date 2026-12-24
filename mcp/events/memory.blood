@@ -115,8 +115,10 @@ priv fn end_stream(move s: Stream, error: Option<str>) {
 
 priv fn drop_wakes(move c: std.sync.Channel<bool>) { std.sync.Channel.release(move c) }
 
-priv fn new_registry() -> std.sync.Mutex<Registry> {
-    std.sync.Mutex.new(Registry { next: 1, closed: false, streams: Vec.new_linear<Stream>(), hooks: [], verified: [], challenged: [] })
+priv fn new_registry() -> std.sync.Mutex<Registry> needs { HookJournal, std.sys.Clock } {
+    let r = Registry { next: 1, closed: false, streams: Vec.new_linear<Stream>(), hooks: [], verified: [], challenged: [] }
+    if HookJournal.enabled() && restore_registry(mut r) is .None { HookJournal.damaged() }
+    std.sync.Mutex.new(move r)
 }
 
 priv fn drop_registry(move m: std.sync.Mutex<Registry>) {
@@ -180,7 +182,12 @@ priv fn control_message(body: str, message: str, now: u64) -> Outgoing {
 
 /// Subscriptions of this process's clients. Webhooks do not survive a restart: clients renew them
 /// before they expire, and the first renewal after a restart brings them back.
-pub layer Events.Memory: Events needs { EventLog, std.sys.Random, std.sys.Clock } {
+pub bundle mcp.Events.Memory = { HookJournal.Off, Events.Backed }
+
+/// Uses the same limits and transitions with a single-writer journal.
+pub bundle mcp.Events.Stored = { HookJournal.On, Events.Backed }
+
+pub layer Events.Backed: Events needs { HookJournal, EventLog, std.sys.Random, std.sys.Clock } {
     let state: std.sync.Mutex<Registry> = new_registry()
     let woken: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
     defer drop_registry(move state)
@@ -219,13 +226,16 @@ pub layer Events.Memory: Events needs { EventLog, std.sys.Random, std.sys.Clock 
                     let _ = r.streams[i].own_up(now)
                 }
             }
+            let changes: Vec<JournalChange> = []
             for i in 0..r.hooks.len() {
                 if matches(which, r.hooks[i].interest, r.hooks[i].id, r.hooks[i].key) && r.hooks[i].interest.replay && !r.hooks[i].ended {
                     r.hooks[i].cursor = head.clone()
                     let body = "{\"type\":\"gap\",\"cursor\":${cursor_json(head, true)}}"
                     r.hooks[i].pending.push(control_message(body, "$message-$i", now))
+                    if HookJournal.enabled() { changes.push(hook_record(r.hooks[i])) }
                 }
             }
+            if !changes.is_empty() { HookJournal.commit(changes) }
         }
         let _ = woken.try_send(true)
     }
@@ -242,13 +252,16 @@ pub layer Events.Memory: Events needs { EventLog, std.sys.Random, std.sys.Clock 
                     end_stream(move s, .Some(error_object(error)))
                 }
             }
+            let changes: Vec<JournalChange> = []
             for j in 0..r.hooks.len() {
                 if matches(which, r.hooks[j].interest, r.hooks[j].id, r.hooks[j].key) && !r.hooks[j].ended {
                     r.hooks[j].ended = true
                     let last: Vec<Outgoing> = [control_message("{\"type\":\"terminated\",\"error\":${error_object(error)}}", "$message-$j", now)]
                     r.hooks[j].pending = last
+                    if HookJournal.enabled() { changes.push(hook_record(r.hooks[j])) }
                 }
             }
+            if !changes.is_empty() { HookJournal.commit(changes) }
         }
         let _ = woken.try_send(true)
     }
@@ -306,6 +319,7 @@ pub layer Events.Memory: Events needs { EventLog, std.sys.Random, std.sys.Clock 
         let expires = std.time.add(wall, hook.ttl) ?? wall
         let expires_ns = now + span_ns(hook.ttl)
         let grant: Option<WebhookGrant> = state.with { mut r =>
+            expire_hooks(mut r, now)
             for i in 0..r.hooks.len() {
                 if r.hooks[i].id == id && !r.hooks[i].ended {
                     // A live subscription is already at or past the client's cursor.
@@ -316,6 +330,7 @@ pub layer Events.Memory: Events needs { EventLog, std.sys.Random, std.sys.Clock 
                         r.hooks[i].secret = hook.secret.clone()
                     }
                     r.hooks[i].expires_ns = expires_ns
+                    save_hook(r.hooks[i])
                     return .Some(WebhookGrant { id: id.clone(), cursor: watermark(r.hooks[i], .None), expires, status })
                 }
             }
@@ -329,6 +344,7 @@ pub layer Events.Memory: Events needs { EventLog, std.sys.Random, std.sys.Clock 
                 old_secret: "", old_until_ns: 0, expires_ns, cursor: hook.cursor.clone(), pending: [],
                 last_ok: .None, failing_since: .None, failure: "", ended: false,
             })
+            save_hook(r.hooks[r.hooks.len() - 1])
             .Some(WebhookGrant { id: id.clone(), cursor: hook.cursor.clone(), expires, status: "" })
         }
         let _ = woken.try_send(true)
@@ -349,7 +365,11 @@ pub layer Events.Memory: Events needs { EventLog, std.sys.Random, std.sys.Clock 
     fn drop_webhook(id: str) -> bool {
         state.with { mut r =>
             let n = r.hooks.len()
-            r.hooks.retain({ h => h.id != id || h.ended })
+            r.hooks.retain { h =>
+                if h.id != id || h.ended { return true }
+                if HookJournal.enabled() { HookJournal.commit([JournalChange { key: "hook/${h.key}" }]) }
+                false
+            }
             r.hooks.len() < n
         }
     }
@@ -383,6 +403,7 @@ pub layer Events.Memory: Events needs { EventLog, std.sys.Random, std.sys.Clock 
             }
             if n >= CHALLENGES_PER_MINUTE || own >= CHALLENGES_PER_MINUTE { return false }
             r.challenged.push((host.clone(), now + MINUTE_NS, principal.clone()))
+            save_challenges(r)
             true
         }
     }
@@ -440,7 +461,9 @@ pub layer Events.Memory: Events needs { EventLog, std.sys.Random, std.sys.Clock 
                             control: false, attempt: 0, since_ns: 0, due_ns: now, busy: false,
                         })
                     }
+                    if !lost && item is .None && r.hooks[i].cursor == cursor { return true }
                     r.hooks[i].cursor = cursor.clone()
+                    save_hook(r.hooks[i])
                     return true
                 }
             }
@@ -459,7 +482,7 @@ pub layer Events.Memory: Events needs { EventLog, std.sys.Random, std.sys.Clock 
                     r.streams[i].last_ns = now
                 }
             }
-            r.hooks.retain({ h => if h.ended { !h.pending.is_empty() } else { h.expires_ns > now } })
+            expire_hooks(mut r, now)
         }
     }
 
@@ -468,6 +491,7 @@ pub layer Events.Memory: Events needs { EventLog, std.sys.Random, std.sys.Clock 
         state.with { mut r =>
             let out: Vec<Delivery> = []
             for i in 0..r.hooks.len() {
+                if !r.hooks[i].ended && r.hooks[i].expires_ns <= now { continue }
                 for j in 0..r.hooks[i].pending.len() {
                     if out.len() < max && !r.hooks[i].pending[j].busy && r.hooks[i].pending[j].due_ns <= now {
                         r.hooks[i].pending[j].busy = true
@@ -512,6 +536,7 @@ pub layer Events.Memory: Events needs { EventLog, std.sys.Random, std.sys.Clock 
                     } else {
                         drop_message(mut r.hooks[i], d.message)
                     }
+                    save_hook(r.hooks[i])
                 }
             }
         }
