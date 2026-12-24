@@ -1,6 +1,7 @@
-"""Check both README manifests and the HTTP instructions against the tag they name."""
+"""Check the published manifests against their tag and the derived example against the checkout."""
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -21,9 +22,22 @@ def check(entry, source):
 
 
 check("tools.main", (root / "examples/tools/main.blood").read_text())
+tag = re.search(r'tag: "(v[0-9.]+)"', readme).group(1)
+assert f"/blob/{tag}/examples/hello/main.blood" in readme
+check("hello.main", subprocess.check_output(["git", "show", f"{tag}:examples/hello/main.blood"], cwd=root, text=True))
+
+# The derived server is built from this checkout. The normal build checks stdio.
 hello = re.search(r"```blood\n(namespace hello\n.*?)\n```", readme, re.S).group(1)
-check("hello.main", hello)
-auth, call = re.search(r"`(mcp\.http\.Auth\.\w+)`[^`]*`(mcp\.http\.[^`]+)`", readme).groups()
-http = hello.replace("mcp.Local, Hello", f"mcp.Local, Hello, {auth}").replace("mcp.stdio.serve(mcp.stdio.Config {})", call)
+assert (root / "examples/hello/main.blood").read_text().endswith(hello + "\n")
+auth, call = re.search(r"`(mcp\.http\.Auth\.\w+)`.*?`(mcp\.http\.[^`]+)`", readme).groups()
+http = hello.replace("mcp.Local, Live", f"mcp.Local, {auth}, Live").replace("mcp.stdio.serve(mcp.stdio.Config {})", call)
 assert call in http and auth in http
-check("hello.main", http)
+with tempfile.TemporaryDirectory() as tmp:
+    folder = Path(tmp)
+    shutil.copytree(root / "mcp", folder / "mcp")
+    shutil.copytree(root / "examples/hello", folder / "hello")
+    (folder / "hello/main.blood").write_text(http + "\n")
+    workspace = re.sub(r"members: \[.*?\]", 'members: ["mcp", "hello"]', (root / "workspace.blood").read_text())
+    (folder / "workspace.blood").write_text(workspace)
+    subprocess.run(["blood", "pkg", "lock", "--offline"], cwd=tmp, check=True)
+    subprocess.run(["blood", "check"], cwd=tmp, check=True)

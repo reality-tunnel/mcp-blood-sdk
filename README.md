@@ -11,6 +11,8 @@ It implements protocol revision `2026-07-28`: servers and [clients](docs/guide.m
 
 ## A server
 
+This example uses the unreleased SDK in this checkout. With Blood 0.0.21, run `blood pkg fetch` and `blood run hello.main` from the repository root. The server reads MCP messages on standard input. To use the published SDK in a separate project, see [Install](#install).
+
 ```blood
 namespace hello
 
@@ -31,13 +33,17 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
 }
 ```
 
-The schemas come from the types, and the arguments arrive decoded. To serve HTTP instead, provide `mcp.http.Auth.Open` as well and call `mcp.http.serve(mcp.http.Config { port: 3000 })`. When building from this branch, use `serve_on_host` to check the Linux [open-file limit](docs/guide.md#open-files) at startup. That helper is new since v0.3.0.
+The SDK derives the schema and decodes the arguments. For HTTP, add `mcp.http.Auth.Open` to the providers and replace the call to `mcp.stdio.serve` with `mcp.http.serve_on_host(mcp.http.Config { port: 3000 })`. This checks the Linux [open-file limit](docs/guide.md#open-files). Try a [curl request](docs/guide.md#try-a-request).
 
-The [guide](docs/guide.md) covers every feature. [`examples/hello`](examples/hello/main.blood) is the server above, and [`examples/notes`](examples/notes/main.blood) uses most of the server side. [`examples/dice`](examples/dice/main.blood) has a page to roll its dice on, and [`examples/library`](examples/library/main.blood) serves skills. [`examples/tools`](examples/tools/main.blood) is a client.
+The [guide](docs/guide.md) covers both transports. Start with [hello](examples/hello/main.blood) for tools, [notes](examples/notes/main.blood) for shared state, [restart](examples/restart/main.blood) for persistent tasks and a health check, or [tools](examples/tools/main.blood) for a client. [Dice](examples/dice/main.blood) includes an app page and [library](examples/library/main.blood) serves skills.
 
 ## Install
 
-You need Blood 0.0.21. Add the package to `package.blood`, with the permissions it and its dependencies use:
+The standalone manifests below pin **v0.3.0** and use Blood 0.0.21. That release predates derived tools, the stdio edition, durable storage and the HTTP helpers above. See the [unreleased changes](CHANGELOG.md#unreleased) before upgrading, especially the stricter checks on client results and generated schemas.
+
+### Standalone server
+
+Copy [the v0.3.0 hello server](https://github.com/reality-tunnel/mcp-blood-sdk/blob/v0.3.0/examples/hello/main.blood) to `main.blood` in a new directory. Save this as `package.blood` beside it.
 
 ```blood
 Package {
@@ -59,9 +65,7 @@ Package {
 }
 ```
 
-Then run `blood pkg lock`.
-
-A server that only uses stdio needs none of that network access. For those, each release after 0.3.0 has a [second tag](docs/guide.md#without-the-network) that needs four permissions and no `grants`, and the compiler refuses the rest.
+Run `blood pkg lock` and `blood build hello.main -o hello`. The [stdio edition](docs/guide.md#without-the-network) in this checkout uses four permissions and no grants. The manifests on this page use the full package.
 
 ### Standalone client
 
@@ -98,7 +102,7 @@ The client uses `http` directly. Its permissions belong on the `Dep`, and grants
 
 ## Speed
 
-On an Apple M2, a small tool call over HTTP takes about 26 µs of CPU, against 85 µs with the official Rust SDK, 149 µs with TypeScript and 237 µs with Go. Slow tools keep up with the others too, as long as they use `.Wait`. See [the benchmark](bench/README.md).
+In the [published benchmark](bench/README.md) on an Apple M2, a small tool call over HTTP takes about 26 µs of CPU, against 85 µs with the official Rust SDK, 149 µs with TypeScript and 237 µs with Go. Slow tools keep up with the others too, as long as they use `.Wait`.
 
 ## Project
 

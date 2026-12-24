@@ -34,6 +34,7 @@ lint: unit
     BLOOD_RT_NOCACHE=1 blood test mcp --asan --all-reaching --skip-tag vm-only
     BLOOD_RT_NOCACHE=1 blood test mcp --tsan --all-reaching --skip-tag vm-only
     scripts/previous.sh
+    python3 scripts/manifest.py
     scripts/refused.sh
 
 # A server without the network, built as people outside would, and what the compiler has to refuse

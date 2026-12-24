@@ -2,15 +2,25 @@
 
 ## Unreleased
 
-New:
+### Before upgrading from v0.3.0
 
-- An edition for servers that only use stdio, as a second tag of each release: `vX.Y.Z-stdio`. It builds without `.Net`, `.Fs`, `.Process` and `.Env`, and without `grants`. See [Without the network](docs/guide.md#without-the-network).
-- `scripts/permissions.py` shows what a server and its dependencies may do, and whether the program fits that.
-- `@derive(mcp.Tools)` makes tools of a service, and `@derive(mcp.Schema)` makes a schema of a struct or an enum. Arguments arrive as the types you wrote. Handlers that write their schemas by hand work as before.
+- Generated [tool inputs and structs](docs/guide.md#tools) reject unknown properties. Remove extra keys before switching to derived schemas. Existing handwritten handlers still work.
+- The [typed client](docs/guide.md#client) reports `Failure.Protocol` for incomplete results, incorrectly typed required fields and unknown content blocks. Return `content: []` for a successful tool call with no blocks. Use `Client.call` up front to inspect unmodeled results. Retrying a tool can repeat its side effects.
+- The example `tools` client now exits 3 when a tool reports `isError`. Client and RPC failures still exit 1.
+- The hello and dice examples now treat `3.0` as an integer. If you copied their old `int_arg`, use `mcp.read<i64>(value)` and handle out-of-range values.
 
-Fixed:
+### New
 
-- The hello and dice examples read an integer written as `3.0` as if it were not there. If you copied `int_arg` from them, use `mcp.read<i64>(value)`.
+- `@derive(mcp.Tools)` turns a service into tools. `@derive(mcp.Schema)` generates schemas for structs and enums. Arguments arrive decoded. Test a handler directly with `Context.for_test` and `Context.close`.
+- The [stdio edition](docs/guide.md#without-the-network) needs Clock, Random, Scheduler and Stdio, with no dependency grants. `scripts/permissions.py` checks a server's permissions. The edition has its own manifest and release script.
+- [HTTP servers](docs/guide.md#http) can share a port with a fallback handler, report an assigned port before handling signals and budget open files across callers and outgoing fetches. Use `serve_on_host` to read the Linux file limit. Existing `serve` and `Server.run` keep their permission requirements.
+- The optional [durable package](docs/guide.md#durable-storage) recovers tasks, events and webhook subscriptions after a process restart. It needs a private directory and one writer. Data is plaintext and a power cut can still lose data.
+- `ToolResult.both` pairs text with structured content. The client can [write complete JSON results](docs/guide.md#writing-results-as-json) for tools, resources and prompts. `Skill.file_uri` and `SkillBook.locate` map skill files to resource URIs and back.
+
+### Reliability and performance
+
+- An answer to a waiting stdio call now releases its request ID before the client can reuse it. Malformed event positions fail before advancing the client's cursor.
+- Moving request parameters and borrowing values during validation reduce copying. In isolated Linux HTTP comparisons against v0.3.0, CPU per call dropped 63% for a declared array of 1,500 rows, about 42% for a declared 64 KB escaped string and 28% for 8 KB. Small calls and 1 KB strings showed no meaningful gain. These figures describe the parsing and validation changes in isolation.
 
 ## 0.3.0 (2026-12-23)
 

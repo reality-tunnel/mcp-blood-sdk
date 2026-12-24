@@ -1,5 +1,7 @@
 # Guide
 
+This guide follows the checkout. The [installation examples](../README.md#install) pin the previous release. See [what changed](../CHANGELOG.md#unreleased) for upgrade notes.
+
 A server is a layer for the `mcp.Handler` service. Only `info` is required. Every other operation has a default, and `capabilities` says which ones to offer: a method whose capability is off answers "method not found". By default only tools are on.
 
 [`examples/notes`](../examples/notes/main.blood) shows most of what follows working together.
@@ -23,7 +25,7 @@ Call a handler directly with a test context. It starts with an anonymous caller 
 
 ```blood
 test "the server offers tools" {
-    provide { Hello } {
+    provide { Live, Sums.Server(mcp.Implementation { name: "hello", version: "1" }) } {
         let cx = mcp.Context.for_test()
         defer mcp.Context.close(move cx)
         assert !mcp.Handler.tools(cx).is_empty()
@@ -94,6 +96,8 @@ A parameter of type `mcp.Context` is not an argument. If the only other paramete
 | An enum without payloads | `enum` of its names in snake_case |
 | A struct | `object` that refuses other properties |
 | `std.json.Value` | Anything |
+
+**When moving from handwritten schemas**, check clients for extra keys. Generated tool inputs and nested structs set `additionalProperties: false`. The server returns a tool error naming the unknown field before running the handler. If callers depend on accepting arbitrary keys, keep a handwritten schema or model that field as `std.json.Value`.
 
 On a field, `@mcp.Schema(..)` takes `name`, `title`, `min`, `max`, `min_len`, `max_len`, `pattern`, `format`, `unique` and `header`. Maps, enums with payloads and types that contain themselves do not compile. Take a `std.json.Value` for those.
 
@@ -546,7 +550,9 @@ Whoever goes over it gets a `429` that says when to try again. Callers without a
 
 ### Without the network
 
-Each release has a second tag for servers that only use stdio, such as `vX.Y.Z-stdio`. It is the same package without HTTP, TLS and the client, so it needs four permissions instead of eight, and no `grants`:
+The stdio edition omits HTTP, TLS, file loading and the client. It uses four permissions and no `grants`. In this checkout, run `just stdio-edition` to build and test a [derived server](../tests/stdio/server/main.blood) against a temporary local release.
+
+The example below shows the tag format. Replace `vX.Y.Z-stdio` with a published stdio tag when one is available. There is no stdio tag for v0.3.0.
 
 ```blood
 Dep {
@@ -566,7 +572,7 @@ Dep {
 The compiler refuses the build if the SDK or one of its dependencies wants more. Your own code has no such list, so let `main` provide only what is needed, and not `std.sys.Host`:
 
 ```blood
-provide { std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, mcp.Local, Hello } {
+provide { std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, mcp.Local, Live, Sums.Server(mcp.Implementation { name: "hello", version: "1" }) } {
     mcp.stdio.serve(mcp.stdio.Config {})?
 }
 ```
@@ -599,7 +605,7 @@ provide { http.Client.Reactor(mcp.client.reach(url)), mcp.client.App.Quiet, mcp.
 
 - One `Client` can be shared by many threads. Make one for each server.
 - `list_tools`, `list_resources`, `list_templates` and `list_prompts` fetch every page. `call_tool`, `read`, `get_prompt`, `complete` and `discover` do what they say.
-- A missing array, an unreadable item or an unknown content block fails the whole typed call with `Failure.Protocol`. An empty `content` array is valid. Older servers may omit `resultType`. To inspect a result the SDK cannot represent, use `Client.call` from the start. Repeating a tool call may repeat its effects.
+- A missing or wrongly typed required array, an unreadable item or an unknown content block fails the whole typed call with `Failure.Protocol`. An empty `content` array is valid. Older servers may omit `resultType`. To inspect a result the SDK cannot represent, use `Client.call` from the start. Repeating a tool call may repeat its effects.
 - Lists fail on malformed entries. Exceptions that the client filters with `App.warn` include invalid HTTP header mappings and invalid skills.
 - A tool that fails returns a result with `is_error`, for the model to read. Everything else that goes wrong is a `mcp.client.Failure`. The example `tools` client prints the tool’s text and exits 3 on `is_error`. It exits 0 on success, 1 on client or RPC failure and 2 for a usage error.
 - `reach(url)` allows `https` to public addresses, or this machine if that is where the server is. Servers tell clients where to sign in, so do not replace it with something looser.
@@ -609,6 +615,8 @@ provide { http.Client.Reactor(mcp.client.reach(url)), mcp.client.App.Quiet, mcp.
 - What a server says about itself and its tools is not to be trusted. Ask the user before calling tools that change things.
 
 ## Writing results as JSON
+
+To return both a readable summary and structured data from a tool, use `mcp.ToolResult.both("Two rows", r#"{"rows":2}"#)`.
 
 Use `mcp.client.write_tool_result`, `write_read_result` or `write_prompt_result` for a complete JSON result object, including `resultType` and any top-level `_meta`. Each writes one value, so it can go into an array too.
 
