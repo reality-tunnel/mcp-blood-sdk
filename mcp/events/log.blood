@@ -2,26 +2,34 @@
 namespace mcp
 
 priv struct Ring {
-    /// Tells one log's cursors from another's.
+    /// Fresh for this writer, even when reopening an existing log.
     epoch: str,
+    /// In a stored ring, one writer id for each cursor from first through head.
+    /// The memory ring has only one writer and needs no extra ids.
+    writers: Vec<str> = [],
     first: u64,
     items: Vec<Event>,
 }
 
 priv const RING_SIZE: u64 = 4096
 
-priv fn new_epoch() -> str needs { std.sys.Random, std.sys.Clock } {
-    let raw = std.sys.Random.bytes(6) catch { std.os.Errno { .. } => return "${std.time.wall_ns()}" }
+priv fn new_epoch(size: u64) -> str needs { std.sys.Random, std.sys.Clock } {
+    let raw = std.sys.Random.bytes(size) catch { std.os.Errno { .. } => return "${std.time.wall_ns()}" }
     std.enc.base64_str(raw, std.enc.Base64.UrlNoPad)
 }
 
 priv fn new_ring() -> std.sync.Mutex<Ring> needs { LogJournal, std.sys.Random, std.sys.Clock } {
-    let ring = Ring { epoch: new_epoch(), first: 0, items: [] }
+    let ring = Ring { epoch: new_epoch(if LogJournal.enabled() { 16 } else { 6 }), first: 0, items: [] }
     if LogJournal.enabled() && restore_ring(mut ring) is .None { LogJournal.damaged() }
     std.sync.Mutex.new(move ring)
 }
 
-priv fn ring_head(r: Ring) -> str { "${r.epoch}.${r.first + r.items.len()}" }
+priv fn cursor_at(r: Ring, n: u64) -> str {
+    if r.writers.is_empty() { return "${r.epoch}.$n" }
+    "${r.writers[n - r.first]}.$n"
+}
+
+priv fn ring_head(r: Ring) -> str { cursor_at(r, r.first + r.items.len()) }
 
 priv fn ring_now(m: std.sync.Mutex<Ring>) -> str { m.with { mut r => ring_head(r) } }
 
@@ -39,13 +47,21 @@ pub layer EventLog.Backed: EventLog needs { LogJournal, std.sys.Random, std.sys.
 
     fn append(event: Event) {
         ring.with { mut r =>
-            if LogJournal.enabled() { append_record(r, event) }
+            if LogJournal.enabled() {
+                append_record(r, event)
+                r.writers.push(r.epoch.clone())
+            }
             r.items.push(event.clone())
             // Dropping half at a time keeps appends cheap.
             if r.items.len() >= RING_SIZE * 2 {
                 let kept: Vec<Event> = []
                 for i in RING_SIZE..r.items.len() { kept.push(r.items[i].clone()) }
                 r.items = kept
+                if !r.writers.is_empty() {
+                    let writers: Vec<str> = []
+                    for i in RING_SIZE..r.writers.len() { writers.push(r.writers[i].clone()) }
+                    r.writers = writers
+                }
                 r.first += RING_SIZE
             }
         }
@@ -59,7 +75,13 @@ pub layer EventLog.Backed: EventLog needs { LogJournal, std.sys.Random, std.sys.
             let from: Option<u64> = .None
             let parts = cursor.split(".")
             if parts.len() == 2 {
-                if parts[0] == r.epoch { from = (try std.num.parse_u64(parts[1])).ok() }
+                if (try std.num.parse_u64(parts[1])).ok() is .Some(n) {
+                    if r.writers.is_empty() {
+                        if parts[0] == r.epoch { from = .Some(n) }
+                    } else if n < r.first || (n <= end && parts[0] == r.writers[n - r.first]) {
+                        from = .Some(n)
+                    }
+                }
             }
             let start = from ?? end
             let lost = from is .None || start < r.first || start > end
@@ -67,8 +89,8 @@ pub layer EventLog.Backed: EventLog needs { LogJournal, std.sys.Random, std.sys.
             if start > end { start = end }
             let stop = std.num.min(end, start + max)
             let items: Vec<Logged> = []
-            for i in start..stop { items.push(Logged { event: r.items[i - r.first].clone(), cursor: "${r.epoch}.${i + 1}" }) }
-            LogPage { items, cursor: "${r.epoch}.$stop", lost, more: stop < end }
+            for i in start..stop { items.push(Logged { event: r.items[i - r.first].clone(), cursor: cursor_at(r, i + 1) }) }
+            LogPage { items, cursor: cursor_at(r, stop), lost, more: stop < end }
         }
     }
 }
