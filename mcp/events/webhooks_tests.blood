@@ -135,3 +135,91 @@ test "a caller gets 60 callback checks a minute, and so does a host" {
         assert Events.may_challenge("h60", "a") && Events.may_challenge("same", "e")
     }
 }
+
+test "events being handed over do not undo a gap" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        let _ = put(hook("a", EventLog.head()))?
+        let ch: std.sync.Channel<Frame> = std.sync.Channel.unbounded<Frame>()
+        let keep = ch.sink()
+        let _ = open_feed(ch, "events/stream", r#""name":"n""#, "")
+        emit_n(1)
+        emit_n(2)
+        // The delivery loop has looked up who is behind, and then the gap is reported.
+        let readers = Events.behind(EventLog.head())
+        assert readers.len() == 2
+        Events.report_gap(Select { name: "n" })
+        let after = EventLog.head()
+        for r in readers { feed(r) }
+        let sent = Events.due(10)
+        assert sent.len() == 1 && sent[0].body.contains("\"type\":\"gap\"") && sent[0].body.contains(after)
+        for f in drain(ch) { assert !f.contains("events/event") }
+        emit_n(3)
+        turn()
+        let next = Events.due(10)
+        assert next.len() == 1 && next[0].body.contains("\"e3\"")
+        std.sync.Sink.release(move keep)
+        std.sync.Channel.release(move ch)
+        // Until the third is accepted, the place to go on from is the one that the gap named.
+        assert put(hook("a", after))?.cursor == after
+    }
+}
+
+/// Holds one caller of `EventLog.head` between reading it and returning.
+priv shareable service Door {
+    fn arm();
+    fn pass();
+    /// Returns once somebody stands in the door.
+    fn reached() -> bool;
+    fn open();
+}
+
+priv fn drop_door(move c: std.sync.Channel<bool>) { std.sync.Channel.release(move c) }
+
+priv layer Door.Once: Door {
+    let armed: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+    let there: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+    let go: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+    defer drop_door(move armed)
+    defer drop_door(move there)
+    defer drop_door(move go)
+    fn arm() { let _ = armed.try_send(true) }
+    fn pass() {
+        if armed.try_recv() is .Ok(_) {
+            let _ = there.try_send(true)
+            // Gives up after a while, for whoever holds a lock that the opener needs.
+            let _ = go.recv_timeout(300_000_000)
+        }
+    }
+    fn reached() -> bool { there.recv_timeout(5_000_000_000) is .Ok(_) }
+    fn open() { let _ = go.try_send(true) }
+}
+
+priv layer SlowHead: EventLog needs { EventLog, Door } {
+    fn head() -> str {
+        let h = EventLog.head()
+        Door.pass()
+        h
+    }
+    ..
+}
+
+test "a gap reported late does not send events a second time" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks, Door.Once, EventLog.Memory, SlowHead, Events.Memory, Feeds } {
+        let _ = put(hook("a", EventLog.head()))?
+        emit_n(1)
+        Door.arm()
+        scope {
+            let gap = fork { Events.report_gap(Select { name: "n" }) }
+            assert Door.reached()
+            // Meanwhile the delivery loop goes on past the position that the gap has read.
+            emit_n(2)
+            turn()
+            Door.open()
+            std.tasks.Task.join_ok(move gap)
+        }
+        turn()
+        let twos: u64 = 0
+        for d in Events.due(10) { if d.body.contains("\"e2\"") { twos += 1 } }
+        assert twos == 1
+    }
+}
