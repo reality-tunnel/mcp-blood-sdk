@@ -79,4 +79,6 @@ What one process keeps is always a service: `TaskStore`, `EventLog`, `Events`, `
 | `tests/outside/` | Types that programs outside can no longer copy, drop or share |
 | `scripts/previous.sh` | Changes that break the example programs of the last release |
 
+`just events-suite` fetches the pinned commit in a temporary bare repository and exports it to `build/events-<commit>`. The cache contains plain files so checkout tools see only the SDK repository. Run `scripts/test-events-build.sh` to check a cold build and a second run with Git transfers disabled. The old `build/events-suite` checkout, if present, is left alone.
+
 A new model or script should be seen to fail first: plant the bug it is for in a copy.

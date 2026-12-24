@@ -143,17 +143,22 @@ conformance: build
     scripts/conformance.sh {{server}}
 
 events: build events-suite
-    scripts/events.sh {{server}} build/events-suite/dist/index.js
+    scripts/events.sh {{server}} build/events-{{events_commit}}/dist/index.js
 
 # The Events scenarios are still a pull request, so they are built from one exact commit
 events-suite:
     #!/bin/sh
     set -eu
-    [ ! -f build/events-suite/dist/index.js ] || exit 0
-    rm -rf build/events-suite
-    git init -q build/events-suite
-    cd build/events-suite
-    git fetch -q --depth 1 https://github.com/modelcontextprotocol/conformance {{events_commit}}
-    git checkout -q FETCH_HEAD
+    dir=build/events-{{events_commit}}
+    if [ -f "$dir/.built" ] && [ -f "$dir/dist/index.js" ]; then exit 0; fi
+    repo=$(mktemp -d)
+    trap 'rm -rf "$repo"' EXIT
+    git init --bare -q "$repo"
+    git -C "$repo" fetch -q --depth 1 https://github.com/modelcontextprotocol/conformance {{events_commit}}
+    git -C "$repo" archive {{events_commit}} > "$repo/source.tar"
+    mkdir -p "$dir"
+    tar -xf "$repo/source.tar" -C "$dir"
+    cd "$dir"
     npm ci --ignore-scripts --no-audit --no-fund --silent
     npm run build --silent
+    touch .built
