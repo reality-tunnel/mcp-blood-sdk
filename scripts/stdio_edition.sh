@@ -133,7 +133,7 @@ refusals() {
   # A server whose tool wants the network, though `main` does not provide it
   dir=$work/refusals/tool
   mkdir -p "$dir"
-  sed 's|if name == "ring" {|if name == "ring" { let _ = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {});|' \
+  sed 's|fn ring(name: str) -> str {|fn ring(name: str) -> str { let _ = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {});|' \
     tests/stdio/server/main.blood > "$dir/main.blood"
   sed "s|@SDK@|file://$work/release|" tests/stdio/server/package.blood.in > "$dir/package.blood"
   if (cd "$dir" && blood pkg lock && blood check) > "$dir/log.txt" 2>&1; then fail "a tool used the network" "$dir/log.txt"

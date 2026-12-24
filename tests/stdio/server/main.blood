@@ -1,48 +1,40 @@
-/// A server from the edition for stdio, with everything that edition can wait for. `main` provides only what
-/// `mcp.stdio.serve` needs, and not `std.sys.Host`.
+/// Derived tools and waits in the edition for stdio. Only the four services this server needs.
 namespace quiet
 
-const NAP: str = r#"{"type":"object","properties":{"ms":{"type":"integer"}},"required":["ms"]}"#
-const NAME: str = r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#
+@derive(mcp.Tools)
+shareable service Bells {
+    /// Sleeps without a thread
+    fn nap(cx: mcp.Context, ms: u64) -> mcp.ToolReply;
+    /// Waits until ring is called with the same name
+    fn listen(cx: mcp.Context, name: str) -> mcp.ToolReply;
+    /// Ends a listen
+    fn ring(name: str) -> str;
+}
 
-layer Quiet: mcp.Handler needs { mcp.Waits } {
+layer Quiet: mcp.Handler, Bells needs { mcp.Waits } {
     fn info() -> mcp.Implementation { mcp.Implementation { name: "quiet", version: "1" } }
-    fn capabilities() -> mcp.Capabilities { mcp.Capabilities { tools: true, events: true } }
+    fn capabilities() -> mcp.Capabilities { mcp.Capabilities { events: true } }
 
-    fn tools(_cx: mcp.Context) -> Vec<mcp.Tool> {
-        [
-            mcp.Tool { name: "nap", description: "Sleeps without a thread", input_schema: NAP },
-            mcp.Tool { name: "listen", description: "Waits until `ring` is called with the same name", input_schema: NAME },
-            mcp.Tool { name: "ring", description: "Ends a `listen`", input_schema: NAME },
-        ]
-    }
-
-    fn call_tool(cx: mcp.Context, name: str, args: std.json.Value) -> mcp.ToolReply fails { mcp.RpcError } {
-        if name == "ring" { return .Done(mcp.ToolResult.text("${mcp.Waits.signal(text_arg(args), "rung")}")) }
-        let .Some(ends) = cx.woken() else {
-            let on: mcp.WaitFor = if name == "nap" { .Sleep(mcp.span_from_ms(ms_arg(args))) } else { .Signal(text_arg(args)) }
-            return .Wait(mcp.Wait { on: [on], timeout: std.time.seconds(5) })
-        }
-        .Done(mcp.ToolResult.text(match ends[0] {
-            .Slept => "slept",
-            .Signaled(v) => v.clone(),
-            .Failed(why) => "failed: $why",
-        }))
-    }
+    fn nap(cx: mcp.Context, ms: u64) -> mcp.ToolReply { wait_for(cx, .Sleep(mcp.span_from_ms(ms))) }
+    fn listen(cx: mcp.Context, name: str) -> mcp.ToolReply { wait_for(cx, .Signal(name.clone())) }
+    fn ring(name: str) -> str { "${mcp.Waits.signal(name, "rung")}" }
 
     fn events(_principal: str) -> Vec<mcp.EventType> { [mcp.EventType { name: "e", description: "", webhook: true }] }
 }
 
-fn text_arg(args: std.json.Value) -> str {
-    if args.get_view("name") is .Some(v) { (v.as_str() ?? "").clone() } else { "" }
-}
-
-fn ms_arg(args: std.json.Value) -> u64 {
-    if args.get_view("ms") is .Some(v) { (try std.num.parse_u64("${v.as_i64() ?? 0}")).ok() ?? 0 } else { 0 }
+fn wait_for(cx: mcp.Context, move on: mcp.WaitFor) -> mcp.ToolReply {
+    let .Some(ends) = cx.woken() else {
+        return .Wait(mcp.Wait { on: [move on], timeout: std.time.seconds(5) })
+    }
+    .Done(mcp.ToolResult.text(match ends[0] {
+        .Slept => "slept",
+        .Signaled(v) => v.clone(),
+        .Failed(why) => "failed: $why",
+    }))
 }
 
 pub fn main() fails { std.sys.IoError, std.os.Errno } {
-    provide { std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, mcp.Local, Quiet } {
+    provide { std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, mcp.Local, Quiet, Bells.Added } {
         mcp.stdio.serve(mcp.stdio.Config {})?
     }
 }

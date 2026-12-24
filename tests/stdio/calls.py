@@ -50,7 +50,12 @@ class Server:
 
 s = Server(sys.argv[1])
 s.send(1, "tools/list")
-check("lists its tools", [t["name"] for t in s.answer(1)[1]["result"]["tools"]] == ["nap", "listen", "ring"])
+tools = s.answer(1)[1]["result"]["tools"]
+check("lists its tools", [t["name"] for t in tools] == ["nap", "listen", "ring"])
+check("nap takes a derived, closed object", tools[0]["inputSchema"].get("additionalProperties") is False)
+s.call("invalid", "nap", ms=1, typo=True)
+invalid = s.answer("invalid")[1]["result"]
+check("rejects an undeclared argument", invalid.get("isError") and "/typo: unknown property" in s.text("invalid"), invalid)
 
 start = time.monotonic()
 s.call("n", "nap", ms=300)
