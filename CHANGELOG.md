@@ -4,7 +4,7 @@
 
 ### Before upgrading from v0.3.0
 
-- Generated [tool inputs and structs](docs/guide.md#tools) reject unknown properties. Remove extra keys before switching to derived schemas. Existing handwritten handlers still work.
+- Generated [tool inputs and structs](docs/guide.md#tools) reject unknown properties. Remove extra keys before switching to derived schemas. Existing handwritten handlers still work. When a derived tool added with `Added` shares a name with a handwritten tool, its schema and implementation both take precedence.
 - The [typed client](docs/guide.md#client) reports `Failure.Protocol` for incomplete results, incorrectly typed required fields and unknown content blocks. Return `content: []` for a successful tool call with no blocks. Use `Client.call` up front to inspect unmodeled results. Retrying a tool can repeat its side effects.
 - The example `tools` client now exits 3 when a tool reports `isError`. Client and RPC failures still exit 1.
 - The hello and dice examples now treat `3.0` as an integer. If you copied their old `int_arg`, use `mcp.read<i64>(value)` and handle out-of-range values.
