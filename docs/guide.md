@@ -105,7 +105,7 @@ shareable service Library {
 layer Shelves: Library { ... }
 ```
 
-A server that has only tools is then complete: `provide { Shelves, Library.Server(mcp.Implementation { name: "library", version: "1.0.0" }) }`. For one with resources, prompts or anything else, write a `Handler` without `tools` and `call_tool`, and put the tools beside it: `provide { Books, Shelves, Library.Added }`. One layer can be both, `layer Books: mcp.Handler, Library`, and then they share its state. `Added` also turns on the capabilities that the tools need. A function whose body is in the service needs none in the layer, as in [`examples/hello`](../examples/hello/main.blood).
+A server that has only tools is then complete: `provide { Shelves, Library.Server(mcp.Implementation { name: "library", version: "1.0.0" }) }`. For one with resources, prompts or anything else, write a `Handler` without `tools` and `call_tool`, and put the tools beside it: `provide { Books, Shelves, Library.Added }`. One layer can be both, `layer Books: mcp.Handler, Library`, and then they share its state. `Added` also turns on the capabilities that the tools need. If the handler beside it has a tool of the same name, the added one takes its place, in the list as well as when called. A function whose body is in the service needs none in the layer, as in [`examples/hello`](../examples/hello/main.blood).
 
 What a function returns decides what the client gets:
 
@@ -367,7 +367,7 @@ Use a trusted local parent directory. The store creates the last directory with 
 
 Blood's `kv` provides a checksummed write-ahead log. The server waits for ordered writes before acknowledging a change. **Recovery covers process crashes, including SIGKILL. Power loss is outside this guarantee.** On macOS an ordered write can still be in the device cache. After rollback, a new writer can reuse a sequence number. Each stored event records the writer id for its cursor, so a cursor from the discarded suffix reports a gap even if the new writer has reached the same position. A gap cannot restore missing events. Reconcile with the source of truth after a rollback. A torn write can also leave the store unable to open. Keep a tested backup.
 
-Keep the wall clock accurate for deadlines across restarts. The server loads live records into memory at startup and keeps the usual in-memory limits. Budget extra space for log files, especially with slow webhook receivers. A storage read, decode or commit failure during service operation stops the process because the SDK cannot safely proceed with an uncertain commit. Check disk space, permissions and ownership before restarting.
+Keep the wall clock accurate for deadlines across restarts. The server loads live records into memory at startup and keeps the usual in-memory limits. Budget extra space for log files, especially with slow webhook receivers. A storage read, decode or commit failure during service operation stops the process because the SDK cannot safely proceed with an uncertain commit. That includes a store that cannot open its next table or log because the process has run out of file descriptors, which idle connections can bring about. Over HTTP, give the server its [file budget](#open-files): `serve_on_host` or `Config.for_host` on Linux, an explicit `Config.file_limit` elsewhere. Check disk space, permissions and ownership before restarting.
 
 ## Pages
 

@@ -79,9 +79,13 @@ pub fn refused(tool: str, at: str, reason: str) -> mcp.ToolReply {
 
 pub fn failed(text: str) -> mcp.ToolReply { .Done(mcp.ToolResult.error(text)) }
 
-/// The tools of a handler, and those added to it.
+/// The tools of a handler, and those added to it. An added tool takes the place of one with its name: it is the one
+/// that `call_tool` runs, and the dispatcher checks arguments against the first schema it finds for a name.
 pub fn both(own: Vec<mcp.Tool>, more: Vec<mcp.Tool>) -> Vec<mcp.Tool> {
-    let all = own.clone()
+    let all: Vec<mcp.Tool> = []
+    for t in own {
+        if more.find_index({ m => m.name == t.name }) is .None { all.push(t.clone()) }
+    }
     for t in more { all.push(t.clone()) }
     all
 }

@@ -109,3 +109,38 @@ test "a field can be repeated in a header" {
     let all = mirrors_of(schema)?
     assert all.len() == 1 && all[0].name == "A" && all[0].path == ["country"]
 }
+
+@derive(Schema, Copy)
+priv struct Small {
+    @Schema(max: 10)
+    a: u32,
+}
+
+@derive(Tools)
+priv shareable service Shadow {
+    /// Has the name of one of the sample's tools, whose schema allows any integer and other members
+    fn add(v: Small) -> str;
+}
+
+priv layer ShadowLive: Shadow {
+    fn add(v: Small) -> str { "a is ${v.a}" }
+}
+
+/// The dispatcher validates with the first tool of a name, and `Added` calls its own. They must be the same one,
+/// or the limits of the added tool are never checked.
+test "an added tool takes the place of one with the same name, schema included" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        provide { Sample, ShadowLive, Shadow.Added } {
+            assert call_extra("add", r#"{"a":3}"#).contains("a is 3")
+            let over = call_extra("add", r#"{"a":11}"#)
+            assert over.contains("\"isError\":true") && over.contains("/a: must be at most 10") && !over.contains("a is 11")
+            assert call_extra("add", r#"{"a":3,"more":1}"#).contains("/more: unknown property")
+            let cx = Context.for_test()
+            defer Context.close(move cx)
+            let named: u64 = 0
+            for t in Handler.tools(cx) { if t.name == "add" { named += 1 } }
+            assert named == 1
+            assert call_extra("log", "{}").contains("logged")
+        }
+    }
+}
