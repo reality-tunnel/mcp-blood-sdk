@@ -64,8 +64,9 @@ priv fn check_standard_headers(h: Headers, method: str, params: std.json.Value, 
 priv fn check_param_headers(h: Headers, schema: std.json.Value, args: std.json.Value) fails { RpcError } {
     let .Some(props) = schema.get_view("properties") else { return }
     let .Object { keys, values } = props else { return }
+    let missing = std.json.Value.Null
     for i in 0..keys.len() {
-        let value: std.json.Value = if args.get_view(keys[i]) is .Some(v) { v.to_owned() } else { .Null }
+        let value: view std.json.Value = if args.get_view(keys[i]) is .Some(v) { v } else { missing }
         if text_field(values[i], "x-mcp-header") is .Some(suffix) {
             let name = "Mcp-Param-$suffix"
             let sent = h.find(std.text.ascii_lower_str(name))?

@@ -29,3 +29,16 @@ test "header values survive the trip" {
         for i in 0..sent.len() { assert sent.byte(i) >= ' ' && sent.byte(i) <= '~' }
     }
 }
+
+test "nested parameter headers are checked even when the parent is absent" {
+    let schema = std.json.Value.parse(r#"{"properties":{"o":{"properties":{"b":{"type":"integer","x-mcp-header":"B"}}}}}"#) ?? .Null
+    let h = Headers { all: [("mcp-param-b", "2")] }
+    let args = std.json.Value.parse(r#"{"o":{"b":2}}"#) ?? .Null
+    assert (try check_param_headers(h, schema, args)).is_ok()
+    assert (try check_param_headers(Headers {}, schema, args)).is_err()
+    for raw in ["{}", r#"{"o":null}"#, r#"{"o":{"b":null}}"#] {
+        let absent = std.json.Value.parse(raw) ?? .Null
+        assert (try check_param_headers(h, schema, absent)).is_err()
+        assert (try check_param_headers(Headers {}, schema, absent)).is_ok()
+    }
+}
