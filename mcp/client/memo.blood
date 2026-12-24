@@ -1,0 +1,86 @@
+/// Answers that a server said may be used again for a while.
+namespace mcp.client
+
+/// One answer, or one list with all its pages.
+priv struct Kept {
+    method: str,
+    params: str,
+    values: Vec<std.json.Value>,
+    until_ns: u64,
+    size: u64,
+}
+
+priv struct Memo {
+    all: Vec<Kept> = [],
+    /// Grows whenever something is forgotten, so that an answer that was already on its way is not kept.
+    age: u64 = 0,
+}
+
+priv const MAX_KEPT: u64 = 256
+/// Longer than any answer should be trusted, whatever the server says.
+priv const MAX_FRESH_MS: u64 = 86_400_000
+
+/// Forgets every answer that is kept, so that the next calls ask the server again.
+pub fn Client.forget(c: Client) { forget_if(c.memo, "") }
+
+/// Forgets the answers to methods that start with `method`.
+priv fn forget_if(memo: std.sync.Mutex<Memo>, method: str) {
+    memo.with { mut m =>
+        m.age += 1
+        m.all.retain { k => !k.method.starts_with(method) }
+    }
+}
+
+/// What is kept for this request, if it is still fresh, and otherwise the memo's age.
+priv fn recall(c: Client, method: str, params: str) -> Result<Vec<std.json.Value>, u64> needs { std.sys.Clock } {
+    if !c.config.cache { return .Err(0) }
+    let now = std.sys.Clock.now()
+    c.memo.with { mut m =>
+        m.all.retain { k => k.until_ns > now }
+        for k in m.all { if k.method == method && k.params == params { return .Ok(k.values.clone()) } }
+        .Err(m.age)
+    }
+}
+
+/// How long an answer stays fresh, in milliseconds.
+priv fn fresh_ms(r: std.json.Value) -> u64 {
+    let n: i64 = if r.get_view("ttlMs") is .Some(t) { t.as_i64() ?? 0 } else { 0 }
+    if n <= 0 { 0 } else { std.num.min(n.to_u64(), MAX_FRESH_MS) }
+}
+
+/// Keeps an answer for `ms`. `age` is what `recall` said before the request was sent.
+priv fn keep(c: Client, method: str, params: str, values: Vec<std.json.Value>, ms: u64, age: u64) needs { std.sys.Clock } {
+    if ms == 0 || !c.config.cache { return }
+    let size: u64 = 0
+    for v in values { size += v.encode().len() }
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    c.memo.with { mut m =>
+        if m.age != age || size > c.config.max_message { return }
+        m.all.retain { k => k.method != method || k.params != params }
+        let total = size
+        for k in m.all { total += k.size }
+        // The oldest go first.
+        while !m.all.is_empty() && (m.all.len() >= MAX_KEPT || total > c.config.max_message) {
+            total -= m.all[0].size
+            let _ = try m.all.remove(0)
+        }
+        m.all.push(Kept { method: method.clone(), params: params.clone(), values: values.clone(), until_ns: until, size })
+    }
+}
+
+/// Forgets what `change` says is out of date.
+priv fn forget_changed(c: Client, change: Change) {
+    match change {
+        // Changes were missed until now.
+        .Agreed(_) => c.forget(),
+        .Tools => forget_if(c.memo, "tools/"),
+        .Prompts => forget_if(c.memo, "prompts/"),
+        .Resources => {
+            forget_if(c.memo, "resources/list")
+            forget_if(c.memo, "resources/templates/")
+        }
+        // It may be part of another resource, and only the server knows of which.
+        .Resource(_) => forget_if(c.memo, "resources/read"),
+        .Events | .Task(_) => (),
+    }
+}

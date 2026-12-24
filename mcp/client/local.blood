@@ -86,6 +86,8 @@ pub fn Client.restart(c: Client) needs { std.sys.Process, std.sys.Clock } fails 
         std.time.sleep(std.time.millis(1))
     }
     let done = try revive_pipe(c.pipe)
+    // The new program may be another version.
+    c.forget()
     stop_leading(c.pipe)
     done?
 }

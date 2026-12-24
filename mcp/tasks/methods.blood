@@ -16,9 +16,22 @@ priv fn run_task_get(p: std.json.Value, cx: Context) -> str needs { Handler, Tas
 priv fn run_task_update(p: std.json.Value, cx: Context) -> str needs { Handler, Hub, TaskStore } fails { RpcError, std.json.Bad } {
     let id = task_id_of(cx, p)?
     let answers = need_object(p, "inputResponses")?
+    let .Some(v) = TaskStore.get(id, cx.principal) else { fail no_task() }
+    if v.state is .InputRequired(open) {
+        for q in open {
+            if answers.get_view(q.0) is .Some(a) { check_form(q.0, form_of(q.1), a)? }
+        }
+    }
     if !TaskStore.respond(id, cx.principal, answers) { fail no_task() }
     announce_task(id, cx.principal)
     empty_result()?
+}
+
+/// The schema of the form in a question, given as raw JSON. Null for other questions.
+priv fn form_of(question: str) -> std.json.Value {
+    let q = std.json.Value.parse(question) ?? .Null
+    let .Some(p) = q.get_view("params") else { return .Null }
+    if p.get_view("requestedSchema") is .Some(s) { s.to_owned() } else { .Null }
 }
 
 priv fn run_task_cancel(p: std.json.Value, cx: Context) -> str needs { Handler, Hub, TaskStore } fails { RpcError, std.json.Bad } {

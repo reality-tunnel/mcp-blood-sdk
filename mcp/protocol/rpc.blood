@@ -20,6 +20,14 @@ pub struct RpcError {
     pub data: str = "",
     /// The HTTP status to send, unless a stream has already started. `0` follows from `code`.
     pub status: u16 = 0,
+    /// What the caller's token must allow. Over HTTP, the client is told to ask its user for these.
+    pub scopes: Vec<str> = [],
+}
+
+/// The caller may do this only with a token that allows all of `scopes`. Name every one that the operation
+/// needs, also those that the token has, so that the user is asked once. See `Context.require_scopes`.
+pub fn RpcError.needs_scopes(scopes: Vec<str>) -> RpcError {
+    RpcError { code: FORBIDDEN, message: "This needs a token with the scopes: ${std.text.join(scopes, " ")}", status: 403, scopes: scopes.clone() }
 }
 
 pub fn RpcError.invalid_params(message: str) -> RpcError {

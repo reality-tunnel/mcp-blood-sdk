@@ -16,7 +16,7 @@ test "stopping early cancels by id, and the late answer is not mistaken for anot
             echo '{"jsonrpc":"2.0","id":2,"result":{"got":'"$b"'}}'
             read d"#)?
         let seen: Vec<str> = []
-        let first = try follow(c, "x", "{}", []) { name, _v =>
+        let first = try follow(c, "x", "{}", [], Limits {}) { name, _v =>
             seen.push(name.clone())
             false
         }
@@ -40,7 +40,7 @@ test "a subscription may be silent for longer than other requests" {
             read b
             sleep 5"#, 300)?
         let notes: u64 = 0
-        let feed = try follow(c, "subscriptions/listen", "{}", []) { _name, _v =>
+        let feed = try follow(c, "subscriptions/listen", "{}", [], Limits {}) { _name, _v =>
             notes += 1
             true
         }
@@ -52,7 +52,7 @@ test "a subscription may be silent for longer than other requests" {
 }
 
 priv fn answered(c: Client, running: std.sync.Latch) -> bool needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random } {
-    let got = try follow(c, "x", "{}", []) { _name, _v =>
+    let got = try follow(c, "x", "{}", [], Limits {}) { _name, _v =>
         running.count_down()
         true
     }

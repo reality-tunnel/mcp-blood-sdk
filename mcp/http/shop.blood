@@ -36,11 +36,13 @@ priv struct Shop {
     /// Wakes the keeper.
     nudge: std.sync.Mutex<Option<std.sys.Waker>>,
     parking: mcp.Parking,
+    /// Where clients learn how to sign in, or nothing.
+    metadata: str,
 }
 
 priv linear enum Kept { Waiting(Conn), Streaming(Stream) }
 
-priv fn new_shop() -> Shop {
+priv fn new_shop(metadata: str) -> Shop {
     Shop {
         ready: std.sync.Channel.unbounded<Conn>(),
         kept: std.sync.Channel.unbounded<Kept>(),
@@ -57,6 +59,7 @@ priv fn new_shop() -> Shop {
         closing: std.sync.Atomic.new(false),
         nudge: std.sync.Mutex.new(Option<std.sys.Waker>.None),
         parking: mcp.Parking.new(),
+        metadata: metadata.clone(),
     }
 }
 

@@ -17,6 +17,7 @@ layer Gate: mcp.Handler needs { mcp.Hub, mcp.Events, std.sys.Clock } {
 
     fn tools(_cx: mcp.Context) -> Vec<mcp.Tool> {
         [
+            mcp.Tool { name: "write", description: "Needs two scopes", input_schema: ANY },
             mcp.Tool { name: "whoami", description: "Names the caller", input_schema: ANY },
             mcp.Tool { name: "secret", description: "A task whose result names the caller", input_schema: ANY, task: .Optional },
             mcp.Tool { name: "ask", description: "A task that asks before it answers", input_schema: ANY, task: .Optional },
@@ -28,6 +29,10 @@ layer Gate: mcp.Handler needs { mcp.Hub, mcp.Events, std.sys.Clock } {
 
     fn call_tool(cx: mcp.Context, name: str, args: std.json.Value) -> mcp.ToolReply fails { mcp.RpcError } {
         match name {
+            "write" => {
+                cx.require_scopes(["notes:read", "notes:write"])?
+                .Done(mcp.ToolResult.text("written"))
+            }
             "whoami" => .Done(mcp.ToolResult.text(cx.principal)),
             "secret" => {
                 std.time.sleep(std.time.millis(200))
@@ -95,10 +100,13 @@ layer Gate: mcp.Handler needs { mcp.Hub, mcp.Events, std.sys.Clock } {
 }
 
 layer NamedAuth: mcp.http.Auth {
-    fn check(authorization: Option<str>) -> str fails { mcp.http.Denied } {
+    fn resource_metadata() -> str { "{\"resource\":\"https://gate.example/mcp\",\"authorization_servers\":[\"https://auth.example\"]}" }
+    fn check(authorization: Option<str>) -> mcp.http.Caller fails { mcp.http.Denied } {
         let given = authorization ?? ""
         if !given.starts_with("Bearer ") || given.len() < 8 { fail mcp.http.Denied { status: 401, challenge: "Bearer" } }
-        given[7..].clone()
+        // `Bearer NAME+SCOPE+SCOPE`
+        let parts = given[7..].clone().split("+")
+        mcp.http.Caller { name: parts[0].clone(), scopes: parts[1..].to_vec() }
     }
 }
 

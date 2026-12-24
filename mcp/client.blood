@@ -24,12 +24,23 @@ pub struct Config {
     /// Says that you show the pages of tools. Do so with `Client.page`, offer your model only the tools that
     /// `is_for_model`, and let pages call only those of the same server that `is_for_page`.
     pub apps: bool = false,
+    /// Uses lists, resources and what the server says about itself again for as long as the server allows.
+    /// `listen` forgets what has changed, and `Client.forget` everything.
+    pub cache: bool = true,
     /// How long the server may stay silent before a request fails.
     pub quiet: std.time.Duration = std.time.seconds(60),
     /// The longest a request may take in all, if there is a limit.
     pub total: Option<std.time.Duration> = .Some(std.time.seconds(600)),
     /// The largest single message accepted.
     pub max_message: u64 = 16_777_216,
+}
+
+/// How long one call may take, if that differs from `Config`. For a tool that becomes a task, this is about
+/// each request, and not about the whole task.
+@derive(Copy)
+pub struct Limits {
+    pub quiet: Option<std.time.Duration> = .None,
+    pub total: Option<std.time.Duration> = .None,
 }
 
 pub enum SignIn {
@@ -55,6 +66,8 @@ pub struct Abilities {
     pub pages: bool = false,
     /// Run a prompt through a model. Deprecated by the protocol.
     pub sampling: bool = false,
+    /// Let that model use the tools that come with the prompt.
+    pub sampling_tools: bool = false,
     /// List the folders the user is working in. Deprecated by the protocol.
     pub roots: bool = false,
 }
@@ -92,6 +105,9 @@ pub struct Client {
     priv next_id: std.sync.Atomic<u64>,
     /// The mirrored arguments of each tool seen so far.
     priv mirrors: std.sync.Mutex<Vec<Mirrored>>,
+    /// The output schema of each tool seen so far that has one.
+    priv promises: std.sync.Mutex<Vec<(str, str)>>,
+    priv memo: std.sync.Mutex<Memo>,
     /// The mirrored arguments of each event type seen so far.
     priv event_mirrors: std.sync.Mutex<Vec<Mirrored>>,
     priv grant: std.sync.Mutex<Option<Grant>>,
@@ -115,6 +131,7 @@ pub fn Client.new(move config: Config) -> Client {
     let _ = turn.send(true)
     Client {
         config: move config, next_id: std.sync.Atomic.new<u64>(1), mirrors: std.sync.Mutex.new(Vec.new<Mirrored>()),
+        promises: std.sync.Mutex.new(Vec.new<(str, str)>()), memo: std.sync.Mutex.new(Memo {}),
         event_mirrors: std.sync.Mutex.new(Vec.new<Mirrored>()),
         grant: std.sync.Mutex.new(Option<Grant>.None), vaulted: std.sync.Mutex.new(""), known: std.sync.Mutex.new(Option<Identity>.None), turn: move turn,
         refused: std.sync.Mutex.new((0, "")), nonces: std.sync.Mutex.new(Map.new<str, str>()), local: false, pipe: pipe_new(),
@@ -123,8 +140,10 @@ pub fn Client.new(move config: Config) -> Client {
 
 /// Ends a program that `start` started: closes its input, waits, and then insists.
 pub fn Client.close(move c: Client) needs { std.sys.Process, std.sys.Clock } {
-    let Client { mirrors, event_mirrors, grant, vaulted, known, turn, refused, nonces, pipe, .. } = move c
+    let Client { mirrors, promises, memo, event_mirrors, grant, vaulted, known, turn, refused, nonces, pipe, .. } = move c
     let _ = std.sync.Mutex.into_inner(move mirrors)
+    let _ = std.sync.Mutex.into_inner(move promises)
+    let _ = std.sync.Mutex.into_inner(move memo)
     let _ = std.sync.Mutex.into_inner(move event_mirrors)
     let _ = std.sync.Mutex.into_inner(move grant)
     let _ = std.sync.Mutex.into_inner(move vaulted)

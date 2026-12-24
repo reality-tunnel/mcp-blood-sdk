@@ -41,17 +41,25 @@ pub struct Denied {
     pub challenge: str = "",
 }
 
+/// Who is calling, and what their token allows.
+pub struct Caller {
+    /// Becomes `Context.principal`. Whatever belongs to somebody is kept under this name.
+    pub name: str,
+    /// Becomes `Context.scopes`. If one scope includes others, name those too.
+    pub scopes: Vec<str> = [],
+}
+
 /// Decides who may call. Provide your own layer to require credentials.
 pub shareable service Auth default Auth.Open {
     /// Returns who is calling, given the `Authorization` header.
-    fn check(authorization: Option<str>) -> str fails { Denied };
+    fn check(authorization: Option<str>) -> Caller fails { Denied };
     /// The raw JSON served at `/.well-known/oauth-protected-resource`. Empty serves nothing.
     fn resource_metadata() -> str { "" }
 }
 
 /// Lets everyone in.
 pub layer Auth.Open: Auth {
-    fn check(_authorization: Option<str>) -> str { "" }
+    fn check(_authorization: Option<str>) -> Caller { Caller { name: "" } }
 }
 
 /// Tells a running server to stop. Release every copy.
@@ -179,7 +187,7 @@ priv fn serve_until(move s: Server, move stop: Stop)
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
     let bell = poll.waker(std.sys.Token { raw: 1 })?
     let ready: Vec<std.sys.PollEvent> = []
-    let shop = new_shop()
+    let shop = new_shop(metadata_url(Auth.resource_metadata()))
     set_waker(shop.bell, move bell)
     let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let most = worker_limit(config)

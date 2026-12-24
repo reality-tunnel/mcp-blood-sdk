@@ -103,13 +103,20 @@ priv fn admit(call: Call, options: Options) -> (Meta, std.json.Value, Option<str
     let inputs: std.json.Value = .Null
     let state: Option<str> = .None
     if takes_input(call.method) {
+        let asked: std.json.Value = .Null
+        if call.params.get_view("requestState") is .Some(s) {
+            let .Some(text) = open_state(options.state_key, s.as_str() ?? "", binding_of(call), now_s()) else {
+                fail RpcError.invalid_params("requestState is invalid or has expired")
+            }
+            let kept = std.json.Value.parse(text) ?? .Null
+            state = text_field(kept, "state")
+            if kept.get_view("asked") is .Some(a) { asked = a.to_owned() }
+        }
         if call.params.get_view("inputResponses") is .Some(r) {
             if !r.is_object() { fail RpcError.invalid_params("inputResponses must be an object") }
-            inputs = r.to_owned()
-        }
-        if call.params.get_view("requestState") is .Some(s) {
-            state = open_state(options.state_key, s.as_str() ?? "", binding_of(call), now_s())
-            if state is .None { fail RpcError.invalid_params("requestState is invalid or has expired") }
+            // Without the state there is no telling what was asked. The conformance suite wants such answers
+            // to count all the same.
+            inputs = if asked.is_null() { r.to_owned() } else { wanted_answers(r, asked)? }
         }
     }
     (meta, inputs, state)
@@ -128,6 +135,7 @@ priv fn open_context(call: Call, options: Options, out: std.sync.Sink<Frame>, go
             client_capabilities: meta.capabilities,
             state,
             principal: call.principal.clone(),
+            scopes: call.scopes.clone(),
             inputs,
             woken: .None,
             progress_token: meta.progress_token,

@@ -64,8 +64,30 @@ priv fn rpc_refusal(id: Option<str>, status: u16, code: i64, message: str) -> Re
 
 priv const RESOURCE_METADATA: str = "/.well-known/oauth-protected-resource"
 
+/// Where clients find `doc`, the protected resource metadata, according to RFC 9728. Empty if there is none.
+priv fn metadata_url(doc: str) -> str {
+    let v = std.json.Value.parse(doc) ?? .Null
+    let u = std.url.parse(mcp.text_field(v, "resource") ?? "") catch { std.Malformed { .. } => return "" }
+    let path = if u.path == "/" { "" } else { u.path }
+    "${u.origin()}$RESOURCE_METADATA$path"
+}
+
+/// Whether `s` is a scope as OAuth defines it. Anything else could end the quotes around it early.
+priv fn is_scope(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) <= ' ' || s.byte(i) >= 0x7f || s.byte(i) == '"' || s.byte(i) == '\\' { return false } }
+    !s.is_empty()
+}
+
+/// Tells a client to get a token that allows `scopes`.
+priv fn scope_challenge(scopes: Vec<str>, metadata: str) -> str {
+    let named: Vec<str> = []
+    for s in scopes { if is_scope(s) { named.push(s.clone()) } }
+    let where: str = if metadata.is_empty() { "" } else { ", resource_metadata=\"$metadata\"" }
+    "WWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"${std.text.join(named, " ")}\"$where\r\n"
+}
+
 /// Checks everything outside the JSON-RPC message, and names the caller.
-priv fn admit(req: Request, config: Config) -> str needs { Auth } fails { Reply } {
+priv fn admit(req: Request, config: Config) -> Caller needs { Auth } fails { Reply } {
     if req.refused != 0 { fail Reply { status: req.refused } }
     if !host_allowed(header_of(req, "host") ?? "", config) {
         fail rpc_refusal(.None, 403, mcp.INVALID_REQUEST, "Host not allowed")
@@ -95,7 +117,7 @@ priv fn admit(req: Request, config: Config) -> str needs { Auth } fails { Reply 
 }
 
 /// Names the caller, or refuses the request.
-priv fn verdict_on(req: Request, config: Config) -> str needs { Auth } fails { Reply } {
+priv fn verdict_on(req: Request, config: Config) -> Caller needs { Auth } fails { Reply } {
     match req.verdict {
         .Some(.Ok(who)) => who.clone(),
         .Some(.Err(r)) => fail Reply { status: r.status, body: r.body.clone(), extra: r.extra.clone() },

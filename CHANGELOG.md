@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+New:
+
+- `Context.require_scopes` tells clients which scopes an operation takes, and `Context.scopes` says what the caller's token allows.
+- The client uses lists, resources and what a server says about itself again for as long as the server allows. See `Config.cache` and `Client.forget`.
+- Every client method takes `Limits` for how long this one call may take.
+- `Abilities.sampling_tools`.
+
+Breaking:
+
+- `mcp.http.Auth.check` returns a `Caller` and not a `str`. Write `mcp.http.Caller { name: "owner" }` for `"owner"`.
+- The client fails a call whose result does not fit the output schema that `list_tools` declared, or for which `App.answer` filled in a form wrongly.
+- The server refuses forms that do not fit their schema, drops answers to questions that were not asked, and does not send a prompt with tools to clients that cannot use them.
+
 ## 0.2.0 (2026-12-23)
 
 New:

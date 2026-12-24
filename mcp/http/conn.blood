@@ -85,7 +85,7 @@ priv struct Request {
     /// Set when the request cannot be read any further.
     refused: u16,
     /// What `admit` said, if it was asked before the body came.
-    verdict: Option<Result<str, Reply>> = .None,
+    verdict: Option<Result<Caller, Reply>> = .None,
 }
 
 /// Whether the caller was turned away, so that its body need not be kept.

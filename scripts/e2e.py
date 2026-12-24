@@ -256,7 +256,11 @@ def test_tasks(port):
     c = Http(port)
     _, r = c.ask(message(1, "tools/call", name="slow_compute", arguments={"seconds": 1}, meta=TASKS))
     id = r["result"]["taskId"]
-    _, r = c.ask(message(2, "tasks/get", taskId=id, meta=TASKS), **{"Mcp-Name": id})
+    for _ in range(40):
+        _, r = c.ask(message(2, "tasks/get", taskId=id, meta=TASKS), **{"Mcp-Name": id})
+        if "statusMessage" in r["result"]:
+            break
+        time.sleep(0.02)
     check("progress becomes the task's status message", " of 20" in r["result"].get("statusMessage", ""), r)
     w = Http(port)
     w.send(message("t", "subscriptions/listen", notifications={"taskIds": [id, "unknown"]}, meta=TASKS))

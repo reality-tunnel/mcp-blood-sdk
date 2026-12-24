@@ -10,14 +10,30 @@ const REDIRECT: str = "http://localhost:3118/callback"
 layer Eager(proof: Evidence): mcp.client.App needs { http.Client, std.sys.Stdio } {
     fn abilities() -> mcp.client.Abilities { mcp.client.Abilities { forms: true } }
     fn answer(question: mcp.InputRequest) -> Option<str> {
-        // The official suite calls the box `confirmed`, and our own server `confirm`.
-        if question.kind is .Form { schema, .. } {
-            .Some(mcp.client.accept(if schema.contains("\"confirm\"") { "{\"confirm\":true}" } else { "{\"confirmed\":true}" }))
-        } else { .None }
+        if question.kind is .Form { schema, .. } { .Some(mcp.client.accept(filled_in(object(schema)))) } else { .None }
     }
     fn notified(method: str, _params: std.json.Value) { say("notified $method") }
     fn warn(text: str) { std.sys.Stdio.eprintln("warning: $text") }
     fn assertion(wanted: mcp.client.AssertionRequest) -> str fails { mcp.client.NoAssertion } { give_evidence(proof, wanted)? }
+}
+
+/// Ticks every box of a form, and writes something into every other field.
+fn filled_in(schema: std.json.Value) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if schema.get_view("properties") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if values[i].get_view("default") is .Some(d) { w.field_raw(keys[i], d.encode()) ?? () } else {
+                match mcp.text_field(values[i], "type") ?? "" {
+                    "boolean" => w.field_bool(keys[i], true),
+                    "integer" | "number" => w.field_u64(keys[i], 1),
+                    _ => w.field_str(keys[i], "x"),
+                }
+            }
+        }
+    }
+    w.end_object()
+    w.finish()
 }
 
 /// Follows the sign-in page's redirect itself. The suite's authorization server asks no questions.
@@ -65,7 +81,7 @@ pub fn main() -> u8 {
             if scenario == "own/sign-in" { return sign_in_for_real(url) }
             let sign_in: mcp.client.SignIn = if scenario.starts_with("auth/") { sign_in_for(scenario, context, url) } else { .None }
             let config = mcp.client.Config {
-                url, info: mcp.Implementation { name: "mcp-blood-conformance-client", version: "0.1.0" }, sign_in, progress: scenario == "self",
+                url, info: mcp.Implementation { name: "mcp-blood-conformance-client", version: "0.1.0" }, sign_in, progress: scenario == "self", cache: !on(context, "no_cache"),
                 dpop: scenario.starts_with("auth/dpop") || context.get_view("dpop") is .Some(_),
                 tasks: on(context, "tasks_on"), apps: scenario == "own/page", quiet: mcp.span_from_ms(count(context, "client_quiet", 60_000)),
             }
@@ -130,6 +146,7 @@ fn run(c: mcp.client.Client, scenario: str, context: std.json.Value)
 {
     if scenario == "self" { return tour(c)? }
     if scenario == "own/page" { return show_page(c)? }
+    if scenario == "own/steps" { return steps(c, context) }
     if scenario == "auth/crowd" { return crowd(c) }
     if scenario == "auth/drive" { return drive(c) }
     if scenario == "auth/twice" { return two_calls(c) }

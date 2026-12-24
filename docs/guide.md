@@ -79,9 +79,9 @@ let .Some(form) = cx.accepted("confirm") else {
 - `cx.accepted(key)` is the submitted form, or nothing if the user declined. `cx.input(key)` is the whole answer, including a refusal, so use it when you must tell "no" from "not asked yet".
 - `.Url` sends the user to a web page. `.Sampling` asks for a completion and `.Roots` for the client's folders. The protocol has deprecated the last two.
 - If the client never declared the capability a request needs, the SDK reports that instead of asking. Check with `cx.client_supports("sampling")` to offer an alternative.
-- Check the answers. They come from the client.
+- The SDK refuses a form that does not fit its `schema`, and drops answers to questions you did not ask. It knows both from the request state, which clients must send back. One that leaves it out gets around the check, so read the answers with care where it matters.
 
-`state` comes back as `cx.state` on the retry. It is signed, so the client cannot change it or use it for another caller, tool or set of arguments, and it expires after `Options.state_ttl_s`. The client can read it, and can send it twice, so keep secrets out and do not rely on it for one-time actions. If several processes serve the same clients, give them all the same `Options.state_key`.
+`state` comes back as `cx.state` on the retry. It is signed, so the client cannot change it or use it for another caller, tool or set of arguments, and it expires after `Options.state_ttl`. The client can read it, and can send it twice, so keep secrets out and do not rely on it for one-time actions. If several processes serve the same clients, give them all the same `Options.state_key`.
 
 Prompts and resources can ask for input too.
 
@@ -254,16 +254,24 @@ Provide your own `mcp.http.Auth` layer in place of `Auth.Open`:
 
 ```blood
 layer TokenAuth(token: str): mcp.http.Auth {
-    fn check(authorization: Option<str>) -> str fails { mcp.http.Denied } {
+    fn check(authorization: Option<str>) -> mcp.http.Caller fails { mcp.http.Denied } {
         if !std.crypto.ct_eq(authorization ?? "", "Bearer $token") {
             fail mcp.http.Denied { status: 401, challenge: "Bearer" }
         }
-        "owner"
+        mcp.http.Caller { name: "owner" }
     }
 }
 ```
 
-What `check` returns becomes `cx.principal`. For OAuth, validate the access token and its audience here, name your metadata URL in `challenge`, and return the metadata document from `resource_metadata`. The SDK does not validate tokens for you.
+The `name` that `check` returns becomes `cx.principal`. For OAuth, validate the access token and its audience here, name your metadata URL in `challenge`, and return the metadata document from `resource_metadata`. The SDK does not validate tokens for you.
+
+If a token allows some things and not others, return its `scopes` too, and let each tool say what it takes:
+
+```blood
+cx.require_scopes(["notes:read", "notes:write"])?
+```
+
+A caller whose token lacks one gets a `403` that names them all, and clients then ask their user for more and try again. Name every scope that the operation needs, or the user is asked twice. Do this first in the handler: once you have reported progress, the answer has begun, and it is too late for a `403`.
 
 ## Stdio
 
@@ -286,6 +294,9 @@ provide { http.Client.Reactor(mcp.client.reach(url)), mcp.client.App.Quiet, mcp.
 - `list_tools`, `list_resources`, `list_templates` and `list_prompts` fetch every page. `call_tool`, `read`, `get_prompt`, `complete` and `discover` do what they say.
 - A tool that fails returns a result with `is_error`, for the model to read. Everything else that goes wrong is a `mcp.client.Failure`.
 - `reach(url)` allows `https` to public addresses, or this machine if that is where the server is. Servers tell clients where to sign in, so do not replace it with something looser.
+- A result that does not fit the output schema its tool declared is a `Failure`. The client knows the schema once you have called `list_tools`.
+- Lists, resources and `discover` are not fetched again while they are fresh, if the server says for how long they are. `listen` forgets what has changed, `c.forget()` forgets everything, and `Config.cache` turns this off.
+- `Config.quiet` and `Config.total` limit how long a request may take. Every method also takes `mcp.client.Limits` as its last argument, for a call that needs more time than others, or less.
 - What a server says about itself and its tools is not to be trusted. Ask the user before calling tools that change things.
 
 ## Local servers
@@ -330,7 +341,7 @@ layer MyApp: mcp.client.App {
 }
 ```
 
-The SDK repeats the request with the answers. `notified` gets progress reports, if `Config.progress` is on, and log messages.
+The SDK repeats the request with the answers. It fails if a form is filled in wrongly. `notified` gets progress reports, if `Config.progress` is on, and log messages.
 
 ## Listening for changes
 

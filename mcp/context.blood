@@ -2,7 +2,12 @@
 namespace mcp
 
 /// A complete JSON-RPC response, with the HTTP status it deserves.
-pub struct Answer { pub status: u16, pub body: str }
+pub struct Answer {
+    pub status: u16,
+    pub body: str,
+    /// See `RpcError.scopes`.
+    pub scopes: Vec<str> = [],
+}
 
 /// One message on its way to the client.
 pub enum Frame {
@@ -24,6 +29,8 @@ pub linear struct Context {
     pub state: Option<str>,
     /// Who is calling, as the transport authenticated them. Empty when it did not.
     pub principal: str,
+    /// What the caller's token allows, as the transport says.
+    pub scopes: Vec<str>,
     priv inputs: std.json.Value,
     /// Set for a run that follows a `Wait`.
     priv woken: Option<Vec<Woken>>,
@@ -46,6 +53,12 @@ priv fn close_context(move cx: Context) {
 /// then, and return early.
 pub fn Context.cancelled(cx: Context) -> bool {
     std.sync.Shared.with(cx.gone, { g => g.load(.Acquire) })
+}
+
+/// Fails unless the caller's token allows all of `scopes`. A client over HTTP then asks its user for more,
+/// and tries again. Call this before `progress` or `log`: once an answer has begun, it is too late to ask.
+pub fn Context.require_scopes(cx: Context, scopes: Vec<str>) fails { RpcError } {
+    for s in scopes { if !cx.scopes.contains(s) { fail RpcError.needs_scopes(scopes) } }
 }
 
 /// Whether the client declared the top-level capability `name`, such as `"sampling"`.

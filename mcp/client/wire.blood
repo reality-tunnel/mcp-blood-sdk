@@ -19,11 +19,11 @@ priv const MAX_SIGN_INS: u64 = 2
 priv const MAX_BORROWED: u64 = 16
 
 /// Sends a request and returns its result. Notifications go to the app.
-priv fn send(c: Client, method: str, params: str, headers: Vec<(str, str)>) -> std.json.Value
+priv fn send(c: Client, method: str, params: str, headers: Vec<(str, str)>, limits: Limits = Limits {}) -> std.json.Value
     needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
     fails { Failure }
 {
-    let got = follow(c, method, params, headers) { name, v =>
+    let got = follow(c, method, params, headers, limits) { name, v =>
         App.notified(name, v)
         true
     }?
@@ -39,6 +39,8 @@ priv struct Patience {
     total_ms: u64,
     /// Until the first message on a stream. Comments do not count.
     first_ms: u64 = 0,
+    /// Until the server begins to answer. `0` is as long as it may be silent otherwise.
+    head_ms: u64 = 0,
 }
 
 /// A limit in milliseconds. `0` is none, so the shortest limit is 1.
@@ -46,11 +48,12 @@ priv fn limit_ms(d: Option<std.time.Duration>) -> u64 { if d is .Some(limit) { s
 
 /// Sends a request, signing in and correcting the version as needed. `each` gets every notification
 /// that comes before the result, and ends the request by returning false; then there is no result.
-priv fn follow(c: Client, method: str, params: str, headers: Vec<(str, str)>, each: |str, std.json.Value| -> bool) -> Option<std.json.Value>
+priv fn follow(c: Client, method: str, params: str, headers: Vec<(str, str)>, limits: Limits, each: |str, std.json.Value| -> bool) -> Option<std.json.Value>
     needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
     fails { Failure }
 {
-    let usual = Patience { quiet_ms: mcp.span_ms(c.config.quiet), total_ms: limit_ms(c.config.total) }
+    let quiet = mcp.span_ms(limits.quiet ?? c.config.quiet)
+    let usual = Patience { quiet_ms: quiet, total_ms: limit_ms(if limits.total is .Some(_) { limits.total } else { c.config.total }), head_ms: quiet }
     follow_for(c, method, params, headers, usual) { _id, name, v => each(name, v) }?
 }
 
@@ -122,7 +125,9 @@ priv fn with_meta(c: Client, id: str, method: str, params: str) -> str needs { A
                     if can.pages { e.field_object("url") { mut _u => () } }
                 }
             }
-            if can.sampling { k.field_object("sampling") { mut _s => () } }
+            if can.sampling || can.sampling_tools {
+                k.field_object("sampling") { mut s => if can.sampling_tools { s.field_object("tools") { mut _t => () } } }
+            }
             if can.roots { k.field_object("roots") { mut _r => () } }
             let events = method.starts_with("events/")
             if c.config.tasks || events || c.config.apps {
@@ -147,7 +152,7 @@ priv fn Client.post(c: Client, method: str, params: str, headers: Vec<(str, str)
     if c.local { return post_local(c, method, params, patience, each)? }
     let id = "${c.next_id.fetch_add(1, .Relaxed)}"
     let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":${with_meta(c, id, method, params)}}"
-    let limits = http.ClientTimeout { headers_ms: mcp.span_ms(c.config.quiet), idle_ms: patience.quiet_ms, total_ms: patience.total_ms }
+    let limits = http.ClientTimeout { headers_ms: if patience.head_ms > 0 { patience.head_ms } else { mcp.span_ms(c.config.quiet) }, idle_ms: patience.quiet_ms, total_ms: patience.total_ms }
     let req = http.ClientRequest.post(c.config.url).with_json_body(body).with_timeout(limits)
     req = add_header(move req, "Accept", "application/json, text/event-stream")?
     req = add_header(move req, "MCP-Protocol-Version", mcp.PROTOCOL_VERSION)?

@@ -36,6 +36,17 @@ priv fn run_read(call: Call, options: Options, cx: Context) -> Progress needs { 
     }
 }
 
+priv fn uses_tools(params: str) -> bool {
+    let p = std.json.Value.parse(params) ?? .Null
+    p.get_view("tools") is .Some(_) || p.get_view("toolChoice") is .Some(_)
+}
+
+/// Whether the client lets a model use tools when it samples.
+priv fn Context.client_samples_with_tools(cx: Context) -> bool {
+    let .Some(s) = cx.client_capabilities.get_view("sampling") else { return false }
+    s.get_view("tools") is .Some(_)
+}
+
 /// The capability `kind` needs, as raw JSON for the error, when the client did not declare it.
 priv fn lacking(cx: Context, kind: InputKind) -> Option<str> {
     let forms = cx.client_supports("elicitation")
@@ -48,7 +59,10 @@ priv fn lacking(cx: Context, kind: InputKind) -> Option<str> {
     match kind {
         .Form { .. } => if forms { .None } else { .Some("{\"elicitation\":{\"form\":{}}}") },
         .Url { .. } => if urls { .None } else { .Some("{\"elicitation\":{\"url\":{}}}") },
-        .Sampling { .. } => if cx.client_supports("sampling") { .None } else { .Some("{\"sampling\":{}}") },
+        .Sampling { params } => {
+            if uses_tools(params) && !cx.client_samples_with_tools() { .Some("{\"sampling\":{\"tools\":{}}}") }
+            else if cx.client_supports("sampling") { .None } else { .Some("{\"sampling\":{}}") }
+        }
         .Roots => if cx.client_supports("roots") { .None } else { .Some("{\"roots\":{}}") },
     }
 }
@@ -63,15 +77,58 @@ priv fn check_ask(cx: Context, need: InputRequired) fails { RpcError } {
     }
 }
 
+/// What the request state holds: the handler's own state, and each question with the schema of its form. The
+/// answers come with the next request, which knows nothing else of this one.
+priv fn note_asked(need: InputRequired) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if need.state is .Some(s) { w.field_str("state", s) }
+    w.key("asked")
+    w.begin_object()
+    for r in need.requests {
+        if r.kind is .Form { schema, .. } { w.field_raw(r.key, schema)? } else { w.field_null(r.key) }
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// What is wrong with `answer`, if it is a filled-in form that does not fit `schema`.
+pub fn form_problem(schema: std.json.Value, answer: std.json.Value) -> Option<str> {
+    if !schema.is_object() || text_field(answer, "action") != .Some("accept") { return .None }
+    let none = std.json.Value.parse("{}") ?? .Null
+    let content: view std.json.Value = if answer.get_view("content") is .Some(c) { c } else { none }
+    // A schema that cannot be used says nothing about the answer.
+    validate(schema, content) catch { SchemaError { .. } => .None }
+}
+
+priv fn check_form(key: str, schema: std.json.Value, answer: std.json.Value) fails { RpcError } {
+    if form_problem(schema, answer) is .Some(why) { fail RpcError.invalid_params("The answer to $key does not fit its form: $why") }
+}
+
+/// Those of the answers in `given` that were asked for.
+priv fn wanted_answers(given: std.json.Value, asked: std.json.Value) -> std.json.Value fails { RpcError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if given is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if asked.get_view(keys[i]) is .Some(schema) {
+                check_form(keys[i], schema, values[i])?
+                w.field_raw(keys[i], values[i].encode()) ?? ()
+            }
+        }
+    }
+    w.end_object()
+    std.json.Value.parse(w.finish()) ?? .Null
+}
+
 priv fn ask(call: Call, options: Options, cx: Context, need: InputRequired) -> str needs { Handler, std.sys.Clock } fails { RpcError, std.json.Bad } {
     check_ask(cx, need)?
-    let sealed: str = if need.state is .Some(s) {
-        seal_state(options.state_key, s, binding_of(call), now_s() + span_ms(options.state_ttl) / 1_000)
-    } else { "" }
+    let sealed = seal_state(options.state_key, note_asked(need)?, binding_of(call), now_s() + span_ms(options.state_ttl) / 1_000)
     result_with("input_required", "") { mut o =>
         if !need.requests.is_empty() {
             o.field_object("inputRequests") { mut w => for r in need.requests { put_input_request(mut w, r)? } }
         }
-        opt_str(mut o, "requestState", sealed)
+        o.field_str("requestState", sealed)
     }?
 }

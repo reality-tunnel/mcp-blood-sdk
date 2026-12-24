@@ -98,7 +98,7 @@ layer SuiteCallbacks: mcp.Webhooks needs { mcp.Webhooks, Fixture } {
 
 /// The suite signs in as nobody, but webhooks belong to someone.
 layer SuiteAuth: mcp.http.Auth {
-    fn check(_authorization: Option<str>) -> str { "conformance" }
+    fn check(_authorization: Option<str>) -> mcp.http.Caller { mcp.http.Caller { name: "conformance" } }
 }
 
 const TICK: str = r#"{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}"#

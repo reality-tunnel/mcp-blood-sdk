@@ -146,11 +146,11 @@ layer Notes: mcp.Handler needs { mcp.Hub, mcp.Events, std.sys.Clock } {
 
 /// Lets in whoever presents `token`.
 layer TokenAuth(token: str): mcp.http.Auth {
-    fn check(authorization: Option<str>) -> str fails { mcp.http.Denied } {
+    fn check(authorization: Option<str>) -> mcp.http.Caller fails { mcp.http.Denied } {
         if !std.crypto.ct_eq(authorization ?? "", "Bearer $token") {
             fail mcp.http.Denied { status: 401, challenge: "Bearer" }
         }
-        "owner"
+        mcp.http.Caller { name: "owner" }
     }
 }
 

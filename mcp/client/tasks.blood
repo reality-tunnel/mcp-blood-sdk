@@ -64,13 +64,17 @@ pub struct Waiting {
 }
 
 /// Calls a tool and returns at once if the server makes it a task. Whether it does is up to the server.
-pub fn Client.start_tool(c: Client, name: str, args: std.json.Value) -> Started
+pub fn Client.start_tool(c: Client, name: str, args: std.json.Value, limits: Limits = Limits {}) -> Started
     needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
     fails { Failure }
 {
     check_tasks_on(c)?
-    let r = call_raw(c, name, args)?
-    if !is_task(r) { return .Done(mcp.read_tool_result(r)) }
+    let r = call_raw(c, name, args, limits)?
+    if !is_task(r) {
+        let done = mcp.read_tool_result(r)
+        check_promise(c, name, done)?
+        return .Done(done)
+    }
     let id = id_of(r)?
     // A task may be over already, but only `tasks/get` has the result.
     if read_task(r) is .Some(t) { if t.state is .Working { return .Task(t.clone()) } }

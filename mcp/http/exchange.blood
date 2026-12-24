@@ -34,7 +34,7 @@ priv fn respond(shop: Shop, mut c: Conn, req: Request, config: Config) -> After
         // This revision has no client notifications over HTTP, so there is nothing to act on.
         .Ok(.Notification { .. }) => after(send_reply(c.fd, Reply { status: 202, extra: cors }, keep, config)?),
         .Ok(.Request { id, method, params }) => {
-            let call = mcp.Call { id, method, params, principal: who, headers: .Some(mcp_headers(req)) }
+            let call = mcp.Call { id, method, params, principal: who.name.clone(), scopes: who.scopes.clone(), headers: .Some(mcp_headers(req)) }
             run_call(shop, mut c, call, req.head.minor >= 1, keep, move cors, config)
         }
     }
@@ -47,6 +47,8 @@ priv linear struct Exchange {
     keep: bool,
     /// Header lines for a page of another origin.
     cors: str,
+    /// See `Shop.metadata`.
+    metadata: str,
     /// Whether the head of an SSE response has been written.
     streaming: bool,
     out: std.bytes.Bytes,
@@ -107,7 +109,7 @@ priv fn run_call(shop: Shop, mut c: Conn, call: mcp.Call, chunked: bool, keep: b
     let gone = std.sync.Shared.new_atomic<bool>(false)
     let now = std.sys.Clock.now()
     let x = std.sync.Shared.new_mutex(Exchange {
-        frames: move frames, chunked, keep, cors, streaming: false, out: std.bytes.Bytes.new(), sent: 0, last: false,
+        frames: move frames, chunked, keep, cors, metadata: shop.metadata.clone(), streaming: false, out: std.bytes.Bytes.new(), sent: 0, last: false,
         moved_ns: now, early: std.bytes.Bytes.new(), lost: false,
     })
     let key = shop.next_key.fetch_add(1, .Relaxed)
@@ -178,7 +180,8 @@ priv fn put_answer(mut x: Exchange, move a: mcp.Answer) needs { std.sys.Clock } 
         push_chunk(mut x.out, "event: message\ndata: ${a.body}\n\n", x.chunked)
         if x.chunked { http.encode_final_chunk(mut x.out) }
     } else {
-        push_reply(mut x.out, Reply { status: a.status, body: a.body, extra: x.cors.clone() }, x.keep)
+        let extra: str = if a.scopes.is_empty() { x.cors.clone() } else { "${scope_challenge(a.scopes, x.metadata)}${x.cors}" }
+        push_reply(mut x.out, Reply { status: a.status, body: a.body, extra }, x.keep)
     }
 }
 

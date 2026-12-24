@@ -50,6 +50,42 @@ fn show_page(c: mcp.client.Client)
     }
 }
 
+/// Does what the context's `steps` say, one after the other, and prints how each went.
+fn steps(c: mcp.client.Client, context: std.json.Value)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    for step in strings(context, "steps") {
+        let w = step.split(" ")
+        let what = if w.len() > 1 { w[1].clone() } else { "" }
+        let ended: Result<str, mcp.client.Failure> = match w[0] {
+            "tools" => match (try c.list_tools()) { .Ok(all) => .Ok("${all.len()}"), .Err(e) => .Err(e) },
+            "prompts" => match (try c.list_prompts()) { .Ok(all) => .Ok("${all.len()}"), .Err(e) => .Err(e) },
+            "discover" => match (try c.discover()) { .Ok(d) => .Ok(d.info.name), .Err(e) => .Err(e) },
+            "read" => match (try c.read(what)) { .Ok(r) => .Ok("${r.contents.len()}"), .Err(e) => .Err(e) },
+            "call" => match (try c.call_tool(what, object("{}"))) { .Ok(r) => .Ok(first_text(r)), .Err(e) => .Err(e) },
+            // `within MS TOOL`
+            "within" => {
+                let most = mcp.span_from_ms(std.num.parse_u64(what) ?? 0)
+                match (try c.call_tool(w[2], object("{}"), mcp.client.Limits { quiet: .Some(most), total: .Some(most) })) { .Ok(r) => .Ok(first_text(r)), .Err(e) => .Err(e) }
+            }
+            // Until the first change after the one that says what can be heard.
+            "listen" => match (try c.listen(mcp.Filter { tools: true, uris: ["a:1"] }) { change => change is .Agreed(_) }) { .Ok(_) => .Ok("heard"), .Err(e) => .Err(e) },
+            "forget" => {
+                c.forget()
+                .Ok("")
+            }
+            _ => {
+                std.time.sleep(std.time.millis((std.num.parse_u64(what) ?? 0).to_i64()))
+                .Ok("")
+            }
+        }
+        match ended {
+            .Ok(said) => say("$step: $said"),
+            .Err(e) => say("$step: failed ${e.message()}"),
+        }
+    }
+}
+
 /// Eight threads that call through tokens running out.
 fn crowd(c: mcp.client.Client)
     needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }

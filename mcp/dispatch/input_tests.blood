@@ -1,0 +1,58 @@
+namespace mcp
+
+priv const TICK: str = r#"{"type":"object","properties":{"sure":{"type":"boolean"}},"required":["sure"]}"#
+
+priv layer Asker: Handler {
+    fn info() -> Implementation { Implementation { name: "asker", version: "1" } }
+    fn tools(_cx: Context) -> Vec<Tool> { [Tool { name: "form" }, Tool { name: "model" }] }
+    fn call_tool(cx: Context, name: str, _args: std.json.Value) -> ToolReply fails { RpcError } {
+        if cx.input("extra") is .Some(_) { return .Done(ToolResult.text("got an answer nobody asked for")) }
+        if name == "model" { return .NeedInput(InputRequired { requests: [InputRequest { key: "m", kind: .Sampling { params: r#"{"messages":[],"tools":[]}"# } }] }) }
+        if cx.input("k") is .Some(a) { return .Done(ToolResult.text("${a.encode()} state ${cx.state ?? "none"}")) }
+        .NeedInput(InputRequired { requests: [InputRequest { key: "k", kind: .Form { message: "m", schema: TICK } }] })
+    }
+}
+
+/// What `Asker` answers a call of `tool`.
+priv fn ask_asker(tool: str, more: str, sampling: str = "{}") -> str
+    needs { Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Random, std.sys.Clock }
+{
+    provide { Asker } {
+        let caps = "{\"elicitation\":{},\"sampling\":$sampling}"
+        let text = "{\"name\":\"$tool\"$more,\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":$caps}}"
+        let call = Call { id: "7", method: "tools/call", params: std.json.Value.parse(text) ?? .Null }
+        let ch: std.sync.Channel<Frame> = std.sync.Channel.unbounded<Frame>()
+        let parking = Parking.new()
+        let end = answer(call, Options { state_key: b"secret" }, parking, ch.sink(), std.sync.Shared.new_atomic<bool>(false))
+        Parking.close(move parking)
+        std.sync.Channel.release(move ch)
+        if end is .Answered(a) { a.body } else { "" }
+    }
+}
+
+test "answers have to fit what was asked" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        let sealed = state_in("200 ${ask_asker("form", "")}")
+        assert !sealed.is_empty()
+        let with = ",\"requestState\":\"$sealed\",\"inputResponses\":"
+        let good = ask_asker("form", "$with{\"k\":{\"action\":\"accept\",\"content\":{\"sure\":false}}}")
+        assert good.contains(r#"{\"sure\":false}"#) && good.contains("state none")
+        for bad in [r#"{"sure":"yes"}"#, "{}", "7"] {
+            let got = ask_asker("form", "$with{\"k\":{\"action\":\"accept\",\"content\":$bad}}")
+            assert got.contains("-32602") && got.contains("does not fit its form")
+        }
+        // Saying no needs no content.
+        assert ask_asker("form", "$with{\"k\":{\"action\":\"decline\"}}").contains("decline")
+        // What was not asked for is as good as not there.
+        assert !ask_asker("form", "$with{\"extra\":{\"action\":\"accept\"}}").contains("nobody asked")
+        // A client that does not say what it answers gets away with more.
+        assert ask_asker("form", r#","inputResponses":{"k":{"action":"accept","content":{"sure":true}}}"#).contains("state none")
+    }
+}
+
+test "a model is offered tools only by clients that can do that" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        assert ask_asker("model", "").contains(r#"{"requiredCapabilities":{"sampling":{"tools":{}}}}"#)
+        assert ask_asker("model", "", r#"{"tools":{}}"#).contains("input_required")
+    }
+}

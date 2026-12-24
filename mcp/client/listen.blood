@@ -115,10 +115,15 @@ priv fn listen_once(c: Client, want: mcp.Filter, patience: Patience, each: |Chan
         if method == "notifications/subscriptions/acknowledged" {
             if agreed { return true }
             agreed = true
-            return each(.Agreed(honored(want, p)))
+            let begin: Change = .Agreed(honored(want, p))
+            forget_changed(c, begin)
+            return each(begin)
         }
         if !agreed { return true }
-        if read_change(want, method, p) is .Some(change) { each(change) } else { true }
+        if read_change(want, method, p) is .Some(change) {
+            forget_changed(c, change)
+            each(change)
+        } else { true }
     }?
     if late || (got is .Some(_) && !agreed) { fail .Protocol("it never acknowledged the subscription") }
     if got is .Some(_) { .ByServer } else { .Stopped }

@@ -16,6 +16,7 @@ priv fn run_task(run: TaskRun, options: Options, parking: Parking) needs { Handl
                 client_capabilities: meta.capabilities.clone(),
                 state: run.state.clone(),
                 principal: run.call.principal.clone(),
+                scopes: run.call.scopes.clone(),
                 inputs: run.inputs.clone(),
                 woken: .None,
                 progress_token: .None,
@@ -42,7 +43,7 @@ priv fn conclude_task(_options: Options, parking: Parking, call: Call, move cx: 
 {
     let step: TaskStep = try { step_task(call, cx)? } catch {
         std.json.Bad { .. } => .Over(failed_task(RpcError.internal("The server produced invalid JSON"))),
-        RpcError { code, message, data, status } => .Over(failed_task(RpcError { code, message, data, status })),
+        RpcError { code, message, data, .. } => .Over(failed_task(RpcError { code, message, data })),
     }
     match move step {
         .Over(outcome) => finish_task(id, outcome),

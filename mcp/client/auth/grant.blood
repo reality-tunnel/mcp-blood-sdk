@@ -43,6 +43,8 @@ priv fn read_grant(text: str) -> Option<Grant> {
 }
 
 priv fn keep_grant(c: Client, g: Grant) needs { Vault } {
+    // Another token may see other things.
+    c.forget()
     c.grant.with { mut at => at = .Some(g.clone()) }
     let w = std.json.Writer.new()
     w.object { mut o =>
@@ -64,6 +66,7 @@ priv fn adopt_grant(c: Client) needs { Vault } {
     let .Some(kept) = read_grant(Vault.load(grant_key(c.config.url)) ?? "") else { return }
     if kept.key is .Some(_) != c.config.dpop { return }
     let news = c.vaulted.with { mut v => std.mem.replace(mut v, kept.access.clone()) } != kept.access
+    if news { c.forget() }
     if news { return c.grant.with { mut g => g = .Some(kept.clone()) } }
     // The same token without a refresh token: another program tried that one, and was refused.
     c.grant.with { mut g => if g is .Some(mine) { if mine.access == kept.access && kept.refresh.is_empty() { g = .Some(kept.clone()) } } }

@@ -7,6 +7,7 @@ pub struct Call {
     pub method: str,
     pub params: std.json.Value,
     pub principal: str = "",
+    pub scopes: Vec<str> = [],
     /// Present only over HTTP, where the headers must agree with the body.
     pub headers: Option<Headers> = .None,
 }
@@ -44,7 +45,7 @@ pub fn answer(call: Call, options: Options, parking: Parking, move out: std.sync
     }
 }
 
-priv fn refusal(id: str, e: RpcError) -> Answer { Answer { status: http_status_of(e), body: encode_error(.Some(id.clone()), e) } }
+priv fn refusal(id: str, e: RpcError) -> Answer { Answer { status: http_status_of(e), body: encode_error(.Some(id.clone()), e), scopes: e.scopes.clone() } }
 
 /// Runs the handler, and parks the call if it asks to wait. `key` is the call's, if it was parked before.
 priv fn conclude(call: Call, options: Options, parking: Parking, move cx: Context, key: Option<u64>) -> Outcome
@@ -74,7 +75,7 @@ priv fn attempt(call: Call, options: Options, cx: Context) -> Progress
 {
     run(call, options, cx) catch {
         std.json.Bad { .. } => fail RpcError.internal("The server produced invalid JSON"),
-        RpcError { code, message, data, status } => fail RpcError { code, message, data, status },
+        RpcError { code, message, data, status, scopes } => fail RpcError { code, message, data, status, scopes },
     }
 }
 
