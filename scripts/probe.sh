@@ -12,7 +12,7 @@ mkdir "$tree/tests/probe"
 cp tests/probe/*.blood "$tree/tests/probe/"
 sed 's|members: .*|members: ["mcp", "tests/probe"]|' workspace.blood > "$tree/workspace.blood"
 cd "$tree"
-# Only the SDK is in this workspace. A copied lock would also grant the
-# optional durable package's kv dependency access to the filesystem.
+# This smaller workspace has no durable package. Resolve its pinned Blood
+# dependencies from the cache so the lock has no unused kv permission.
 blood pkg lock --offline
 blood build probe.main -o "$out"

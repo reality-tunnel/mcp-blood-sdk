@@ -8,13 +8,13 @@ git rev-parse -q --verify "refs/tags/$version" >/dev/null || git fetch -q --dept
 tree=build/previous
 rm -rf "$tree"
 mkdir -p "$tree"
-git archive "$version" examples bench/blood conformance tests/security/gate workspace.blood | tar -x -C "$tree"
+git archive "$version" examples bench/blood conformance tests/security/gate tests/outside workspace.blood | tar -x -C "$tree"
 patch="tests/previous/$version.patch"
 [ ! -f "$patch" ] || git apply --directory="$tree" "$patch"
 cp -R mcp "$tree/mcp"
 cd "$tree"
-# Only the SDK is in this workspace. A copied lock would also grant the
-# optional durable package's kv dependency access to the filesystem.
+# This smaller workspace has no durable package. Resolve its pinned Blood
+# dependencies from the cache so the lock has no unused kv permission.
 blood pkg lock --offline
 blood check
 echo "the programs of $version still compile"
