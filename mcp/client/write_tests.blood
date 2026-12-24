@@ -1,0 +1,25 @@
+namespace mcp.client
+
+test "complete results are objects, including their own metadata" {
+    let w = std.json.Writer.new()
+    let meta = r#"{"request":3}"#
+    let t = mcp.ToolResult { content: [mcp.Content.text("ok")], is_error: true, structured: "null", meta: meta.clone() }
+    let p = mcp.PromptResult { messages: [mcp.PromptMessage { role: .User, content: mcp.Content.text("ask") }], description: "hello", meta: meta.clone() }
+    let r = mcp.ReadResult { contents: [mcp.ResourceContents { uri: "a:b", body: .Text("body") }], meta }
+    w.begin_array()
+    assert (try write_tool_result(mut w, t)).is_ok()
+    assert (try write_prompt_result(mut w, p)).is_ok()
+    assert (try write_read_result(mut w, r)).is_ok()
+    w.end_array()
+    let want = r#"[
+      {"resultType":"complete","content":[{"type":"text","text":"ok"}],"isError":true,"structuredContent":null,"_meta":{"request":3}},
+      {"resultType":"complete","description":"hello","messages":[{"role":"user","content":{"type":"text","text":"ask"}}],"_meta":{"request":3}},
+      {"resultType":"complete","contents":[{"uri":"a:b","text":"body"}],"_meta":{"request":3}}
+    ]"#
+    assert mcp.same_json(json(w.finish()), json(want))
+}
+
+test "complete writers report invalid raw JSON" {
+    let w = std.json.Writer.new()
+    assert (try write_tool_result(mut w, mcp.ToolResult.json("{"))).is_err()
+}

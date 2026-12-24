@@ -408,6 +408,18 @@ provide { http.Client.Reactor(mcp.client.reach(url)), mcp.client.App.Quiet, mcp.
 - `Config.quiet` and `Config.total` limit how long a request may take. Every method also takes `mcp.client.Limits` as its last argument, for a call that needs more time than others, or less.
 - What a server says about itself and its tools is not to be trusted. Ask the user before calling tools that change things.
 
+## Writing results as JSON
+
+Use `mcp.client.write_tool_result`, `write_read_result` or `write_prompt_result` for a complete JSON result object, including `resultType` and any top-level `_meta`. Each writes one value, so it can go into an array too.
+
+```blood
+let w = std.json.Writer.new()
+mcp.client.write_tool_result(mut w, result)?
+let json = w.finish()
+```
+
+These writers can fail with `std.json.Bad` on invalid raw JSON. They render the typed result. For the original result including fields the SDK does not model, use `Client.call`. The lower-level `mcp.put_tool_result`, `put_read_result` and `put_prompt_result` write only fields inside an open object.
+
 ## Local servers
 
 A server can also be a program that the client starts and talks to over its standard input and output:

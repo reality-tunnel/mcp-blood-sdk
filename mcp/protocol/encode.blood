@@ -212,6 +212,10 @@ pub fn put_tool_result(mut o: std.json.Writer, r: ToolResult) fails { std.json.B
     if r.is_error { o.field_bool("isError", true) }
 }
 
+pub fn put_read_result(mut o: std.json.Writer, r: ReadResult) fails { std.json.Bad } {
+    o.field_array("contents") { mut a => for c in r.contents { put_contents(mut a, c)? } }
+}
+
 pub fn put_prompt_result(mut o: std.json.Writer, r: PromptResult) fails { std.json.Bad } {
     opt_str(mut o, "description", r.description)
     o.field_array("messages") { mut a =>
