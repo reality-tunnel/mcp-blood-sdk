@@ -360,7 +360,7 @@ For webhooks, replace `mcp.Webhooks.Off` with `http.DnsLookup, mcp.Webhooks.Send
 
 ### Saving state with an event
 
-When the application state and its event must survive together, use `mcp.Events.emit_with_checkpoint` with `durable.Store` and `durable.Services`. The event and the new bytes for one key go into one journal transaction. The bytes stay in the store and never become event data. Ordinary `Events.emit` leaves checkpoints alone.
+When the application state and its event must be saved together, use `mcp.Events.emit_with_checkpoint` with `durable.Store` and `durable.Services`. The event and the new bytes for one key go into one journal transaction. The bytes stay in the store and never become event data. Ordinary `Events.emit` leaves checkpoints alone.
 
 ```blood
 fn save_count(n: u64) needs { mcp.Events } fails { mcp.CheckpointUnavailable } {
@@ -372,6 +372,12 @@ fn save_count(n: u64) needs { mcp.Events } fails { mcp.CheckpointUnavailable } {
 At startup call `mcp.load_checkpoint("count")` with `mcp.Journal` provided by the same store. It returns `.None` for a missing key or `.Some(bytes)` for the latest value, including an empty value. Reserve the journal prefix `checkpoint/` for the SDK. Use a bounded set of keys. Checkpoints survive event eviction and each key keeps its latest value until replaced.
 
 Serialize application changes under your own lock. Compute the next state, commit it with the event, then publish the change in memory before releasing the lock. The memory log and layers without checkpoint support fail with `CheckpointUnavailable` before emitting. A process crash can lose the caller’s reply even after the pair committed. Check the saved state before retrying. Task completion, external writes and delivery acknowledgments have their own commits.
+
+**The pair is saved together, but not kept together.** On reaching 8,192 events the log drops the oldest 4,096, and the checkpoint stays. This needs no crash, and nothing reports it. If a checkpoint holds a queue and the events are the receipts, a job that waits long enough is still queued when its receipt is gone. Every event counts, from any part of the server, and only the newest 4,096 are certain to be there. So never let state depend on an event that can be evicted:
+
+- Put everything the state needs into the checkpoint itself, and use the event only to tell others.
+- Or keep both records as rows of your own and write them in one `mcp.Journal.commit([…])`. The log never drops those. Delete them yourself when they are done. Give your keys a prefix of your own, such as `myapp/`: the SDK uses `version`, `epoch`, `challenges`, `event/`, `hook/`, `task/` and `checkpoint/` in the same store. An event emitted afterwards is a commit of its own, and a crash in between can lose it.
+- To find out whether an event may be gone, save `mcp.EventLog.head()` from just before it was emitted. `mcp.EventLog.read(cursor, 0).lost` is true once something after that position was evicted.
 
 ### When a receiver falls behind
 

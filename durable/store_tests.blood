@@ -270,3 +270,40 @@ test "an unsupported checkpoint emits nothing" {
         assert mcp.EventLog.head() == first
     }
 }
+
+/// Whether the log still has the event with this id.
+priv fn in_log(id: str) -> bool needs { mcp.EventLog } {
+    mcp.EventLog.read("", 8_192).items.any({ item => item.event.id == id })
+}
+
+/// Queue job "first" and leave it open while `others` more jobs come and go, each
+/// saving the queue again with its own receipt. Returns the cursor before "first".
+priv fn first_job_stays_open(others: u64) -> str needs { mcp.EventLog, mcp.Events } fails { mcp.CheckpointUnavailable } {
+    let before = mcp.EventLog.head()
+    mcp.Events.emit_with_checkpoint(mcp.Event { name: "accepted", id: "first", data: "{}" }, "queue", b"first")?
+    for i in 0..others {
+        mcp.Events.emit_with_checkpoint(mcp.Event { name: "accepted", id: "$i", data: "{}" }, "queue", b"first")?
+    }
+    before
+}
+
+test "a checkpoint outlives the event it was saved with, without a crash" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("outlive")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("log")?
+        let before: str = ""
+        provide { Store(path), mcp.EventLog.Stored, mcp.Events.Stored } {
+            before = first_job_stays_open(8_190)?
+            // One event short of eviction, everything is still there.
+            assert in_log("first") && !mcp.EventLog.read(before, 0).lost
+            // An ordinary emit evicts too, and has no way to refuse.
+            mcp.Events.emit(mcp.Event { name: "other", data: "{}" })
+            assert !in_log("first") && mcp.EventLog.read(before, 0).lost
+        }
+        provide { Store(path), mcp.EventLog.Stored } {
+            let .Some(queue) = mcp.load_checkpoint("queue") else { fail std.NotFound {} }
+            assert std.bytes.eq(queue, "first") && !in_log("first") && mcp.EventLog.read(before, 0).lost
+        }
+    }
+}
