@@ -105,7 +105,7 @@ shareable service Library {
 layer Shelves: Library { ... }
 ```
 
-A server that has only tools is then complete: `provide { Shelves, Library.Server(mcp.Implementation { name: "library", version: "1.0.0" }) }`. For one with resources, prompts or anything else, write a `Handler` without `tools` and `call_tool`, and put the tools beside it: `provide { Books, Shelves, Library.Added }`. One layer can be both, `layer Books: mcp.Handler, Library`, and then they share its state. `Added` also turns on the capabilities that the tools need. A function whose body is in the service needs none in the layer, as in [`examples/hello`](../examples/hello/main.blood).
+A server that has only tools is then complete: `provide { Shelves, Library.Server(mcp.Implementation { name: "library", version: "1.0.0" }) }`. For one with resources, prompts or anything else, write a `Handler` without `tools` and `call_tool`, and put the tools beside it: `provide { Books, Shelves, Library.Added }`. One layer can be both, `layer Books: mcp.Handler, Library`, and then they share its state. `Added` also turns on the capabilities that the tools need. If the handler beside it has a tool of the same name, the added one takes its place, in the list as well as when called. A function whose body is in the service needs none in the layer, as in [`examples/hello`](../examples/hello/main.blood).
 
 What a function returns decides what the client gets:
 
