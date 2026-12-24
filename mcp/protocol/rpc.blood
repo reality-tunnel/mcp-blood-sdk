@@ -103,7 +103,7 @@ pub fn parse_message(bytes: [u8]) -> Incoming fails { BadMessage } {
     let .Some(method) = text_field(root, "method") else {
         fail BadMessage { id, error: RpcError { code: INVALID_REQUEST, message: "method must be a string" } }
     }
-    let params: std.json.Value = if root.get_view("params") is .Some(p) { p.to_owned() } else { .Null }
+    let params = take_params(move root)
     if !params.is_null() && !params.is_object() {
         fail BadMessage { id, error: RpcError { code: INVALID_PARAMS, message: "params must be an object" } }
     }
@@ -111,6 +111,17 @@ pub fn parse_message(bytes: [u8]) -> Incoming fails { BadMessage } {
         .Some(raw) => .Request { id: raw.clone(), method, params },
         .None => .Notification { method, params },
     }
+}
+
+/// The envelope is spent. Take the last params (as get_view would), preserving the
+/// exact numbers and member order of the subtree without copying it.
+priv fn take_params(move root: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = move root else { return .Null }
+    while keys.len() > 0 {
+        let value = values.pop()
+        if keys.pop() == "params" { return value }
+    }
+    .Null
 }
 
 /// The string member `key` of object `v`.
