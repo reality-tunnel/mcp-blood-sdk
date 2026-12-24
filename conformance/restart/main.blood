@@ -1,0 +1,11 @@
+/// The same fixture with durable storage.
+namespace conformance.restart
+
+pub fn main() -> u8 fails { durable.OpenError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(dir) = std.sys.Env.var("MCP_STORE") else { return 2 }
+        provide { durable.Store(dir), durable.Services, http.DnsLookup, mcp.Webhooks.Send } {
+            conformance.server.start()
+        }
+    }
+}

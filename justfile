@@ -153,3 +153,8 @@ events-suite:
     git checkout -q FETCH_HEAD
     npm ci --ignore-scripts --no-audit --no-fund --silent
     npm run build --silent
+
+# Restart tests and existing task and event suites with a private store per server.
+durable: build tear-packages events-suite
+    blood build conformance.restart.main -o build/durable-server
+    scripts/durable.sh
