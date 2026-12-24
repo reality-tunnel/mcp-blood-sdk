@@ -19,6 +19,7 @@ type Act = { op: "sub"; slot: number } | { op: "unsub"; slot: number } | { op: "
 interface Sent { count: number; tries: number; last: number; done: boolean }
 interface Sub {
   id: string; secret: string; before: string; changed: number; ended: number; sent: Map<string, Sent>;
+  removing: number; removed: number;
   /** The cursors handed out, and the events that were on their way then. */
   places: { cursor: string; owed: number[] }[];
   /** Counts that a gap may have swallowed. */
@@ -75,7 +76,7 @@ const server = host<App, Act, string, Snap>({
     if (a.op === "mode") { app.modes[a.slot] = a.mode; await pause(60); }
     if (a.op === "sub") {
       const secret = secretOf(app.n++);
-      const sub: Sub = { id: "", secret, before: secret, changed: 0, ended: 0, sent: new Map(), places: [], excused: [] };
+      const sub: Sub = { id: "", secret, before: secret, changed: 0, ended: 0, removing: 0, removed: 0, sent: new Map(), places: [], excused: [] };
       app.subs[a.slot] = sub;
       const r = await subscribe(port, url(app, a.slot), secret);
       if (r.result) sub.id = r.result.id; else app.problems.push(`subscribe: ${JSON.stringify(r)}`);
@@ -88,9 +89,17 @@ const server = host<App, Act, string, Snap>({
       if (r.result?.id !== sub.id) app.problems.push(`renewing: ${JSON.stringify(r)}`);
     }
     if (a.op === "unsub" && sub) {
+      // Two actions can race to remove one subscription. Exactly one must
+      // succeed, whichever reply comes back first. The loser must see NOT_FOUND.
+      sub.removing++;
       const r = await unsubscribe(port, url(app, a.slot));
-      sub.ended = performance.now();
-      if (!r.result) app.problems.push(`unsubscribe: ${JSON.stringify(r)}`);
+      if (r.result) {
+        sub.ended = performance.now();
+        sub.removed++;
+      } else if (r.error?.code !== -32023 || r.error?.data?.kind !== "subscription") {
+        app.problems.push(`unsubscribe: ${JSON.stringify(r)}`);
+      }
+      if (--sub.removing === 0 && sub.removed !== 1) app.problems.push(`slot ${a.slot}: ${sub.removed} successful removals`);
       // Nothing of it may still be on its way when the next one starts.
       await pause(150);
     }

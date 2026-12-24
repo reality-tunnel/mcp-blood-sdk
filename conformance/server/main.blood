@@ -446,18 +446,27 @@ const LOCAL_FETCHES: http.ClientReactorConfig = http.ClientReactorConfig { allow
 
 /// `conformance-server [PORT]`, or `conformance-server --stdio`.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, mcp.LocalWithWebhooks, SuiteAuth, Fixture.Memory } {
-        let args = std.os.args()
-        let first: str = if args.len() > 0 { args[0].clone() } else { "3000" }
-        provide { mcp.Waits.With(LOCAL_FETCHES), SuiteCallbacks } { provide { Everything } {
-            if first == "--stdio" { return serve_beside_events(first) }
-            // Before the first thread, or on Linux SIGTERM would end that thread, and all of us with it.
-            let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return 1 }
-            let code = serve_beside_events(first)
-            let _ = try std.sys.Signals.close(move signals)
-            code
-        } }
+    provide { std.sys.Host, std.tasks.PoolTasks, mcp.LocalWithWebhooks } { start() }
+}
+
+pub fn start() -> u8
+    needs {
+        mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks,
+        std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+        std.sys.Fs, std.sys.Dns, std.sys.TlsRoots,
     }
+{
+    let args = std.os.args()
+    let first: str = if args.len() > 0 { args[0].clone() } else { "3000" }
+    provide { mcp.Waits.With(LOCAL_FETCHES), SuiteAuth, Fixture.Memory, SuiteCallbacks } { provide { Everything } {
+        if std.sys.Env.var("MCP_TEST_ORIGIN") is .Some(origin) { Fixture.allow(origin) }
+        if first == "--stdio" { return serve_beside_events(first) }
+        // Before the first thread, or on Linux SIGTERM would end that thread, and all of us with it.
+        let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return 1 }
+        let code = serve_beside_events(first)
+        let _ = try std.sys.Signals.close(move signals)
+        code
+    } }
 }
 
 fn serve_beside_events(first: str) -> u8

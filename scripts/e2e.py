@@ -13,7 +13,6 @@ import sys
 import threading
 import time
 
-SERVER = sys.argv[1]
 VERSION = "2026-07-28"
 META = {
     "io.modelcontextprotocol/protocolVersion": VERSION,
@@ -626,4 +625,6 @@ def main():
     sys.exit(1 if failures else 0)
 
 
-main()
+if __name__ == "__main__":
+    SERVER = sys.argv[1]
+    main()

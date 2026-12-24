@@ -1,0 +1,8 @@
+Package {
+    name: "restart"
+    entry: "restart.main"
+    deps: [
+        Dep { name: "mcp", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

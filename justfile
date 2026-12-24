@@ -49,6 +49,7 @@ build: packages
     blood build conformance.server.main -o {{server}}
     blood build conformance.client.main -o {{client}}
     blood build hello.main -o build/hello
+    blood build restart.main -o build/restart
     blood build notes.main -o build/notes
     blood build tools.main -o build/tools
     blood build dice.main -o build/dice
@@ -167,3 +168,8 @@ events-suite:
     npm ci --ignore-scripts --no-audit --no-fund --silent
     npm run build --silent
     touch .built
+
+# Restart tests and existing task and event suites with a private store per server.
+durable: build tear-packages events-suite
+    blood build conformance.restart.main -o build/durable-server
+    scripts/durable.sh build/events-{{events_commit}}/dist/index.js

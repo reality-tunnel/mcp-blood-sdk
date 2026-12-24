@@ -10,8 +10,9 @@ cp -R mcp "$tree/mcp"
 cp tests/probe/mcp/*.blood "$tree/mcp/"
 mkdir "$tree/tests/probe"
 cp tests/probe/*.blood "$tree/tests/probe/"
-cp package.lock "$tree/"
 sed 's|members: .*|members: ["mcp", "tests/probe"]|' workspace.blood > "$tree/workspace.blood"
 cd "$tree"
-blood pkg fetch
+# This smaller workspace has no durable package. Resolve its pinned Blood
+# dependencies from the cache so the lock has no unused kv permission.
+blood pkg lock --offline
 blood build probe.main -o "$out"

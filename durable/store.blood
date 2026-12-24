@@ -1,0 +1,63 @@
+/// A private directory owned by one running MCP server.
+namespace durable
+
+pub enum OpenError { PrivateDirectoryRequired, CannotOpen, WrongVersion }
+
+priv fn open_store(dir: str) -> std.sync.Mutex<kv.KvDb> needs { std.sys.Fs } fails { OpenError } {
+    if !(std.sys.Fs.exists(dir) ?? true) {
+        std.sys.Fs.create_dir_mode(dir, 448) catch { std.sys.IoError { .. } => fail OpenError.CannotOpen }
+    }
+    let st = std.sys.Fs.stat(dir) catch { std.sys.IoError { .. } => fail OpenError.CannotOpen }
+    if !(st.kind is .Dir) || st.mode & 63 != 0 { fail OpenError.PrivateDirectoryRequired }
+    // Keep values in compacted tables. Separate blob files would need another
+    // garbage collection pass as subscriptions and task results expire.
+    let db = kv.KvDb.open_with(dir, kv.Config { durability: .Ordered, blob_threshold: 0 }) catch { _ => fail OpenError.CannotOpen }
+    errdefer kv.KvDb.close_quiet(move db)
+    let version = db.get("version") catch { _ => fail OpenError.CannotOpen }
+    if version is .Some(v) {
+        if !std.bytes.eq(v, "mcp/1") { fail OpenError.WrongVersion }
+    } else {
+        if (db.count() ?? 1) != 0 { fail OpenError.WrongVersion }
+        db.put("version", "mcp/1") catch { _ => fail OpenError.CannotOpen }
+    }
+    std.sync.Mutex.new(move db)
+}
+
+priv fn close_store(move store: std.sync.Mutex<kv.KvDb>) needs { std.sys.Fs } {
+    kv.KvDb.close_quiet(std.sync.Mutex.into_inner(move store))
+}
+
+priv fn stop(reason: str) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln("MCP storage: $reason")
+    std.sys.Process.exit(1)
+}
+
+pub layer Store(dir: str): mcp.Journal needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { OpenError } {
+    let store: std.sync.Mutex<kv.KvDb> = open_store(dir)?
+    defer close_store(move store)
+
+    fn damaged() { stop("invalid record") }
+
+    fn load(prefix: str) -> Vec<Vec<u8>> {
+        store.with { mut db =>
+            let .Ok(rows) = try db.scan_prefix(prefix) else { stop("read failed"); return [] }
+            let out: Vec<Vec<u8>> = []
+            for row in move rows { out.push(move row.value) }
+            out
+        }
+    }
+
+    fn commit(batch: Vec<mcp.JournalChange>) {
+        if batch.is_empty() { return }
+        let writes = kv.WriteBatch.new()
+        for c in batch {
+            if c.value is .Some(v) { writes.put(c.key, v) } else { writes.delete(c.key) }
+        }
+        store.with { mut db =>
+            if (try db.write_batch(writes)) is .Err(_) { stop("commit failed") }
+        }
+    }
+}
+
+/// Provide alongside Store(dir) and mcp.Webhooks.Off or a sender.
+pub bundle Services = { mcp.Hub.Memory, mcp.TaskStore.Stored, mcp.EventLog.Stored, mcp.Events.Stored, mcp.Waits.Memory }

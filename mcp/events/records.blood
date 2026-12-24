@@ -1,0 +1,63 @@
+/// The epoch exists before the first event, since even an empty poll returns a cursor.
+namespace mcp
+
+priv fn event_key(n: u64) -> str {
+    let s = "$n"
+    let zeros = "00000000000000000000"
+    "event/${zeros[s.len()..]}$s"
+}
+
+priv fn append_record(r: Ring, event: Event) needs { LogJournal } {
+    let n = r.first + r.items.len()
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(n)
+    write_text(mut b, event.name)
+    write_text(mut b, event.data)
+    write_text(mut b, event.id)
+    write_stamp(mut b, event.at)
+    write_text(mut b, event.meta)
+    // A restored backup can reuse a sequence number. Bind the new cursor
+    // to the writer in the same commit as the event that precedes it.
+    write_text(mut b, r.epoch)
+    let batch: Vec<JournalChange> = [JournalChange { key: event_key(n), value: .Some(b.into_vec()) }]
+    if r.items.len() + 1 >= RING_SIZE * 2 {
+        batch.push(JournalChange { key: "epoch", value: .Some(std.bytes.of_str(r.writers[RING_SIZE])) })
+        for i in 0..RING_SIZE { batch.push(JournalChange { key: event_key(r.first + i) }) }
+    }
+    LogJournal.commit(batch)
+}
+
+priv fn read_record(bytes: [u8], original: str) -> Option<(u64, Event, str)> {
+    let r = std.bytes.Reader.new(bytes)
+    let n = r.u64_le()?
+    let name = read_text(mut r)?
+    let data = read_text(mut r)?
+    let id = read_text(mut r)?
+    let at = read_stamp(mut r)?
+    let meta = read_text(mut r)?
+    // Older records used a single epoch for the whole log.
+    let writer = if r.remaining() == 0 { original.clone() } else { read_text(mut r)? }
+    if r.remaining() != 0 { return .None }
+    .Some((n, Event { name, data, id, at, meta }, writer))
+}
+
+priv fn restore_ring(mut ring: Ring) -> Option<()> needs { LogJournal } {
+    let epoch = LogJournal.load("epoch")
+    let records = LogJournal.load("event/")
+    if epoch.is_empty() && records.is_empty() {
+        LogJournal.commit([JournalChange { key: "epoch", value: .Some(std.bytes.of_str(ring.epoch)) }])
+        ring.writers.push(ring.epoch.clone())
+        return .Some(())
+    }
+    if epoch.len() != 1 || records.len() >= RING_SIZE * 2 { return .None }
+    let original = (try std.text.from_utf8_slice(epoch[0])).ok()?
+    ring.writers.push(original.clone())
+    for bytes in records {
+        let (n, e, writer) = read_record(bytes, original)?
+        if ring.items.is_empty() { ring.first = n }
+        if n != ring.first + ring.items.len() { return .None }
+        ring.items.push(move e)
+        ring.writers.push(move writer)
+    }
+    .Some(())
+}

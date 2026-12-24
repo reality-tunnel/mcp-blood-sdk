@@ -93,7 +93,7 @@ The client uses `http` directly. Its permissions belong on the `Dep`, and grants
 
 - Connections are cheap: `Config.max_connections` defaults to 10,000. So are slow tools that return [`.Wait`](docs/guide.md#waiting-without-a-thread) while they sleep or call another service. A handler that blocks is not: it holds a thread, and a process can run about 210 of those at once. The rest wait in line.
 - HTTP is unencrypted and binds IPv4 only. Put a TLS proxy in front of anything that is not local.
-- `mcp.Local` keeps tasks, events and subscriptions in one process, where they do not survive a restart.
+- `mcp.Local` keeps tasks, events and subscriptions in one process, where they do not survive a restart. The optional [durable package](docs/guide.md#durable-storage) keeps them on disk for a single server.
 - A client gets the pages of MCP Apps and the rules for showing them, but showing them is up to your program.
 
 ## Speed

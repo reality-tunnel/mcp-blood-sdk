@@ -12,8 +12,9 @@ git archive "$version" examples bench/blood conformance tests/outside tests/secu
 patch="tests/previous/$version.patch"
 [ ! -f "$patch" ] || git apply --directory="$tree" "$patch"
 cp -R mcp "$tree/mcp"
-cp package.lock "$tree/"
 cd "$tree"
-blood pkg fetch
+# This smaller workspace has no durable package. Resolve its pinned Blood
+# dependencies from the cache so the lock has no unused kv permission.
+blood pkg lock --offline
 blood check
 echo "the programs of $version still compile"

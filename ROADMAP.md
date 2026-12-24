@@ -17,9 +17,7 @@ The goal is to meet the [Tier 1 SDK requirements](https://modelcontextprotocol.i
 | Stable release | Blocked: Blood is pre-alpha |
 | Issue triage and fix times | Starts when the repository is public |
 
-## Next
-
-1. Tasks, events and webhooks that survive a restart.
+The optional [durable package](docs/guide.md#durable-storage) keeps tasks, events and webhook subscriptions across restarts of a single server.
 
 ## Not planned
 

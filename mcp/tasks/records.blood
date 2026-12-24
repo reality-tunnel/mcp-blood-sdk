@@ -1,0 +1,92 @@
+/// Working includes queued runs and tools parked on I/O. None can be repeated
+/// safely in general. Only a task waiting for the caller needs its arguments.
+namespace mcp
+
+priv fn task_record(e: Entry) -> JournalChange {
+    let b = std.bytes.Bytes.new()
+    let v = e.view
+    write_text(mut b, v.id)
+    write_text(mut b, e.call.principal)
+    write_stamp(mut b, .Some(v.created))
+    write_stamp(mut b, .Some(v.updated))
+    write_text(mut b, "${v.ttl.ns}")
+    write_text(mut b, "${v.poll.ns}")
+    b.push_u64_le(v.revision)
+    write_text(mut b, v.message)
+    write_text(mut b, v.state.name())
+    match v.state {
+        .Working | .Cancelled => (),
+        .Completed(json) | .Failed(json) => write_text(mut b, json),
+        .InputRequired(open) => {
+            write_pairs(mut b, open)
+            write_pairs(mut b, e.keys)
+            write_text(mut b, e.call.id)
+            write_text(mut b, e.call.method)
+            write_text(mut b, e.call.params.encode())
+            b.push_u64_le(e.call.scopes.len())
+            for scope_name in e.call.scopes { write_text(mut b, scope_name) }
+            b.push_u64_le(e.answers.len())
+            for p in e.answers {
+                write_text(mut b, p.0)
+                write_text(mut b, p.1.encode())
+            }
+            if e.state is .Some(s) { b.push_byte(1); write_text(mut b, s) } else { b.push_byte(0) }
+        }
+    }
+    JournalChange { key: "task/${v.id}", value: .Some(b.into_vec()) }
+}
+
+priv fn save_task(e: Entry) needs { TaskJournal } {
+    if TaskJournal.enabled() { TaskJournal.commit([task_record(e)]) }
+}
+
+priv fn read_task(bytes: [u8], now: u64, wall: std.time.Timestamp) -> Option<Entry> {
+    let r = std.bytes.Reader.new(bytes)
+    let id = read_text(mut r)?
+    let principal = read_text(mut r)?
+    let created = (read_stamp(mut r)?)?
+    let updated = (read_stamp(mut r)?)?
+    let ttl = std.time.Duration { ns: (try std.num.parse_i64(read_text(mut r)?)).ok()? }
+    let poll = std.time.Duration { ns: (try std.num.parse_i64(read_text(mut r)?)).ok()? }
+    let revision = r.u64_le()?
+    let message = read_text(mut r)?
+    let call = Call { id: "", method: "", params: .Null, principal }
+    let keys: Vec<(str, str)> = []
+    let answers: Vec<(str, std.json.Value)> = []
+    let state: Option<str> = .None
+    let size: u64 = 0
+    let status: TaskState = match read_text(mut r)? {
+        "working" => .Working,
+        "completed" => .Completed(read_text(mut r)?),
+        "failed" => .Failed(read_text(mut r)?),
+        "cancelled" => .Cancelled,
+        "input_required" => {
+            let open = read_pairs(mut r)?
+            keys = read_pairs(mut r)?
+            call.id = read_text(mut r)?
+            call.method = read_text(mut r)?
+            let params = read_text(mut r)?
+            size = params.len()
+            call.params = (try std.json.Value.parse(params)).ok()?
+            let scopes = r.u64_le()?
+            for _i in 0..scopes { call.scopes.push(read_text(mut r)?) }
+            let n = r.u64_le()?
+            for _i in 0..n {
+                let k = read_text(mut r)?
+                let v = (try std.json.Value.parse(read_text(mut r)?)).ok()?
+                answers.push((k, v))
+            }
+            if r.u8()? == 1 { state = .Some(read_text(mut r)?) }
+            .InputRequired(open)
+        }
+        _ => return .None,
+    }
+    if r.remaining() != 0 { return .None }
+    let elapsed = std.i64.checked_sub(wall.ns, created.ns) ?? std.i64.MAX
+    let remaining = std.i64.checked_sub(span_ns(ttl).to_i64(), std.num.max(elapsed, 0)) ?? 0
+    .Some(Entry {
+        view: TaskView { id, created, updated, ttl, poll, revision, message, state: status },
+        call, answers, keys, state, size, expires_ns: now + std.num.max(remaining, 0).to_u64(),
+        gone: std.sync.Shared.new_atomic<bool>(false), message: std.sync.Shared.new_mutex<str>(""), noticed: "",
+    })
+}

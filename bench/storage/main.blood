@@ -1,0 +1,36 @@
+/// Compare the same service calls, with and without recovery, in one binary.
+namespace bench.storage
+
+fn run(which: str) -> u8 needs { mcp.TaskStore, mcp.Events, mcp.EventLog, std.sys.Clock, std.sys.Stdio } {
+    let start = std.time.Timer.start()
+    if which == "tasks" {
+        let t = mcp.NewTask {
+            call: mcp.Call { id: "1", method: "tools/call", principal: "a", params: std.json.Value.parse(r#"{"name":"add","arguments":{"a":1,"b":2}}"#) ?? .Null },
+            inputs: .Null, ttl: std.time.seconds(600), poll: std.time.seconds(1), state: .None,
+        }
+        for _i in 0..1_000 {
+            let .Some(v) = mcp.TaskStore.create(t) else { return 1 }
+            if move mcp.TaskStore.next(0) is .Some(r) {
+                mcp.TaskRun.close(move r)
+            } else { return 1 }
+            if mcp.TaskStore.finish(v.id, .Done(r#"{"content":[{"type":"text","text":"3"}]}"#)) is .None { return 1 }
+            if mcp.TaskStore.get(v.id, "a") is .None { return 1 }
+        }
+    } else {
+        for _i in 0..8_192 { mcp.Events.emit(mcp.Event { name: "note.saved", data: r#"{"title":"shopping"}"# }) }
+        if !mcp.EventLog.head().ends_with(".8192") { return 1 }
+    }
+    if (try std.sys.Stdio.write_out("${start.elapsed_ns()}\n")) is .Err(_) { return 1 }
+    0
+}
+
+pub fn main() -> u8 fails { durable.OpenError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 2 {
+            provide { durable.Store(args[1]), durable.Services } { return run(args[0]) }
+        }
+        if args.len() != 1 { return 2 }
+        provide { mcp.Local } { run(args[0]) }
+    }
+}

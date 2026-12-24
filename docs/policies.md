@@ -14,7 +14,7 @@ Each SDK version says which protocol revisions it supports. Features the protoco
 
 ## Dependencies
 
-The SDK depends on Blood's own `http`, `tls`, `jwt`, `ratelimit`, `regex` and `yaml` packages, and nothing else. `package.lock` pins their exact contents.
+The SDK depends on Blood's own `http`, `tls`, `jwt`, `ratelimit`, `regex` and `yaml` packages, and nothing else. The optional `durable` package adds Blood’s `kv` for locking, checksummed recovery and atomic batches. `package.lock` pins their exact contents.
 
 - Blood is pinned to one version. Each new Blood release is tried within two weeks, and adopted once every test passes.
 - A security fix in Blood is adopted as soon as every test passes, in a patch release.

@@ -1,0 +1,112 @@
+/// A single writer for the restartable parts of the server. The owner of each set of
+/// records holds its mutex from the first check through commit. No other process or
+/// service instance may use the same journal concurrently.
+namespace mcp
+
+pub struct JournalChange {
+    pub key: str,
+    /// Nothing deletes the record.
+    pub value: Option<Vec<u8>> = .None,
+}
+
+/// The service operations above this one cannot report storage errors. Implementations
+/// must stop serving on error, including an uncertain commit, before releasing the lock.
+pub shareable service Journal {
+    /// Values in ascending key order. Only called at startup.
+    fn load(prefix: str) -> Vec<Vec<u8>>;
+    /// Publish the whole batch atomically before returning.
+    fn commit(batch: Vec<JournalChange>);
+    /// Stop if records cannot be decoded.
+    fn damaged();
+}
+
+/// Length-prefixed UTF-8 keeps raw JSON intact regardless of its nesting depth.
+priv fn write_text(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn read_text(mut r: std.bytes.Reader) -> Option<str> {
+    let n = r.u64_le()?
+    (try std.text.from_utf8_slice(r.take(n)?)).ok()
+}
+
+priv fn write_pairs(mut b: std.bytes.Bytes, pairs: Vec<(str, str)>) {
+    b.push_u64_le(pairs.len())
+    for p in pairs {
+        write_text(mut b, p.0)
+        write_text(mut b, p.1)
+    }
+}
+
+priv fn read_pairs(mut r: std.bytes.Reader) -> Option<Vec<(str, str)>> {
+    let pairs: Vec<(str, str)> = []
+    let n = r.u64_le()?
+    for _i in 0..n {
+        let a = read_text(mut r)?
+        let b = read_text(mut r)?
+        pairs.push((a, b))
+    }
+    .Some(pairs)
+}
+
+priv fn write_stamp(mut b: std.bytes.Bytes, t: Option<std.time.Timestamp>) {
+    if t is .Some(at) { write_text(mut b, "${at.ns}") } else { write_text(mut b, "") }
+}
+
+priv fn read_stamp(mut r: std.bytes.Reader) -> Option<Option<std.time.Timestamp>> {
+    let t = read_text(mut r)?
+    if t.is_empty() { return .Some(.None) }
+    let ns = (try std.num.parse_i64(t)).ok()?
+    .Some(.Some(std.time.Timestamp { ns }))
+}
+
+// Separate bindings keep the three Memory bundles independently composable.
+// A single shared Journal.Off in two bundles would be ambiguous in provide.
+pub shareable service TaskJournal {
+    fn enabled() -> bool { false }
+    fn load(_prefix: str) -> Vec<Vec<u8>> { [] }
+    fn commit(_batch: Vec<JournalChange>) {}
+    fn damaged() {}
+}
+
+pub layer TaskJournal.Off: TaskJournal {}
+
+pub layer TaskJournal.On: TaskJournal needs { Journal } {
+    fn enabled() -> bool { true }
+    fn load(prefix: str) -> Vec<Vec<u8>> { Journal.load(prefix) }
+    fn commit(batch: Vec<JournalChange>) { Journal.commit(batch) }
+    fn damaged() { Journal.damaged() }
+}
+
+pub shareable service LogJournal {
+    fn enabled() -> bool { false }
+    fn load(_prefix: str) -> Vec<Vec<u8>> { [] }
+    fn commit(_batch: Vec<JournalChange>) {}
+    fn damaged() {}
+}
+
+pub layer LogJournal.Off: LogJournal {}
+
+pub layer LogJournal.On: LogJournal needs { Journal } {
+    fn enabled() -> bool { true }
+    fn load(prefix: str) -> Vec<Vec<u8>> { Journal.load(prefix) }
+    fn commit(batch: Vec<JournalChange>) { Journal.commit(batch) }
+    fn damaged() { Journal.damaged() }
+}
+
+pub shareable service HookJournal {
+    fn enabled() -> bool { false }
+    fn load(_prefix: str) -> Vec<Vec<u8>> { [] }
+    fn commit(_batch: Vec<JournalChange>) {}
+    fn damaged() {}
+}
+
+pub layer HookJournal.Off: HookJournal {}
+
+pub layer HookJournal.On: HookJournal needs { Journal } {
+    fn enabled() -> bool { true }
+    fn load(prefix: str) -> Vec<Vec<u8>> { Journal.load(prefix) }
+    fn commit(batch: Vec<JournalChange>) { Journal.commit(batch) }
+    fn damaged() { Journal.damaged() }
+}

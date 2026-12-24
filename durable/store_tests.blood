@@ -1,0 +1,211 @@
+namespace durable
+
+priv fn task(owner: str) -> mcp.NewTask {
+    mcp.NewTask {
+        call: mcp.Call { id: "5", principal: owner.clone(), method: "tools/call", scopes: ["read"], params: std.json.Value.parse(r#"{"name":"ask"}"#) ?? .Null },
+        inputs: .Null, state: .None, ttl: std.time.seconds(10), poll: std.time.millis(100), most: 1,
+    }
+}
+
+test "restart keeps partial answers, owners, lifetime and caller limits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("restart")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tasks")?
+        let id: str = ""
+        let busy: str = ""
+        provide { std.sys.Clock.Test } {
+            provide { Store(path), mcp.TaskStore.Stored } {
+                let .Some(t) = mcp.TaskStore.create(task("owner")) else { fail std.NotFound {} }
+                id = t.id.clone()
+                let .Some(other) = mcp.TaskStore.create(task("other")) else { fail std.NotFound {} }
+                busy = other.id.clone()
+                let questions: Vec<(str, str)> = [("one", "{}"), ("two", "{}")]
+                assert mcp.TaskStore.finish(id, .Waiting { requests: questions, state: .Some("second") }) == .Some("owner")
+                assert mcp.TaskStore.respond(id, "owner", std.json.Value.parse(r#"{"one":1}"#)?)
+            }
+            std.sys.Clock.Test.advance(std.time.seconds(6))
+            provide { Store(path), mcp.TaskStore.Stored } {
+                assert mcp.TaskStore.get(id, "other") is .None && mcp.TaskStore.create(task("owner")) is .None
+                let .Some(t) = mcp.TaskStore.get(busy, "other") else { fail std.NotFound {} }
+                assert t.state is .Failed(_)
+                assert mcp.TaskStore.respond(id, "owner", std.json.Value.parse(r#"{"two":2}"#)?)
+                if move mcp.TaskStore.next(0) is .Some(run) {
+                    assert run.id == id && run.state == .Some("second") && run.call.scopes[0] == "read"
+                    assert run.inputs.encode() == r#"{"one":1,"two":2}"#
+                    mcp.TaskRun.close(move run)
+                } else { fail std.NotFound {} }
+                assert mcp.TaskStore.finish(id, .Done("{}")) == .Some("owner")
+            }
+            provide { Store(path), mcp.TaskStore.Stored } {
+                let .Some(t) = mcp.TaskStore.get(id, "owner") else { fail std.NotFound {} }
+                assert t.state is .Completed(_)
+                std.sys.Clock.Test.advance(std.time.seconds(5))
+                assert mcp.TaskStore.get(id, "owner") is .None && mcp.TaskStore.create(task("owner")) is .Some(_)
+            }
+        }
+    }
+}
+
+priv fn webhook(cursor: str) -> mcp.NewWebhook {
+    mcp.NewWebhook {
+        interest: mcp.Interest { principal: "alice", name: "alert", args: .Null, replay: true },
+        url: "https://example.com", secret: "first", cursor: cursor.clone(), ttl: std.time.seconds(600), limit: 1,
+    }
+}
+
+test "empty cursors, queued deliveries, rotation, expiry, and a settlement survive restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("events")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("log")?
+        let cursor: str = ""
+        let message: str = ""
+        provide { std.sys.Clock.Test } {
+            provide { Store(path), mcp.EventLog.Stored, mcp.Events.Stored } {
+                cursor = mcp.EventLog.head()
+                assert mcp.Events.put_webhook(webhook(cursor)) is .Some(_)
+            }
+            provide { Store(path), mcp.EventLog.Stored, mcp.Events.Stored } {
+                assert mcp.EventLog.head() == cursor
+                let h = webhook(cursor)
+                h.url = "https://example.com/other"
+                assert mcp.Events.put_webhook(h) is .None
+                h.url = "https://example.com"
+                h.secret = "next"
+                assert mcp.Events.put_webhook(h) is .Some(_)
+                mcp.Events.emit(mcp.Event { name: "alert", data: "{}", id: "e" })
+                let page = mcp.EventLog.read(cursor, 1)
+                let sub = mcp.Events.behind(page.cursor)
+                assert mcp.Events.deliver(sub[0].key, .Some(page.items[0].clone()), page.cursor, false)
+                let batch = mcp.Events.due(1)
+                message = batch[0].message.clone()
+            }
+            provide { Store(path), mcp.EventLog.Stored, mcp.Events.Stored } {
+                let page = mcp.EventLog.read(cursor, 1)
+                assert !page.lost && page.items.len() == 1 && page.items[0].event.id == "e"
+                assert mcp.Events.behind(page.cursor).is_empty()
+                let batch = mcp.Events.due(1)
+                assert batch.len() == 1 && batch[0].message == message && batch[0].secrets.len() == 2
+                mcp.Events.settle(batch[0], "timeout", .Some(std.sys.Clock.now() + 1_000_000_000))
+            }
+            provide { Store(path), mcp.EventLog.Stored, mcp.Events.Stored } {
+                assert mcp.Events.due(1).is_empty()
+                std.sys.Clock.Test.advance(std.time.seconds(301))
+                let batch = mcp.Events.due(1)
+                assert batch[0].message == message && batch[0].secrets.len() == 1 && batch[0].attempt == 2
+                mcp.Events.settle(batch[0], "", .None)
+            }
+            provide { Store(path), mcp.EventLog.Stored, mcp.Events.Stored } {
+                assert mcp.Events.due(1).is_empty() && mcp.Events.list().len() == 1
+            }
+            std.sys.Clock.Test.advance(std.time.seconds(300))
+            provide { Store(path), mcp.EventLog.Stored, mcp.Events.Stored } {
+                assert mcp.Events.list().is_empty()
+            }
+        }
+    }
+}
+
+priv fn refused(path: str) -> bool needs { std.sys.Fs } {
+    if move (try open_store(path)) is .Ok(opened) {
+        close_store(move opened)
+        return false
+    }
+    true
+}
+
+test "a store excludes a second writer and refuses a public directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("private")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("state")?
+        let opened = open_store(path)?
+        assert refused(path)
+        close_store(move opened)
+        assert !refused(path)
+        let shared = dir.join("public")?
+        std.sys.Fs.create_dir_mode(shared, 493)?
+        if std.sys.Fs.stat(shared)?.mode & 63 != 0 { assert refused(shared) }
+    }
+}
+
+test "callback challenge budgets and cancellation last until their deadlines" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("challenge")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("state")?
+        let id: str = ""
+        provide { std.sys.Clock.Test } {
+            provide { Store(path), mcp.TaskStore.Stored, mcp.EventLog.Stored, mcp.Events.Stored } {
+                for i in 0..60 { assert mcp.Events.may_challenge("host", "owner-$i") }
+                let .Some(t) = mcp.TaskStore.create(task("a")) else { fail std.NotFound {} }
+                id = t.id.clone()
+                assert mcp.TaskStore.cancel(id, "a")
+            }
+            provide { Store(path), mcp.TaskStore.Stored, mcp.EventLog.Stored, mcp.Events.Stored } {
+                assert !mcp.Events.may_challenge("host", "other")
+                let .Some(t) = mcp.TaskStore.get(id, "a") else { fail std.NotFound {} }
+                assert t.state is .Cancelled && mcp.TaskStore.finish(id, .Done("{}")) is .None
+                std.sys.Clock.Test.advance(std.time.seconds(61))
+                assert mcp.Events.may_challenge("host", "other")
+            }
+        }
+    }
+}
+
+test "only real eviction invalidates a cursor, even at a block boundary" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ring")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("state")?
+        let before: str = ""
+        let kept: str = ""
+        provide { Store(path), mcp.EventLog.Stored } {
+            before = mcp.EventLog.head()
+            for i in 0..8_192 {
+                if i == 4_096 { kept = mcp.EventLog.head() }
+                mcp.EventLog.append(mcp.Event { name: "n", id: "$i", data: "{}" })
+            }
+        }
+        provide { Store(path), mcp.EventLog.Stored } {
+            let gap = mcp.EventLog.read(before, 0)
+            assert gap.lost && gap.cursor == kept
+            let page = mcp.EventLog.read(kept, 1)
+            assert !page.lost && page.more && page.items[0].event.id == "4096"
+        }
+    }
+}
+
+test "reusing a rolled back position reports a gap and preserves earlier cursors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rollback")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("state")?
+        let retained: str = ""
+        let lost: str = ""
+        let replacement: str = ""
+        provide { Store(path), mcp.EventLog.Stored } {
+            mcp.EventLog.append(mcp.Event { name: "n", id: "kept", data: "{}" })
+            retained = mcp.EventLog.head()
+            mcp.EventLog.append(mcp.Event { name: "n", id: "old", data: "{}" })
+            lost = mcp.EventLog.head()
+        }
+        // Model restoring the prefix before the last append, including the
+        // original epoch and the first event. Do not change the cursor itself.
+        provide { Store(path) } {
+            mcp.Journal.commit([mcp.JournalChange { key: "event/00000000000000000001" }])
+        }
+        provide { Store(path), mcp.EventLog.Stored } {
+            assert mcp.EventLog.head() == retained
+            mcp.EventLog.append(mcp.Event { name: "n", id: "new", data: "{}" })
+            replacement = mcp.EventLog.head()
+            assert replacement != lost && mcp.EventLog.read(lost, 1).lost
+        }
+        provide { Store(path), mcp.EventLog.Stored } {
+            let page = mcp.EventLog.read(retained, 1)
+            assert !page.lost && page.items[0].event.id == "new" && page.cursor == replacement
+            assert mcp.EventLog.read(lost, 1).lost && !mcp.EventLog.read(replacement, 1).lost
+        }
+    }
+}
