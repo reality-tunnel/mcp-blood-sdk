@@ -2,6 +2,41 @@
 
 This guide follows the checkout. The [installation examples](../README.md#install) pin the previous release. See [what changed](../CHANGELOG.md#unreleased) for upgrade notes.
 
+## A complete server
+
+Here is [hello](../examples/hello/main.blood) in full. The tool adds two integers and reports overflow to the caller. The derived `Sums.Server` supplies the handler. The last line inside `provide` starts the server over stdio.
+
+```blood
+namespace hello
+
+@derive(mcp.Tools)
+shareable service Sums {
+    /// Adds two integers
+    fn add(a: i64, b: i64) -> i64 fails { mcp.ToolError } {
+        std.i64.checked_add(a, b) catch { std.Overflow => fail mcp.ToolError { text: "That sum is too large" } }
+    }
+}
+
+layer Live: Sums {}
+
+pub fn main() fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host, std.tasks.PoolTasks, mcp.Local, Live, Sums.Server(mcp.Implementation { name: "hello", version: "1.0.0" }) } {
+        mcp.stdio.serve(mcp.stdio.Config {})?
+    }
+}
+```
+
+From the repository root, build it with Blood 0.0.21 and send one request. Look for `42` in the first text block.
+
+```sh
+blood pkg fetch
+mkdir -p build
+blood build hello.main -o build/hello
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add","arguments":{"a":19,"b":23},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' | build/hello
+```
+
+For [HTTP](#http), add `mcp.http.Auth.Open` to the providers and replace `mcp.stdio.serve(mcp.stdio.Config {})?` with `mcp.http.serve_on_host(mcp.http.Config { port: 3000 })?`.
+
 A server is a layer for the `mcp.Handler` service. Only `info` is required. Every other operation has a default, and `capabilities` says which ones to offer: a method whose capability is off answers "method not found". By default only tools are on.
 
 [`examples/notes`](../examples/notes/main.blood) shows most of what follows working together.

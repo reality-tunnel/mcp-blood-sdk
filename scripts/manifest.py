@@ -21,17 +21,24 @@ def check(entry, source):
         subprocess.run(["blood", "check"], cwd=tmp, check=True)
 
 
+# The normal build compiles this complete stdio server. Both guides should
+# remain usable when read on their own.
+hello = (root / "examples/hello/main.blood").read_text()
+hello = hello[hello.index("namespace hello"):].rstrip()
+for page in ("README.md", "docs/guide.md"):
+    assert f"```blood\n{hello}\n```" in (root / page).read_text(), f"{page} needs the complete hello example"
+
 check("tools.main", (root / "examples/tools/main.blood").read_text())
 tag = re.search(r'tag: "(v[0-9.]+)"', readme).group(1)
 assert f"/blob/{tag}/examples/hello/main.blood" in readme
 check("hello.main", subprocess.check_output(["git", "show", f"{tag}:examples/hello/main.blood"], cwd=root, text=True))
 
 # The derived server is built from this checkout. The normal build checks stdio.
-hello = re.search(r"```blood\n(namespace hello\n.*?)\n```", readme, re.S).group(1)
-assert (root / "examples/hello/main.blood").read_text().endswith(hello + "\n")
 auth, call = re.search(r"`(mcp\.http\.Auth\.\w+)`.*?`(mcp\.http\.[^`]+)`", readme).groups()
 http = hello.replace("mcp.Local, Live", f"mcp.Local, {auth}, Live").replace("mcp.stdio.serve(mcp.stdio.Config {})", call)
 assert call in http and auth in http
+guide = (root / "docs/guide.md").read_text()
+assert f"`{auth}`" in guide and f"`{call}?`" in guide
 with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp)
     shutil.copytree(root / "mcp", folder / "mcp")
