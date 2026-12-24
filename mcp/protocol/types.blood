@@ -175,8 +175,11 @@ pub fn ToolResult.text(text: str) -> ToolResult { ToolResult { content: [Content
 pub fn ToolResult.error(text: str) -> ToolResult { ToolResult { content: [Content.text(text)], is_error: true } }
 
 /// Structured output, repeated as text for clients that only read `content`.
-pub fn ToolResult.json(json: str) -> ToolResult {
-    ToolResult { content: [Content.text(json)], structured: json.clone() }
+pub fn ToolResult.json(json: str) -> ToolResult { ToolResult.both(json, json) }
+
+/// A readable summary for the model and a separate JSON value for the program.
+pub fn ToolResult.both(text: str, json: str) -> ToolResult {
+    ToolResult { content: [Content.text(text)], structured: json.clone() }
 }
 
 pub struct PromptMessage {

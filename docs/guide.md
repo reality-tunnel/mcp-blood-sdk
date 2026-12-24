@@ -25,6 +25,7 @@ The protocol has no sessions. Do not infer anything from earlier requests, even 
 |---|---|
 | Here is some text | `.Done(mcp.ToolResult.text("..."))` |
 | Here is data matching `output_schema` | `.Done(mcp.ToolResult.json("{...}"))` |
+| A summary plus separate data | `.Done(mcp.ToolResult.both("Two rows", r#"{"rows":[1,2]}"#))` |
 | That failed, and the model could fix it | `.Done(mcp.ToolResult.error("..."))` |
 | The request itself was wrong | `fail mcp.RpcError.invalid_params("...")` |
 | I need something from the user first | `.NeedInput(...)`, see [Asking for input](#asking-for-input) |
