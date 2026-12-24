@@ -102,7 +102,7 @@ The client uses `http` directly. Its permissions belong on the `Dep`, and grants
 
 ## Speed
 
-In the [published benchmark](bench/README.md) on an Apple M2, a small tool call over HTTP takes about 26 µs of CPU, against 85 µs with the official Rust SDK, 149 µs with TypeScript and 237 µs with Go. Slow tools keep up with the others too, as long as they use `.Wait`.
+In the [published benchmark](bench/README.md) on a Linux VM with 8 AMD EPYC cores, a small tool call over HTTP takes about 24 µs of CPU, against 64 µs with the official Rust SDK, 253 µs with Go and 498 µs with TypeScript. Slow tools that use `.Wait` come close: 2,000 calls that each wait 100 ms ran at 85% of the ideal rate, against 98% with Rust and 65% with Go.
 
 ## Project
 

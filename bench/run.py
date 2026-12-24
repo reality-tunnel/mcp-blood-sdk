@@ -2,8 +2,13 @@
 """Compares the bench servers, one at a time, and prints a table.
 
 usage: run.py [blood go rust ts ...]
+
+On Linux, BENCH_SERVER_CPUS and BENCH_LOAD_CPUS (such as 0-3 and 4-7) keep the server and the load generator on
+cores of their own, through taskset.
 """
 import json, os, socket, subprocess, sys, time
+
+LINUX = sys.platform.startswith("linux")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 B = f"{ROOT}/build/bench"
@@ -15,25 +20,49 @@ SERVERS = {
 }
 
 
+def pinned(cmd, env):
+    cpus = os.environ.get(env)
+    return ["taskset", "-c", cpus, *cmd] if cpus else cmd
+
+
 def load(port, *args):
-    out = subprocess.run([f"{B}/load", "-addr", f"127.0.0.1:{port}", *map(str, args)], capture_output=True, text=True)
+    out = subprocess.run(pinned([f"{B}/load", "-addr", f"127.0.0.1:{port}", *map(str, args)], "BENCH_LOAD_CPUS"), capture_output=True, text=True)
     return json.loads(out.stdout)
 
 
 def usage(pid):
+    """Resident memory in MB and CPU time in seconds."""
+    if LINUX:
+        # ps rounds CPU time to whole seconds on Linux, too coarse for a few seconds of load
+        fields = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+        cpu = (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+        rss = next(int(l.split()[1]) for l in open(f"/proc/{pid}/status") if l.startswith("VmRSS:"))
+        return rss / 1024, cpu
     rss, cpu = subprocess.check_output(["ps", "-o", "rss=,time=", "-p", str(pid)], text=True).split()
     m, s = cpu.split(":")
     return int(rss) / 1024, int(m) * 60 + float(s)
 
 
+def threads(pid):
+    if LINUX:
+        return len(os.listdir(f"/proc/{pid}/task"))
+    return len(subprocess.check_output(["ps", "-M", "-p", str(pid)], text=True).splitlines()) - 1
+
+
+def time_wait():
+    if LINUX:
+        return sum(l.split()[3] == "06" for f in ("/proc/net/tcp", "/proc/net/tcp6") for l in open(f).readlines()[1:])
+    return subprocess.check_output(["netstat", "-an", "-p", "tcp"], text=True).count("TIME_WAIT")
+
+
 def bench(name, port):
     # The first launch of a new binary includes the system's own checks of it.
-    first = subprocess.Popen([*SERVERS[name], str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    first = subprocess.Popen(pinned([*SERVERS[name], str(port)], "BENCH_SERVER_CPUS"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(1)
     first.kill()
     first.wait()
     t = time.time()
-    p = subprocess.Popen([*SERVERS[name], str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen(pinned([*SERVERS[name], str(port)], "BENCH_SERVER_CPUS"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         while True:
             try:
@@ -53,15 +82,17 @@ def bench(name, port):
         r["wait2"] = load(port, "-c", 2000, "-s", 2, "-warm", 1.5, "-tool", "wait")
         r["idle"] = load(port, "-idle", 5000, "-c", 32, "-s", 2, "-warm", 0.3)
         r["rss2"] = round(usage(p.pid)[0])
+        # After the memory readings, which 64 KB bodies would raise
+        r["pad"] = load(port, "-c", 32, "-s", 4, "-warm", 0.5, "-pad", 65536)
         # Last, because the threads it starts would count against the numbers above.
         if name == "blood":
-            up = subprocess.Popen([f"{B}/load", "-upstream", "127.0.0.1:4099"])
+            up = subprocess.Popen(pinned([f"{B}/load", "-upstream", "127.0.0.1:4099"], "BENCH_LOAD_CPUS"))
             try:
                 time.sleep(0.5)
                 r["block"] = load(port, "-c", 500, "-s", 2, "-warm", 0.5, "-tool", "block")
                 r["fetch"] = load(port, "-c", 500, "-s", 2, "-warm", 0.5, "-tool", "fetch")
                 r["fetch2"] = load(port, "-c", 2000, "-s", 2, "-warm", 1.5, "-tool", "fetch")
-                r["threads"] = len(subprocess.check_output(["ps", "-M", "-p", str(p.pid)], text=True).splitlines()) - 1
+                r["threads"] = threads(p.pid)
             finally:
                 up.kill()
         return r
@@ -77,7 +108,7 @@ names = sys.argv[1:] or list(SERVERS)
 rows = {}
 for i, n in enumerate(names):
     # Closed connections hold their local ports for a while, and running out would look like errors.
-    while subprocess.check_output(["netstat", "-an", "-p", "tcp"], text=True).count("TIME_WAIT") > 2000:
+    while time_wait() > 2000:
         time.sleep(1)
     rows[n] = bench(n, 4100 + i)
 print(json.dumps(rows), file=open(f"{B}/last.json", "w"))
@@ -105,12 +136,13 @@ line("  p50 / p99 ms", lambda r: f"{r['wait2']['p50']:.0f} / {r['wait2']['p99']:
 line("5000 idle + 32 busy: idle held", lambda r: r["idle"]["idle"])
 line("  req/s", lambda r: f"{r['idle']['rps']}{bad(r['idle'])}")
 line("  p99 ms", lambda r: f"{r['idle']['p99']:.1f}")
+line("64 KB arguments, 32 conn., req/s", lambda r: f"{r['pad']['rps']}{bad(r['pad'])}")
 line("memory MB: start / busy / idle", lambda r: f"{r['rss0']} / {r['rss1']} / {r['rss2']}")
 for n in names:
     for k in ("block", "fetch", "fetch2"):
         if k in rows[n]:
             r = rows[n][k]
             print(f"{n} {k}: {r['rps']} req/s, p50 {r['p50']:.0f} ms, p99 {r['p99']:.0f} ms{bad(r)}")
-    for k in ("one", "busy", "wait", "wait2", "block", "fetch", "fetch2", "idle"):
+    for k in ("one", "busy", "wait", "wait2", "block", "fetch", "fetch2", "idle", "pad"):
         if k in rows[n] and rows[n][k]["errors"]:
             print(f"{n} {k}: {rows[n][k]['error']}")
