@@ -423,8 +423,11 @@ def test_listen_fakes():
     with fake(dead) as s:
         r = run("listen", s.url, tools=True, quiet=800)
         check("a dead stream does", r.code == 1 and r.took < 3, r)
+    # The first handler can record its timeout after the next client has
+    # already stopped. Give the closure its own connection history.
+    with fake(dead) as s:
         r = run("listen", s.url, tools=True, stop=1, linger=800)
-        check("a closure can stop at once", r.has("ended stopped") and s.left[-1] is not None and s.left[-1] < 0.5, (r, s.left))
+        check("a closure can stop at once", r.has("ended stopped") and s.left and s.left[0] is not None and s.left[0] < 0.5, (r, s.left))
 
     def silent(h, m):
         h.stream()
