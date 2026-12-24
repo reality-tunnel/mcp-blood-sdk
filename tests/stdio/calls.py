@@ -63,13 +63,16 @@ for i in range(500):
     s.call(f"many{i}", "nap", ms=500)
 check("500 calls sleep at once", all(s.text(f"many{i}") == "slept" for i in range(500)) and time.monotonic() - start < 3, time.monotonic() - start)
 
-s.call("l", "listen", name="a")
-time.sleep(0.5)
-start = time.monotonic()
-s.call("r", "ring", name="a")
-got = s.text("l")
-took = s.answer("l")[0] - start
-check("a signal wakes the driver at once, not at its next tick", got == "rung" and took < 0.05, (got, took))
+took = []
+for i in range(10):
+    s.call(f"l{i}", "listen", name=f"a{i}")
+    time.sleep(0.13)
+    start = time.monotonic()
+    s.call(f"r{i}", "ring", name=f"a{i}")
+    if s.text(f"l{i}") == "rung":
+        took.append(s.answer(f"l{i}")[0] - start)
+# The driver looks around every 100 ms by itself, so one quick answer could be luck.
+check("signals wake the driver at once", len(took) == 10 and max(took) < 0.05, took)
 
 s.call("early", "ring", name="b")
 s.text("early")
