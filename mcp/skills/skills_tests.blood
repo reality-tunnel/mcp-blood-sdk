@@ -119,3 +119,22 @@ test "skills are read from a directory, without what is hidden" {
         assert (try SkillBook.load(dir.join("one")?)).is_err() && (try SkillBook.load(dir.join("nowhere")?)).is_err()
     }
 }
+
+test "skill paths round trip to the innermost entry that lists the file" {
+    let b = SkillBook.new()
+    let file = "mail/a +%#é.md"
+    let inner = SkillPage.text("SKILL.md", md("inner"))
+    b.add("acme/refunds/inner", [inner])?
+    b.add("acme/refunds", [SkillPage.text("SKILL.md", REFUNDS), SkillPage.text(file, "hi"), SkillPage.text("inner/SKILL.md", md("inner")), SkillPage.text("inner/other", "")])?
+    let s = b.skills()[1].clone()
+    let uri = s.file_uri("./$file")?
+    assert b.read(uri) is .Some(_)
+    let .Some((owner, path)) = b.locate(uri) else { fail std.NotFound {} }
+    assert owner.uri == s.uri && path == file
+    let .Some((child, entry)) = b.locate("skill://acme/refunds/inner/SKILL.md") else { fail std.NotFound {} }
+    assert child.name() == "inner" && entry == "SKILL.md"
+    let .Some((parent, other)) = b.locate("skill://acme/refunds/inner/other") else { fail std.NotFound {} }
+    assert parent.name() == "refunds" && other == "inner/other"
+    assert b.locate("skill://acme/refunds/mail") is .None && b.locate(s.file_uri("unlisted")?) is .None
+    for bad in ["", ".", "../a", "a//b", "/a", "a\\b"] { assert (try s.file_uri(bad)).is_err() }
+}

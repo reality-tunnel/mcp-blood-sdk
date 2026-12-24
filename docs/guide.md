@@ -260,6 +260,8 @@ layer Library(book: mcp.SkillBook): mcp.Handler {
 }
 ```
 
+- `skill.file_uri("letters/yes.md")?` builds a URI from a relative path. It checks the path even when the skill has no file list. `book.locate(uri)` returns the skill and decoded relative path for a listed file. If nested skills both list the file, the innermost wins.
+- For a skill that changes while the server runs, include a version in the directory before the name, such as `v3/refunds`. Keep the old directory readable while clients finish using that entry. This lets a client read exactly the bytes whose digests it received.
 - `load` leaves out hidden files and symbolic links. Everything else in a skill's directory is published, so keep secrets elsewhere.
 - The last part of the path must be the skill's `name`. A skill may have 512 files and 16 MiB. The book refuses others, and says why.
 - To show skills only to some callers, filter `book.skills()`, and check in `read_resource` too.
