@@ -133,7 +133,7 @@ priv fn take_orders(p: Parking, mut lot: Lot, now: u64) needs { Waits, std.sys.N
 /// Starts everything a call waits for.
 priv fn settle_in(p: Parking, mut lot: Lot, move c: Parked, now: u64) needs { Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let key = c.key
-    let errands = std.mem.replace(mut c.errands, Vec.new())
+    let errands = std.mem.replace(mut c.errands, Vec.new_linear<Errand>())
     let spot = Spot { found: [], left: errands.len(), sleeps: [], names: [], flights: [], deadline: now + c.timeout_ns, parked: move c }
     let i: u64 = 0
     for e in move errands {
@@ -367,7 +367,8 @@ priv fn resume_calls(options: Options, p: Parking)
         let next = try p.ready.recv()
         let _ = p.idle.fetch_sub(1, .AcqRel)
         let .Ok(c) = move next else { return }
-        let Parked { key, call, cx, task, .. } = move c
+        let Parked { key, call, cx, task, errands, .. } = move c
+        drop_errands(move errands)
         if task is .Some(id) {
             let over = conclude_task(options, p, call, move cx, id, .Some(key))
             if over { leave(p, key) }

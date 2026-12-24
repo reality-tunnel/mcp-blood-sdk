@@ -110,7 +110,7 @@ priv fn environment(p: Program) -> Vec<str> needs { std.sys.Env } {
 }
 
 /// Ends the program the way the specification says, and whatever it left running in its process group.
-priv fn stop(move child: std.sys.IoChild, grace_ms: u64) needs { std.sys.Process } {
+priv fn stop(move child: std.sys.IoChild, grace_ms: u64) needs { std.sys.Process, std.sys.Clock } {
     let k = move child
     k.close_stdin()
     if !ends_within(mut k, grace_ms) {
@@ -124,13 +124,11 @@ priv fn stop(move child: std.sys.IoChild, grace_ms: u64) needs { std.sys.Process
 priv const SIGTERM: i32 = 15
 
 /// Throws away what it still says, so that a full pipe does not keep it from leaving.
-priv fn ends_within(mut k: std.sys.IoChild, ms: u64) -> bool {
+priv fn ends_within(mut k: std.sys.IoChild, ms: u64) -> bool needs { std.sys.Clock } {
     let rest = std.bytes.Bytes.new()
-    let never = std.sync.Channel.new<bool>(1)
-    defer std.sync.Channel.release(move never)
     for _i in 0..ms / 20 + 1 {
         // In a cancelled task `wait_within` returns at once, and the program would get no time at all.
-        if std.tasks.scope_cancelled() { let _ = never.recv_timeout(20 * MS) }
+        if std.tasks.scope_cancelled() { std.time.sleep(std.time.millis(20)) }
         match (try k.wait_within(20 * MS)) {
             .Ok(.Some(_)) => return true,
             .Ok(.None) => (),

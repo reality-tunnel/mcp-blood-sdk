@@ -34,7 +34,7 @@ priv struct Live { keys: Set<u64>, closing: bool }
 priv linear enum Order { Park(Parked), Cancel(u64) }
 
 /// A `WaitFor` that is ready to start.
-priv enum Errand {
+priv linear enum Errand {
     Sleep(u64),
     Fetch { open: http.PreparedOpen, limit: u64 },
     Signal(str),
@@ -121,8 +121,19 @@ priv fn drop_order(move o: Order) {
 }
 
 priv fn close_parked(move c: Parked) {
-    let Parked { cx, .. } = move c
+    let Parked { cx, errands, .. } = move c
+    drop_errands(move errands)
     close_context(move cx)
+}
+
+/// Lets go of requests that were never sent.
+priv fn drop_errands(move errands: Vec<Errand>) {
+    for e in move errands {
+        match move e {
+            .Fetch { open, .. } => http.PreparedOpen.zeroize(move open),
+            .Sleep(_) | .Signal(_) | .Over(_) => (),
+        }
+    }
 }
 
 /// Makes room for a call, or keeps the room it has. Nothing if there is none.
@@ -148,9 +159,9 @@ priv fn park(p: Parking, key: u64, call: Call, move cx: Context, move w: Wait, t
     let Wait { on, state, timeout } = move w
     if state is .Some(s) { cx.state = .Some(s) }
     cx.woken = .None
-    let errands: Vec<Errand> = []
+    let errands = Vec.new_linear<Errand>()
     for item in move on {
-        errands.push(match move item {
+        errands.push_linear(match move item {
             .Sleep(d) => .Sleep(std.num.min(span_ns(d), DAY_NS)),
             .Signal(name) => .Signal(name),
             .Fetch(request) => begin_fetch(move request),

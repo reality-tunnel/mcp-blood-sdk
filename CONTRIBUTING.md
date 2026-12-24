@@ -1,6 +1,6 @@
 # Contributing
 
-You need Blood 0.0.19, `just`, `jq`, Node.js, Bun and Python 3.
+You need Blood 0.0.21, `just`, `jq`, Node.js, Bun and Python 3.
 
 ```sh
 just test    # everything CI runs

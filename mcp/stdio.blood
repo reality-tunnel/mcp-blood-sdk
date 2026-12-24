@@ -38,7 +38,8 @@ priv fn Job.close(move j: Job) {
     std.sync.Shared.release_atomic(move gone)
 }
 
-/// Serves until standard input closes, then waits for running requests.
+/// Serves until standard input closes, then waits for running requests. If the task it runs in is cancelled,
+/// it ends when the next message arrives, because reading cannot be interrupted.
 pub fn serve(move config: Config)
     needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { std.sys.IoError, std.os.Errno }
@@ -189,7 +190,8 @@ priv fn read_messages(config: Config, out: std.sync.Channel<mcp.Frame>, jobs: st
     let scanned: u64 = 0
     loop {
         let n = std.sys.Stdio.read_in(mut buf) catch { e => return .Some(e) }
-        if n == 0 { return .None }
+        // In a cancelled task the workers have stopped, so nobody would answer.
+        if n == 0 || std.tasks.scope_cancelled() { return .None }
         let from: u64 = 0
         loop {
             let nl = std.bytes.find_byte(buf, std.num.max(from, scanned), buf.len(), '\n')

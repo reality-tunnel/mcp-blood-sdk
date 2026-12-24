@@ -1,0 +1,52 @@
+namespace mcp.http
+
+priv layer Plain: mcp.Handler {
+    fn info() -> mcp.Implementation { mcp.Implementation { name: "plain", version: "1" } }
+}
+
+priv fn pause(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+
+priv fn run_one(move stop: Stop)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    match move (try Server.bind(Config { port: 0 })) {
+        .Ok(s) => { let _ = try Server.run(move s, move stop) }
+        .Err(_) => Stop.release(move stop),
+    }
+}
+
+/// Serves for a moment, and is then cancelled.
+priv fn run_and_cancel(stop: Stop)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    scope {
+        let t: std.tasks.Task<(), std.tasks.NoError> = fork { run_one(stop.share()) }
+        pause(200)
+        t.cancel()
+    }
+}
+
+test "cancelling the task that serves stops the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mcp.Local, Auth.Open, Plain } {
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let stop = Stop.new()
+        let ended = false
+        scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                run_and_cancel(stop)
+                done.store(true, .Release)
+            }
+            // From out here, because pauses in a cancelled scope end at once.
+            for _i in 0..500 {
+                ended = done.load(.Acquire)
+                if ended { break }
+                pause(10)
+            }
+            // So that the test ends even if the server did not.
+            stop.request()
+            t.join_ok()
+        }
+        Stop.release(move stop)
+        assert ended
+    }
+}

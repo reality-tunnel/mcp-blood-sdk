@@ -136,7 +136,8 @@ priv fn origin_of(url: str) -> str {
 /// The nonce the server at `url` wants to see next, or nothing.
 priv fn nonce_for(c: Client, url: str) -> str {
     let origin = origin_of(url)
-    c.nonces.with { mut all => all.lookup(origin) } ?? ""
+    let kept = c.nonces.with { mut all => all.lookup(origin) }
+    kept ?? ""
 }
 
 /// The nonce in a response, if it has a proper one.

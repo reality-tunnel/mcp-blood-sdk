@@ -54,7 +54,7 @@ The [guide](docs/guide.md) covers every feature. [`examples/hello`](examples/hel
 
 ## Install
 
-You need Blood 0.0.19. Add the package to `package.blood`, with the permissions it and its dependencies use:
+Version 0.1.0 needs Blood 0.0.19. The code on `main` needs Blood 0.0.21, and is not released yet. Add the package to `package.blood`, with the permissions it and its dependencies use:
 
 ```blood
 Package {

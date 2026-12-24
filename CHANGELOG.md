@@ -4,6 +4,9 @@
 
 - MCP Apps: tools can have pages. See `Tool.ui`, `ReadResult.page` and `Client.page`.
 - Web pages can call a server that lists them in `allowed_origins` (CORS).
+- Cancelling the task that runs an HTTP server stops the server.
+- `Client.close` needs `std.sys.Clock`.
+- Needs Blood 0.0.21. With it, a webhook endpoint may answer `204` with `Content-Length: 0`.
 
 ## 0.1.0 (2026-12-22)
 

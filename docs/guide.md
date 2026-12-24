@@ -200,7 +200,7 @@ layer OurCallbacks: mcp.Webhooks needs { mcp.Webhooks } {
 
 Subscriptions live in memory for at most `Options.webhook_max_ttl`, and clients renew them. The first renewal after a restart brings a subscription back.
 
-An endpoint accepts a delivery with any 2xx status. If it answers `204`, it must not send `Content-Length` or `Transfer-Encoding` with it, not even a length of 0: the HTTP client of Blood 0.0.19 cannot read that, so the event would be sent again. Later versions of Blood [accept a length of 0](https://github.com/anomalyco/blood/issues/2565). `200` always works.
+An endpoint accepts a delivery with any 2xx status. If it answers `204`, it must not send `Transfer-Encoding` or a `Content-Length` other than 0 with it: Blood's HTTP client refuses that, so the event would be sent again. `200` always works.
 
 Not implemented, and optional in the extension: subscriptions that never expire, `v1a` signatures, and the well-known receiver document.
 

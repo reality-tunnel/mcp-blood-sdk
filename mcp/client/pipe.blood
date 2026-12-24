@@ -64,7 +64,7 @@ priv fn pipe_new() -> Pipe {
     }
 }
 
-priv fn pipe_close(move p: Pipe) needs { std.sys.Process } {
+priv fn pipe_close(move p: Pipe) needs { std.sys.Process, std.sys.Clock } {
     let Pipe { table, io } = move p
     let Table { slots, .. } = std.sync.Mutex.into_inner(move table)
     for s in move slots { Slot.close(move s) }
@@ -132,11 +132,11 @@ priv fn leave_pipe(p: Pipe, id: str, most: u64, why: str) {
 }
 
 /// Replaces a program that is gone. The caller leads.
-priv fn revive_pipe(p: Pipe) needs { std.sys.Process } fails { Failure } {
+priv fn revive_pipe(p: Pipe) needs { std.sys.Process, std.sys.Clock } fails { Failure } {
     let gone = p.io.with { mut io => if io.child.len_linear() == 0 { true } else { (try io.child[0].try_wait()).ok() is .Some(.Some(_)) } }
     if !gone && p.table.with({ mut t => t.broken is .None }) { return }
     p.table.with { mut t => t.fail_all(.Network("the server was restarted")) }
-    p.io.with_try { mut io =>
+    p.io.with { mut io =>
         if move io.child.try_remove(0) is .Some(old) { stop(move old, io.grace_ms) }
         io.buf.clear()
         io.scanned = 0

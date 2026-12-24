@@ -47,7 +47,7 @@ priv fn visit_in_turn(turn: std.sync.Mutex<bool>, options: BrowserOptions, url: 
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio }
     fails { NoVisit }
 {
-    turn.with_try { mut _t => visit_page(options, url, redirect_uri)? }
+    turn.with { mut _t => visit_page(options, url, redirect_uri)? }
 }
 
 priv fn visit_page(options: BrowserOptions, url: str, redirect_uri: str) -> str

@@ -122,7 +122,7 @@ pub fn Client.new(move config: Config) -> Client {
 }
 
 /// Ends a program that `start` started: closes its input, waits, and then insists.
-pub fn Client.close(move c: Client) needs { std.sys.Process } {
+pub fn Client.close(move c: Client) needs { std.sys.Process, std.sys.Clock } {
     let Client { mirrors, event_mirrors, grant, vaulted, known, turn, refused, nonces, pipe, .. } = move c
     let _ = std.sync.Mutex.into_inner(move mirrors)
     let _ = std.sync.Mutex.into_inner(move event_mirrors)

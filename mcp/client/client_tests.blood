@@ -84,7 +84,7 @@ priv layer SharedVault: Vault, Shared {
 }
 
 test "a token that another program refreshed is taken over, and an old one is not" {
-    provide { SharedVault, std.sys.SystemProcess } {
+    provide { SharedVault, std.sys.SystemProcess, std.sys.Clock.Live } {
         let oauth: SignIn = .OAuth(OAuth { redirect_uri: "http://localhost:1/" })
         let c = Client.new(Config { url: "https://h/mcp", info: mcp.Implementation { name: "n", version: "1" }, sign_in: oauth })
         keep_grant(c, grant_of("one"))

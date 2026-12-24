@@ -115,7 +115,7 @@ test "programs that cannot start say so" {
 }
 
 /// Opens the requests `1` to `n`, of which `feed` is a subscription, routes `lines`, and lists what is in the boxes.
-priv fn sorted(n: u64, feed: str, lines: Vec<str>, most: u64 = 1_000) -> str needs { std.sys.Process } {
+priv fn sorted(n: u64, feed: str, lines: Vec<str>, most: u64 = 1_000) -> str needs { std.sys.Process, std.sys.Clock } {
     let p = pipe_new()
     let bell = std.sync.Channel.new<bool>(1)
     for i in 1..n + 1 {
@@ -148,7 +148,7 @@ const LOG: str = "{\"method\":\"log\",\"params\":{}}"
 const LOST: str = "{\"id\":null,\"error\":{\"code\":-32700,\"message\":\"m\"}}"
 
 test "every message finds its request" {
-    provide { std.sys.SystemProcess } {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
         assert sorted(3, "1", [about_feed("1"), progress_of("3"), LOG]) == "1:n 2:log 3:p "
         // Unknown, finished, and of the wrong type.
         assert sorted(2, "1", [about_feed("9"), progress_of("9"), about_feed("\"1\""), "{\"id\":2,\"result\":{}}", progress_of("2"), LOG]) == "2:result "
@@ -163,7 +163,7 @@ test "every message finds its request" {
 }
 
 test "a request the server never saw is not cancelled" {
-    provide { std.sys.SystemProcess } {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
         let p = pipe_new()
         let bell = std.sync.Channel.new<bool>(1)
         for id in ["1", "2"] { let _ = p.table.with { mut t => pipe_enter(mut t, id, "line\n", false, bell.sink()) } }
