@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 
-from servers import start
+from servers import free_port, start
 
 VERSION = "2026-07-28"
 META = {
@@ -353,10 +353,8 @@ def test_waits(port):
     check("waiting for nothing answers at once", text(r) == "", r)
     _, r = c.ask(wait_for(4, urls=[up.url("late", 3000), up.url("a")], timeout=200))
     check("a timeout keeps what did arrive", text(r) == "failed: Timed out\n200 /a", r)
-    # Bound and not listening, so it refuses everybody and nobody else can have it.
-    with socket.socket() as closed:
-        closed.bind(("127.0.0.1", 0))
-        _, r = c.ask(wait_for(5, urls=[f"http://127.0.0.1:{closed.getsockname()[1]}/", "nonsense", up.url("huge")]))
+    # Nobody listens on the first. A socket that is bound and does not listen would not do: macOS lets callers hang.
+    _, r = c.ask(wait_for(5, urls=[f"http://127.0.0.1:{free_port()}/", "nonsense", up.url("huge")]))
     lines = text(r).split("\n")
     check("requests that fail say so", len(lines) == 3 and all(l.startswith("failed: ") for l in lines) and "large" in lines[2], r)
     _, r = c.ask(message(6, "resources/read", uri="test://waited"), **{"Mcp-Name": "test://waited"})
