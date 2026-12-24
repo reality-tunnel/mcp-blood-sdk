@@ -42,7 +42,7 @@ priv struct Shop {
 
 priv linear enum Kept { Waiting(Conn), Streaming(Stream) }
 
-priv fn new_shop(metadata: str) -> Shop {
+priv fn new_shop(metadata: str, fetches: u64) -> Shop {
     Shop {
         ready: std.sync.Channel.unbounded<Conn>(),
         kept: std.sync.Channel.unbounded<Kept>(),
@@ -58,7 +58,7 @@ priv fn new_shop(metadata: str) -> Shop {
         next_key: std.sync.Atomic.new<u64>(1),
         closing: std.sync.Atomic.new(false),
         nudge: std.sync.Mutex.new(Option<std.sys.Waker>.None),
-        parking: mcp.Parking.new(),
+        parking: mcp.Parking.new(fetches),
         metadata: metadata.clone(),
     }
 }

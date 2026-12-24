@@ -318,7 +318,8 @@ The SDK does not check `params`, because it does not know them: `mcp.validate` c
 To ask the OS for a free port and keep the signal handling of `serve`, bind once and pass that same server on. This avoids a race between finding a port and opening it.
 
 ```blood
-let server = mcp.http.Server.bind(mcp.http.Config { port: 0 })?
+let config = mcp.http.Config.for_host(mcp.http.Config { port: 0 })
+let server = mcp.http.Server.bind(move config)?
 std.sys.Stdio.write_out("Listening on http://127.0.0.1:${server.port()}/mcp\n") ?? ()
 mcp.http.Server.run_on_signals(move server)?
 ```
@@ -326,6 +327,16 @@ mcp.http.Server.run_on_signals(move server)?
 The server listens on `127.0.0.1` and accepts only local `Host` and `Origin` values, which stops web pages from reaching it through DNS rebinding. To serve others, set `address`, and list your public names in `allowed_hosts`.
 
 Clients that run in a browser, such as some hosts of [pages](#pages), are web pages of another origin. List each in `allowed_origins`, like `https://app.example.com`. The server then sends the headers (CORS) without which browsers keep the answers from them. Pages on your own machine need that too: list `http://localhost:8080`, for example.
+
+### Open files
+
+At startup, pass your configuration through `mcp.http.Config.for_host(move config)` before calling `serve`, `serve_with` or `Server.bind`. On Linux it reads the soft open-file limit from `/proc/self/limits` using `std.sys.Fs`. Elsewhere, or when procfs is unavailable, set `Config.file_limit` to your process budget if you know it. Zero means unknown. Without this step the server uses your configured connection cap. The SDK leaves process limits unchanged.
+
+With a known budget, the server reserves 32 descriptors for the runtime and listener, then up to a quarter of the remainder for worker pollers. Up to half the sockets left go to incoming connections, capped at `max_connections`. The rest cover active and idle fetches for `.Wait`. A single call can request many fetches. Those beyond the budget return `.Failed` individually. Allow extra space for files and sockets your own code opens by choosing a smaller `file_limit`.
+
+The server logs any reduction at startup. At the connection cap it sends HTTP 503 with `Retry-After: 1`. If the process runs out first, the server logs once and uses a spare descriptor to attempt the same reply. Other threads can still claim that descriptor first. Logs use standard error, so a wrapper with an explicit `needs` list should include `std.sys.Stdio`. Programs using `std.sys.Host` already provide it.
+
+For example, check `ulimit -n` in the shell that starts the server. A budget of 1,024 cannot support 1,000 concurrent callers and their outgoing fetches. Set an adequate limit in the service manager before launch.
 
 ### Try a request
 

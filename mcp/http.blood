@@ -20,6 +20,8 @@ pub struct Config {
     /// Beyond this many, new connections get `503`. The operating system's limit on open files
     /// applies too.
     pub max_connections: u64 = 10_000,
+    /// Soft open-file limit for this process. Zero means unknown. See Config.for_host.
+    pub file_limit: u64 = 0,
     /// Handlers that may run at once. Each needs a thread, and the rest wait in line. `0` uses as
     /// many as Blood allows a process: about 210, or more on machines with over 16 cores. A handler
     /// that has returned `Wait` is not running.
@@ -140,7 +142,7 @@ pub fn Server.close(move s: Server) needs { std.sys.Net } {
 /// watcher ends the process at once. If you need such threads, call `std.sys.Signals.open([.Int, .Term])`
 /// before the first of them, and close that watcher after `serve`.
 pub fn serve(move config: Config)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     provide { Fallback.None } { serve_with(move config)? }
@@ -148,7 +150,7 @@ pub fn serve(move config: Config)
 
 /// Serves MCP and gives other paths to the Fallback layer. Stops on the same signals as `serve`.
 pub fn serve_with(move config: Config)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let server = Server.bind(move config)?
@@ -157,7 +159,7 @@ pub fn serve_with(move config: Config)
 
 /// Like `serve`, after binding and inspecting `server.port()`. The same Linux signal precautions apply.
 pub fn Server.run_on_signals(move server: Server)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     provide { Fallback.None } { Server.run_on_signals_with(move server)? }
@@ -165,7 +167,7 @@ pub fn Server.run_on_signals(move server: Server)
 
 /// Like `run_on_signals`, with a Fallback for other paths.
 pub fn Server.run_on_signals_with(move server: Server)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let signals = std.sys.Signals.open([.Int, .Term]) catch {
@@ -197,7 +199,7 @@ priv layer Interrupt.Signals(signals: view std.sys.SignalWatcher): Interrupt nee
 
 /// Serves until `stop` is requested or the task it runs in is cancelled, then ends open streams and waits for running requests.
 pub fn Server.run(move s: Server, move stop: Stop)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     provide { Fallback.None } { Server.run_with(move s, move stop)? }
@@ -205,31 +207,42 @@ pub fn Server.run(move s: Server, move stop: Stop)
 
 /// Like `run`, with a Fallback for other paths.
 pub fn Server.run_with(move s: Server, move stop: Stop)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     provide { Interrupt.Never } { serve_until(move s, move stop)? }
 }
 
 /// Takes in everybody who is waiting to connect. False if there was nobody.
-priv fn accept_all(shop: Shop, listener: std.os.Fd, config: Config) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn accept_all(shop: Shop, listener: std.os.Fd, limit: u64, mut reserve: Reserve) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let any = false
-    while (try std.sys.Net.accept_nonblocking(listener)).ok() is .Some(fd) {
+    loop {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Other { code } {
+                    if code == std.os.EMFILE || code == std.os.ENFILE { out_of_files(mut reserve, listener, limit) }
+                }
+                return any
+            }
+        }
         any = true
-        if shop.open.fetch_add(1, .AcqRel) >= config.max_connections {
+        if last_socket(mut reserve, fd) {
+            warn_once(mut reserve, limit)
+            busy(move fd)
+            return true
+        }
+        if shop.open.fetch_add(1, .AcqRel) >= limit {
             let _ = shop.open.fetch_sub(1, .AcqRel)
-            let _ = try std.sys.Net.send(fd, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n")
-            std.sys.Net.close_quiet(move fd)
+            busy(move fd)
         } else {
             let _ = try std.sys.Net.set_nonblocking(fd, true)
             offer(shop, new_conn(move fd, std.sys.Clock.now()))
         }
     }
-    any
 }
 
 priv fn serve_until(move s: Server, move stop: Stop)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Interrupt }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Interrupt }
     fails { std.sys.IoError }
 {
     let Server { listener, config, .. } = move s
@@ -243,10 +256,12 @@ priv fn serve_until(move s: Server, move stop: Stop)
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
     let bell = poll.waker(std.sys.Token { raw: 1 })?
     let ready: Vec<std.sys.PollEvent> = []
-    let shop = new_shop(metadata_url(Auth.resource_metadata()))
+    let workers = worker_limit(config)
+    let fetches = fit(mut config, workers)
+    let shop = new_shop(metadata_url(Auth.resource_metadata()), fetches)
     set_waker(shop.bell, move bell)
     let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
-    let most = worker_limit(config)
+    let most = if config.file_limit == 0 { workers } else { config.max_requests }
     let hatch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new<std.sys.Waker>(1)
     let started = scope {
         let helpers = fork { mcp.background(config.options, shop.parking, over) }
@@ -254,6 +269,8 @@ priv fn serve_until(move s: Server, move stop: Stop)
         let workers = Vec.new_linear<Worker>()
         let next_id: u64 = 0
         let staff = Staff { looked_ns: std.sys.Clock.now() }
+        let reserve = Reserve { spare: spare_socket() }
+        defer close_reserve(move reserve)
         // The keeper sends this once it is ready, or closes the channel if it cannot start.
         let nudge = (try hatch.recv()).ok()
         // In a cancelled task the workers' waits end at once, so going on would keep them spinning.
@@ -261,7 +278,7 @@ priv fn serve_until(move s: Server, move stop: Stop)
             // While requests queue it looks more often, to see how fast the queue moves.
             let n = std.sys.Poll.wait(mut poll, mut ready, .Some(if staff.queued { MS } else { SLICE_NS })) ?? 0
             let calls = ready.any({ e => e.token.raw == 0 })
-            let accepted = accept_all(shop, listener, config)
+            let accepted = accept_all(shop, listener, config.max_connections, mut reserve)
             shop.rung.store(false, .Release)
             while shop.left.try_recv() is .Ok(id) { dismiss(mut workers, id) }
             for _i in 0..workers_wanted(mut staff, shop, most, std.sys.Clock.now()) {

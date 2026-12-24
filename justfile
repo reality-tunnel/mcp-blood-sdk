@@ -118,6 +118,7 @@ security: build
     python3 tests/security/http_edges.py build/gate
     python3 tests/security/fallback.py build/gate
     python3 tests/security/ports.py build/gate
+    python3 tests/security/capacity.py build/gate
     python3 tests/security/cors.py build/gate
     python3 tests/security/scopes.py build/gate
     python3 tests/security/tokens.py build/gate

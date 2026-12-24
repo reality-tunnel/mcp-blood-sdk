@@ -27,6 +27,7 @@ priv linear struct Flight {
 
 priv struct Lot {
     core: http.ClientReactorCore,
+    max_active: u64,
     heap: std.sys.TimerHeap,
     spots: Vec<Option<Spot>>,
     free: Vec<u64>,
@@ -42,9 +43,13 @@ priv struct Lot {
 priv fn drive_waits(options: Options, p: Parking, stop: std.sync.Atomic<bool>)
     needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
-    let core = http.ClientReactorCore.open(Waits.fetch_config()) catch { std.sys.IoError { .. } => return refuse_waits(p, stop) }
+    let config = Waits.fetch_config()
+    // The client counts idle connections separately from active ones, including open bodies.
+    config.max_idle_total = std.num.min(config.max_idle_total, p.fetch_sockets / 4)
+    if config.max_idle_per_host == 0 { config.max_idle_total = 0 }
+    let core = http.ClientReactorCore.open(config) catch { std.sys.IoError { .. } => return refuse_waits(p, stop) }
     let lot = Lot {
-        core: move core, heap: std.sys.TimerHeap.new(), spots: Vec.new_linear<Option<Spot>>(), free: [],
+        max_active: p.fetch_sockets - config.max_idle_total, core: move core, heap: std.sys.TimerHeap.new(), spots: Vec.new_linear<Option<Spot>>(), free: [],
         places: Map.new(), names: by_name(), flights: Vec.new_linear<Option<Flight>>(),
     }
     match move (try lot.core.waker(std.sys.WAKE_TOKEN)) {
@@ -151,11 +156,16 @@ priv fn settle_in(p: Parking, mut lot: Lot, move c: Parked, now: u64) needs { Wa
                 }
             }
             .Fetch { open, limit } => {
-                let t = lot.core.submit_open(move open, now)
-                if t.gen == 0 { found = .Some(.Failed("The request could not be started")) } else {
-                    let f = Flight { ticket: t, key, errand: i, limit, status: 0, headers: http.ClientHeaders.new(), data: std.bytes.Bytes.new(), body: .None }
-                    put_flight(mut lot, move f)
-                    spot.flights.push(t.slot.to_u64())
+                if lot.core.active_count() >= lot.max_active {
+                    http.PreparedOpen.zeroize(move open)
+                    found = .Some(.Failed("No file handles left for another fetch"))
+                } else {
+                    let t = lot.core.submit_open(move open, now)
+                    if t.gen == 0 { found = .Some(.Failed("The request could not be started")) } else {
+                        let f = Flight { ticket: t, key, errand: i, limit, status: 0, headers: http.ClientHeaders.new(), data: std.bytes.Bytes.new(), body: .None }
+                        put_flight(mut lot, move f)
+                        spot.flights.push(t.slot.to_u64())
+                    }
                 }
             }
         }

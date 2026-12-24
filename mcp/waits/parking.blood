@@ -15,6 +15,7 @@ priv const MAX_PARKED: u64 = 20_000
 
 /// The calls of one transport that are waiting.
 pub struct Parking {
+    priv fetch_sockets: u64,
     priv inbox: std.sync.Channel<Order>,
     /// Calls whose wait is over.
     priv ready: std.sync.Channel<Parked>,
@@ -54,8 +55,9 @@ priv linear struct Parked {
     timeout_ns: u64,
 }
 
-pub fn Parking.new() -> Parking {
+pub fn Parking.new(fetch_sockets: u64 = std.u64.MAX) -> Parking {
     Parking {
+        fetch_sockets,
         inbox: std.sync.Channel.unbounded<Order>(),
         ready: std.sync.Channel.unbounded<Parked>(),
         settled: std.sync.Channel.unbounded<u64>(),
