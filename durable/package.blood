@@ -1,0 +1,9 @@
+/// Single-process storage for the MCP server.
+Package {
+    name: "mcp-durable"
+    version: "0.3.0"
+    deps: [
+        Dep { name: "mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "kv", source: .Blood, caps: [.Fs] }
+    ]
+}

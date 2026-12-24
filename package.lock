@@ -21,6 +21,16 @@ Lock {
       path: "pkg/jwt"
     }
     LockedDep {
+      name: "kv"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.21"
+      commit: "37743b769c9addf5c6ed0357caede6d6e8979992"
+      hash: "blake3:7fe80c93400f9428d5cb6147234527a9239d497ef2fc3f7c124a62ed2a95f9a4"
+      path: "pkg/kv"
+      caps: [.Fs]
+    }
+    LockedDep {
       name: "ratelimit"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
