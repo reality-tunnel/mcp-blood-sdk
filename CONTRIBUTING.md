@@ -3,10 +3,12 @@
 You need Blood 0.0.21, `just`, `jq`, Node.js, Bun and Python 3.
 
 ```sh
-just test    # everything CI runs
-just unit    # the fast part
+just unit    # after each change: types, ownership and the unit tests
+just test    # everything, before a pull request. CI runs the same, and `just memory`
 just tear    # random orders of overlapping actions, with https://github.com/anomalyco/tear
 ```
+
+Several checkouts can run `just test` at the same time. In one checkout, only one can. For a single check, name its recipe: `just hostile`, `just caller tokens`, `just model webhooks-model`. It builds only the programs that it needs.
 
 | Path | What it is |
 |---|---|
@@ -21,6 +23,8 @@ just tear    # random orders of overlapping actions, with https://github.com/ano
 Code follows the [style guide of Blood](https://github.com/anomalyco/blood/blob/HEAD/docs/blood-style.md): one idea per file, types that rule out nonsense, and comments that say why. `just lint` must have no warnings.
 
 A behavior change needs a test. If the specification requires the behavior, the pull request should quote the sentence.
+
+[How it is tested](docs/architecture.md#how-it-is-tested) says what to keep in mind when you write one.
 
 ## Issues
 

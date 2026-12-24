@@ -12,7 +12,7 @@ suites: security stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-clie
 
 # The checks that only compile, and the unit tests
 [parallel]
-compiled: lint previous stdio-edition others
+compiled: lint sanitizers previous stdio-edition others
 
 # The same in two halves for small machines. What measures time runs alone
 ci-scripts: build steady hostile stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-client-streams apps
@@ -22,7 +22,7 @@ ci-memory: memory
 ci-models: build tear-server tear-tasks tear-webhooks tear-client
 
 [parallel]
-steady: lint previous stdio-edition security properties conformance conformance-client events e2e-client-auth inspector
+steady: lint sanitizers previous stdio-edition security properties conformance conformance-client events e2e-client-auth inspector
 
 # What `package.lock` pins. Quick once it is there
 packages:
@@ -36,8 +36,11 @@ unit: packages
 lint: unit
     blood lint
     shellcheck -x scripts/*.sh
-    BLOOD_RT_NOCACHE=1 blood test mcp --asan --all-reaching --skip-tag vm-only
-    BLOOD_RT_NOCACHE=1 blood test mcp --tsan --all-reaching --skip-tag vm-only
+
+# The unit tests again, with every use of memory and every race between threads checked
+sanitizers: packages
+    BLOOD_RT_NOCACHE=1 nice -n 5 blood --db build/store-three test mcp --asan --all-reaching --skip-tag vm-only
+    BLOOD_RT_NOCACHE=1 nice -n 5 blood --db build/store-three test mcp --tsan --all-reaching --skip-tag vm-only
 
 # What people outside compile: the programs of the last release, the examples in the docs, and mistakes that must be
 # refused. Each builds a tree of its own. `nice`, because nothing waits for them and other checks measure time
@@ -58,21 +61,24 @@ stdio-edition: packages
 memory: packages
     scripts/memory.sh
 
-# Two stores, so that two compilers can work at once, and in each the programs that most checks wait for come first
+# Two stores, so that two compilers can work at once. In each, what most checks wait for comes first
 [parallel]
-build: gate others probe
+build: library others probe
 
 [private]
 server: (program "one" "conformance.server" server)
 
 [private]
-client: server (program "one" "conformance.client" client)
+gate: server (program "one" "gate" "build/gate")
 
 [private]
-gate: client (program "one" "gate" "build/gate")
+library: gate (program "one" "library" "build/library")
 
 [private]
-tools: (program "two" "tools" "build/tools")
+client: (program "two" "conformance.client" client)
+
+[private]
+tools: client (program "two" "tools" "build/tools")
 
 [private]
 hello: tools (program "two" "hello" "build/hello")
@@ -80,12 +86,9 @@ hello: tools (program "two" "hello" "build/hello")
 [private]
 dice: hello (program "two" "dice" "build/dice")
 
+# No check of `just test` runs these two, but they must build
 [private]
-library: dice (program "two" "library" "build/library")
-
-# No check runs these two, but they must build
-[private]
-others: library (program "two" "notes" "build/notes") (program "two" "restart" "build/restart")
+others: dice (program "two" "notes" "build/notes") (program "two" "restart" "build/restart")
 
 [private]
 probe: packages

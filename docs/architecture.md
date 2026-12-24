@@ -108,4 +108,13 @@ It is done this way because of what Blood 0.0.21 allows. A package from outside 
 
 `just events-suite` fetches the pinned commit in a temporary bare repository and exports it to `build/events-<commit>`. The cache contains plain files so checkout tools see only the SDK repository. Run `scripts/test-events-build.sh` to check a cold build and a second run with Git transfers disabled. The old `build/events-suite` checkout, if present, is left alone.
 
-A new model or script should be seen to fail first: plant the bug it is for in a copy.
+### Rules for tests
+
+- **See it fail first.** Plant the bug that a new test, model or script is for in a copy.
+- **No fixed ports.** The conformance server and `gate` take port 0 and say which port they got once it is bound: `scripts/servers.py`, `scripts/server.sh`, `Server` in `tests/security/probe.py` and `startHttp` in `tests/tear/server.ts` read it. A program that cannot do that gets a port from `free_port()`, which keeps other tests away from it. This is why several suites can run on one machine.
+- **Wait for what you need, with a limit.** A fixed pause is right only if nothing must happen meanwhile, or if the time is what is tested.
+- **A limit on time must tell a mistake from a busy machine.** Measure often enough and allow for a few slow ones, as `tests/stdio/calls.py` does with its signals. A limit against hanging can be long.
+- **Run side by side what waits.** `together()` in `scripts/together.py` runs the parts of a script at the same time and says how long each took. A part needs servers and files of its own.
+- **A failure under load is a finding until it is explained.** One of them was a change notification that the SDK lost.
+
+`just test` starts each check as soon as the program it needs is built, so its recipes depend on `server`, `client` or `gate` and not on `build`. Two Blood commands at once interrupt each other unless each has a store of its own (`blood --db`). `build/store-one` and `build/store-two` hold the programs, `build/store-three` the sanitizers.
