@@ -2,7 +2,7 @@
 namespace conformance.server
 
 const PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
-const WAV: str = "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAAB9AAACABAAZGF0YQIAAAA="
+const WAV: str = "UklGRoQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YWAAAAAAAPULGBbfHEAf3xwYFvULAAAL9OjpIePA4CHj6OkL9AAA9QsYFt8cQB/fHBgW9QsAAAv06Okh48DgIePo6Qv0AAD1CxgW3xxAH98cGBb1CwAAC/To6SHjwOAh4+jpC/Q="
 
 fn png() -> Vec<u8> { std.enc.base64_decode_vec(PNG, std.enc.Base64.Standard) ?? [] }
 fn wav() -> Vec<u8> { std.enc.base64_decode_vec(WAV, std.enc.Base64.Standard) ?? [] }
@@ -47,6 +47,22 @@ fn sampling(key: str, text: str, max_tokens: u64) -> mcp.InputRequest {
 }
 
 fn roots(key: str) -> mcp.InputRequest { mcp.InputRequest { key: key.clone(), kind: .Roots } }
+
+/// Whether the user turned down one of these questions. Asking again would trap them.
+fn is_refused(cx: mcp.Context, keys: Vec<str>) -> bool {
+    for k in keys {
+        if cx.input(k) is .Some(a) {
+            let action = mcp.text_field(a, "action") ?? ""
+            if action == "decline" || action == "cancel" { return true }
+        }
+    }
+    false
+}
+
+/// Whether the user ticked the box `field` of the form `key`. Sending the form without that is a no.
+fn is_ticked(form_data: std.json.Value, field: str) -> bool {
+    if form_data.get_view(field) is .Some(v) { v.as_bool() ?? false } else { false }
+}
 
 fn say(text: str) -> mcp.ToolReply { .Done(mcp.ToolResult.text(text)) }
 
@@ -151,6 +167,7 @@ layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Wai
     fn call_tool(cx: mcp.Context, name: str, args: std.json.Value) -> mcp.ToolReply fails { mcp.RpcError } {
         if name.starts_with("events_conformance_") { return event_control(name[19..].clone(), args) }
         if call_wait_tool(cx, name, args) is .Some(r) { return r }
+        if name.starts_with("test_input_required") && is_refused(cx, ["user_name", "confirm", "step1", "step2", "name"]) { return say("Not answered") }
         match name {
             "greet" => say("Hello, ${mcp.text_field(args, "name") ?? ""}!"),
             "slow_compute" => {
@@ -169,14 +186,18 @@ layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Wai
             }
             "protocol_error_job" => fail mcp.RpcError.internal("The job crashed"),
             "confirm_delete" => {
-                if cx.accepted("confirm") is .Some(_) { return say("Deleted ${mcp.text_field(args, "filename") ?? ""}") }
+                let file = mcp.text_field(args, "filename") ?? ""
+                if cx.accepted("confirm") is .Some(f) { return say(if is_ticked(f, "confirm") { "Deleted $file" } else { "Kept $file" }) }
+                if is_refused(cx, ["confirm"]) { return say("Kept $file") }
                 ask([yes_or_no("confirm", "Really delete it?", "confirm")])
             }
             "multi_input" => {
                 if cx.accepted("first") is .Some(_) && cx.accepted("second") is .Some(_) { return say("Both answered") }
+                if is_refused(cx, ["first", "second"]) { return say("Not answered") }
                 ask([form("first", "First?", "name"), form("second", "Second?", "name")])
             }
             "test_tool_with_task" => {
+                if is_refused(cx, ["user_name"]) { return say("Hello, whoever you are!") }
                 let .Some(who) = cx.accepted("user_name") else { return ask([form("user_name", "What is your name?", "name")]) }
                 say("Hello, ${mcp.text_field(who, "name") ?? ""}!")
             }

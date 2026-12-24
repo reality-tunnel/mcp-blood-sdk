@@ -91,3 +91,23 @@ test "a task may be kept for longer than the clock can count" {
         assert TaskStore.get(v.id, "a") is .Some(_)
     }
 }
+
+test "a report counts as an update of the task" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, TaskStore.Memory } {
+        let task = task_of("a")
+        task.ttl = std.time.seconds(60)
+        let .Some(made) = TaskStore.create(task) else { fail std.NotFound {} }
+        let .Some(run) = TaskStore.next(0) else { fail std.NotFound {} }
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        let same = TaskStore.get(made.id, "a")
+        assert if same is .Some(v) { v.updated == made.updated } else { false }
+        std.sync.Shared.with_mutex(run.message, { mut m => m = "half" })
+        let then = std.sys.Clock.wall()
+        // Seen while nobody asks, so that a client that comes back later hears when it was.
+        if move TaskStore.next(0) is .Some(more) { TaskRun.close(move more) }
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        let got = TaskStore.get(made.id, "a")
+        assert if got is .Some(v) { v.message == "half" && v.updated == then && v.updated != made.updated } else { false }
+        TaskRun.close(move run)
+    }
+}

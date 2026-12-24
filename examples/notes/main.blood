@@ -81,7 +81,7 @@ layer Notes: mcp.Handler needs { mcp.Hub, mcp.Events, std.sys.Clock } {
                 let words: u64 = 0
                 for i in 0..texts.len() {
                     if cx.cancelled() { break }
-                    for part in texts[i].split(" ") {
+                    for part in texts[i].replace("\n", " ").replace("\t", " ").split(" ") {
                         if !part.trim().is_empty() { words += 1 }
                     }
                     cx.progress((i + 1).to_f64(), .Some(texts.len().to_f64()))

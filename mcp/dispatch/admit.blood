@@ -71,18 +71,32 @@ priv fn binding_of(call: Call) -> str {
 
 priv fn now_s() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000_000).to_u64() }
 
+/// The error for a client that asks for `version`.
+priv fn unsupported(version: str) -> RpcError {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_array("supported") { mut a => a.str(PROTOCOL_VERSION) }
+        o.field_str("requested", version)
+    }
+    RpcError { code: UNSUPPORTED_VERSION, message: "Unsupported protocol version", data: w.finish() }
+}
+
+/// The error for `initialize`, with which clients from before 2026-07-28 begin. The method is gone, and the
+/// message says what this server speaks, because it may be all that such a client shows its user.
+priv fn too_old(params: std.json.Value) -> RpcError {
+    let e = unsupported(text_field(params, "protocolVersion") ?? "")
+    e.code = METHOD_NOT_FOUND
+    e.message = "Method not found: initialize. This server speaks only protocol version $PROTOCOL_VERSION"
+    e
+}
+
 /// Everything that is checked before a handler sees the request.
 priv fn admit(call: Call, options: Options) -> (Meta, std.json.Value, Option<str>) needs { Handler, std.sys.Clock } fails { RpcError } {
+    // First, because older clients send none of what is checked next.
+    if call.method == "initialize" { fail too_old(call.params) }
     let meta = read_meta(call.params)?
     if call.headers is .Some(h) { check_standard_headers(h, call.method, call.params, meta.version)? }
-    if meta.version != PROTOCOL_VERSION {
-        let w = std.json.Writer.new()
-        w.object { mut o =>
-            o.field_array("supported") { mut a => a.str(PROTOCOL_VERSION) }
-            o.field_str("requested", meta.version)
-        }
-        fail RpcError { code: UNSUPPORTED_VERSION, message: "Unsupported protocol version", data: w.finish() }
-    }
+    if meta.version != PROTOCOL_VERSION { fail unsupported(meta.version) }
     if !is_served(call.method, Handler.capabilities()) {
         fail RpcError { code: METHOD_NOT_FOUND, message: "Method not found: ${call.method}" }
     }

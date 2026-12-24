@@ -88,7 +88,8 @@ test "undeclared capabilities are not served" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
         assert only(ask_sample("prompts/list", "")).starts_with("404 ")
         assert only(ask_sample("subscriptions/listen", r#""notifications":{}"#)).starts_with("404 ")
-        assert only(ask_sample("initialize", "")).contains("-32601")
+        let old = only(ask_sample("initialize", r#""protocolVersion":"2025-11-25","capabilities":{}"#))
+        assert old.starts_with("404 ") && old.contains("-32601") && old.contains("speaks only protocol version 2026-07-28") && old.contains(r#"{"supported":["2026-07-28"],"requested":"2025-11-25"}"#)
     }
 }
 

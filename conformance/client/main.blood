@@ -10,7 +10,10 @@ const REDIRECT: str = "http://localhost:3118/callback"
 layer Eager(proof: Evidence): mcp.client.App needs { http.Client, std.sys.Stdio } {
     fn abilities() -> mcp.client.Abilities { mcp.client.Abilities { forms: true } }
     fn answer(question: mcp.InputRequest) -> Option<str> {
-        if question.kind is .Form { .. } { .Some(mcp.client.accept("{\"confirmed\":true}")) } else { .None }
+        // The official suite calls the box `confirmed`, and our own server `confirm`.
+        if question.kind is .Form { schema, .. } {
+            .Some(mcp.client.accept(if schema.contains("\"confirm\"") { "{\"confirm\":true}" } else { "{\"confirmed\":true}" }))
+        } else { .None }
     }
     fn notified(method: str, _params: std.json.Value) { say("notified $method") }
     fn warn(text: str) { std.sys.Stdio.eprintln("warning: $text") }

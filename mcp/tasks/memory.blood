@@ -13,7 +13,20 @@ priv linear struct Entry {
     size: u64,
     expires_ns: u64,
     gone: std.sync.Shared<std.sync.Atomic<bool>>,
+    /// What the tool last reported, which it writes without looking at the clock.
     message: std.sync.Shared<std.sync.Mutex<str>>,
+    /// The report that `view.updated` accounts for.
+    noticed: str,
+}
+
+/// Notes when there is a new report. That is a moment late, but never early.
+priv fn Entry.notice(mut e: Entry, at: std.time.Timestamp) {
+    if !(e.view.state is .Working) { return }
+    let now = std.sync.Shared.with_mutex(e.message, { mut m => m.clone() })
+    if now != e.noticed {
+        e.noticed = now
+        e.view.updated = at
+    }
 }
 
 /// Every change of state goes through here.
@@ -128,7 +141,7 @@ priv fn sweep(mut t: Table, now: u64) {
 
 priv fn view_of(e: Entry) -> TaskView {
     let v = e.view.clone()
-    if v.state is .Working { v.message = std.sync.Shared.with_mutex(e.message, { mut m => m.clone() }) }
+    if v.state is .Working { v.message = e.noticed.clone() }
     v
 }
 
@@ -171,6 +184,7 @@ pub layer TaskStore.Memory: TaskStore needs { std.sys.Random, std.sys.Clock } {
                     expires_ns: now + span_ns(task.ttl),
                     gone: std.sync.Shared.new_atomic<bool>(false),
                     message: std.sync.Shared.new_mutex<str>(""),
+                    noticed: "",
                 })
                 true
             }
@@ -182,9 +196,12 @@ pub layer TaskStore.Memory: TaskStore needs { std.sys.Random, std.sys.Clock } {
 
     fn get(id: str, principal: str) -> Option<TaskView> {
         let now = std.sys.Clock.now()
+        let at = std.sys.Clock.wall()
         table.with { mut t =>
             sweep(mut t, now)
-            if owned_by(t, id, principal) is .Some(i) { .Some(view_of(t.all[i])) } else { .None }
+            let .Some(i) = owned_by(t, id, principal) else { return .None }
+            t.all[i].notice(at)
+            .Some(view_of(t.all[i]))
         }
     }
 
@@ -218,7 +235,12 @@ pub layer TaskStore.Memory: TaskStore needs { std.sys.Random, std.sys.Clock } {
         let got = queue.recv_timeout(timeout_ns)
         let now = std.sys.Clock.now()
         // Also when there is nothing to run, so that a task past its lifetime hears that it should stop.
-        table.with { mut t => sweep(mut t, now) }
+        let at = std.sys.Clock.wall()
+        table.with { mut t =>
+            sweep(mut t, now)
+            // For clients that come back long after a report.
+            if got is .Err(_) { for i in 0..t.all.len_linear() { t.all[i].notice(at) } }
+        }
         let .Ok(id) = got else { return .None }
         table.with { mut t =>
             let .Some(i) = index_of(t, id) else { return .None }

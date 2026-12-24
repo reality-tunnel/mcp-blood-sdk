@@ -6,7 +6,7 @@ events_commit := "1279d831cf49abb3cf25ab68ae0591aa94dd7e29"
 test: build suites
 
 [parallel]
-suites: lint security stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-client-streams e2e-client-auth apps tear-server tear-tasks tear-webhooks tear-client hostile properties conformance conformance-client events
+suites: lint security stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-client-streams e2e-client-auth apps tear-server tear-tasks tear-webhooks tear-client hostile properties conformance conformance-client events inspector
 
 # The same in two halves for small machines. What measures time runs alone
 ci-scripts: build steady hostile stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-client-streams apps
@@ -14,7 +14,7 @@ ci-scripts: build steady hostile stalled e2e-http e2e-stdio e2e-client e2e-clien
 ci-models: build tear-server tear-tasks tear-webhooks tear-client
 
 [parallel]
-steady: lint security properties conformance conformance-client events e2e-client-auth
+steady: lint security properties conformance conformance-client events e2e-client-auth inspector
 
 # What `package.lock` pins. Quick once it is there
 packages:
@@ -112,6 +112,10 @@ security: build
 # A client that stops reading for a while is told what it missed
 stalled: build
     python3 scripts/stalled_stream.py {{server}} 47401 25
+
+# The official MCP Inspector as a client. It is built on the TypeScript SDK
+inspector: build
+    scripts/inspector.sh {{server}} build/hello build/dice
 
 conformance-client: build
     scripts/client.sh {{client}}
