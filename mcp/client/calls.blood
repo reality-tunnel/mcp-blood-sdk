@@ -354,3 +354,17 @@ priv fn Client.request(c: Client, method: str, params: str, limits: Limits) -> s
     keep(c, method, params, [r.clone()], fresh_ms(r), age)
     r
 }
+
+/// Calls a method of an extension. `params` is an object. Returns the whole result, `resultType` included, since an
+/// extension may have types of its own. Notifications that come first go to `App.notified`.
+///
+/// Check with `Client.extension` that the server has the extension.
+pub fn Client.call(c: Client, method: str, params: std.json.Value, limits: Limits = Limits {}) -> std.json.Value
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    if !params.is_object() || params.get_view("_meta") is .Some(_) { fail .Invalid("the parameters must be an object without _meta") }
+    for i in 0..method.len() { if method.byte(i) <= ' ' || method.byte(i) > '~' || method.byte(i) == '"' || method.byte(i) == '\\' { fail .Invalid("$method is not the name of a method") } }
+    for e in c.config.extensions { if e.problem() is .Some(why) { fail .Invalid(why) } }
+    send(c, method, params.encode(), [], limits)?
+}

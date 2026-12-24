@@ -47,8 +47,9 @@ Files that belong together form a folder, beside a file of the same name that ho
 | `mcp/dispatch.blood`, `dispatch/` | Every method, and what is checked before it |
 | `mcp/tasks.blood`, `events.blood`, `waits.blood`, `hub.blood` | A service each. Except for the hub, its in-memory layer is in the folder |
 | `mcp/apps.blood` | Pages of tools: their types, and what of `_meta` they use |
+| `mcp/trace.blood`, `extensions.blood` | Trace context, and extensions that the SDK does not know |
 | `mcp/skills.blood`, `skills/` | Skills: their entries and methods, and the book that makes entries from files |
-| `mcp/http.blood`, `http/`, `stdio.blood` | The transports |
+| `mcp/http.blood`, `http/`, `stdio.blood` | The transports. `http/tokens.blood` and `keys.blood` check access tokens |
 | `mcp/client.blood`, `client/` | The client. Signing in is in `client/auth/` |
 
 What one process keeps is always a service: `TaskStore`, `EventLog`, `Events`, `Hub`, `Waits`. To keep it in a database instead, write another layer for that service. Nothing else has to change.

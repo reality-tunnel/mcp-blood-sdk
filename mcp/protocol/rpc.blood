@@ -22,6 +22,16 @@ pub struct RpcError {
     pub status: u16 = 0,
     /// What the caller's token must allow. Over HTTP, the client is told to ask its user for these.
     pub scopes: Vec<str> = [],
+    /// When it is worth trying again. Over HTTP, the client is told so.
+    pub retry_after: Option<std.time.Duration> = .None,
+}
+
+/// The caller asks for too much. Goes well with your own limits, on top of `Options.rate`.
+pub fn RpcError.too_often(retry_after: std.time.Duration) -> RpcError {
+    RpcError {
+        code: RESOURCE_EXHAUSTED, message: "Too many requests", status: 429, retry_after: .Some(retry_after),
+        data: "{\"limit\":\"rate\",\"retryAfterMs\":${span_ms(retry_after)}}",
+    }
 }
 
 /// The caller may do this only with a token that allows all of `scopes`. Name every one that the operation

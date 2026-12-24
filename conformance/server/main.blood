@@ -345,6 +345,17 @@ layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Wai
         [mcp.ResourceTemplate { uri_template: "test://template/{id}/data", name: "Template", description: "Data for an id", mime_type: "application/json" }]
     }
 
+    fn extensions() -> Vec<mcp.Extension> { [mcp.Extension { name: "example.conformance/echo" }] }
+
+    /// Says what it was sent, and what the client is tracing.
+    fn call_method(cx: mcp.Context, method: str, params: std.json.Value) -> mcp.MethodReply fails { mcp.RpcError } {
+        if method != "example/echo" { fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "Method not found: $method" } }
+        cx.require_extension("example.conformance/echo")?
+        if cx.woken() is .None { return .Wait(mcp.Wait { on: [.Sleep(std.time.millis(20))] }) }
+        let said = mcp.text_field(params, "say") ?? ""
+        .Done("{\"said\":${std.json.Value.Str(said).encode()},\"parent\":\"${cx.trace.parent}\"}")
+    }
+
     fn skills(_cx: mcp.Context) -> Vec<mcp.Skill> { library.skills() }
 
     fn read_resource(cx: mcp.Context, uri: str) -> mcp.ReadReply fails { mcp.RpcError } {

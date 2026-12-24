@@ -9,6 +9,10 @@ pub struct CachePolicy {
     pub shared: bool = false,
 }
 
+/// How often something may happen: `count` times in `per`, all at once if need be.
+@derive(Copy)
+pub struct Rate { pub count: u64, pub per: std.time.Duration }
+
 pub struct Options {
     pub cache: CachePolicy = CachePolicy {},
     /// Entries per page of a list.
@@ -26,6 +30,9 @@ pub struct Options {
     pub max_tasks_per_caller: u64 = 1_000,
     /// Tasks that run at once. The rest wait. One that has returned `ToolReply.Wait` does not count.
     pub task_workers: u64 = 16,
+    /// How often each caller may call tools, get completions, and use methods of your extensions, if there is a limit.
+    /// Callers without a name share one, so a server without `Auth` limits all of them together.
+    pub rate: Option<Rate> = .None,
     /// Handlers that may run at once after a `Wait`. Threads are started as they are needed.
     pub wait_workers: u64 = 16,
     /// How long a server that is stopping gives the calls it has. After that `Context.cancelled` turns

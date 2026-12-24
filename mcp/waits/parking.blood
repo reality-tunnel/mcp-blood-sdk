@@ -27,6 +27,8 @@ pub struct Parking {
     priv driver: std.sync.Mutex<Option<std.sys.Waker>>,
     /// Wakes the transport.
     priv bell: std.sync.Mutex<Option<std.sys.Waker>>,
+    /// How much of `Options.rate` each caller has used: one limiter, once somebody has used any.
+    priv spent: std.sync.Mutex<Vec<ratelimit.KeyedLimiter<str>>>,
 }
 
 priv struct Live { keys: Set<u64>, closing: bool }
@@ -63,11 +65,13 @@ pub fn Parking.new() -> Parking {
         idle: std.sync.Atomic.new<u64>(0),
         driver: std.sync.Mutex.new(Option<std.sys.Waker>.None),
         bell: std.sync.Mutex.new(Option<std.sys.Waker>.None),
+        spent: std.sync.Mutex.new(Vec.new<ratelimit.KeyedLimiter<str>>()),
     }
 }
 
 pub fn Parking.close(move p: Parking) {
-    let Parking { inbox, ready, settled, names, live, driver, bell, .. } = move p
+    let Parking { inbox, ready, settled, names, live, driver, bell, spent, .. } = move p
+    let _ = std.sync.Mutex.into_inner(move spent)
     let _ = std.sync.Mutex.into_inner(move live)
     for o in move std.sync.Channel.into_vec(move inbox) {
         match move o {

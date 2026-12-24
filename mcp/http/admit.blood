@@ -65,9 +65,10 @@ priv fn rpc_refusal(id: Option<str>, status: u16, code: i64, message: str) -> Re
 priv const RESOURCE_METADATA: str = "/.well-known/oauth-protected-resource"
 
 /// Where clients find `doc`, the protected resource metadata, according to RFC 9728. Empty if there is none.
-priv fn metadata_url(doc: str) -> str {
-    let v = std.json.Value.parse(doc) ?? .Null
-    let u = std.url.parse(mcp.text_field(v, "resource") ?? "") catch { std.Malformed { .. } => return "" }
+priv fn metadata_url(doc: str) -> str { well_known(mcp.text_field(std.json.Value.parse(doc) ?? .Null, "resource") ?? "") }
+
+priv fn well_known(resource: str) -> str {
+    let u = std.url.parse(resource) catch { std.Malformed { .. } => return "" }
     let path = if u.path == "/" { "" } else { u.path }
     "${u.origin()}$RESOURCE_METADATA$path"
 }

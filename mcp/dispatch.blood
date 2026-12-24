@@ -39,13 +39,14 @@ pub fn answer(call: Call, options: Options, parking: Parking, move out: std.sync
 {
     defer std.sync.Sink.release(move out)
     defer std.sync.Shared.release_atomic(move gone)
+    if over_rate(call, options, parking) is .Some(e) { return .Answered(refusal(call.id, e)) }
     match move open_context(call, options, out, gone) {
         .Ok(cx) => conclude(call, options, parking, move cx, .None),
         .Err(e) => if std.sync.Shared.with(gone, { g => g.load(.Acquire) }) { .Dropped } else { .Answered(refusal(call.id, e)) },
     }
 }
 
-priv fn refusal(id: str, e: RpcError) -> Answer { Answer { status: http_status_of(e), body: encode_error(.Some(id.clone()), e), scopes: e.scopes.clone() } }
+priv fn refusal(id: str, e: RpcError) -> Answer { Answer { status: http_status_of(e), body: encode_error(.Some(id.clone()), e), scopes: e.scopes.clone(), retry_after: e.retry_after } }
 
 /// Runs the handler, and parks the call if it asks to wait. `key` is the call's, if it was parked before.
 priv fn conclude(call: Call, options: Options, parking: Parking, move cx: Context, key: Option<u64>) -> Outcome
@@ -75,7 +76,7 @@ priv fn attempt(call: Call, options: Options, cx: Context) -> Progress
 {
     run(call, options, cx) catch {
         std.json.Bad { .. } => fail RpcError.internal("The server produced invalid JSON"),
-        RpcError { code, message, data, status, scopes } => fail RpcError { code, message, data, status, scopes },
+        RpcError { code, message, data, status, scopes, retry_after } => fail RpcError { code, message, data, status, scopes, retry_after },
     }
 }
 
@@ -189,15 +190,16 @@ priv fn run(call: Call, options: Options, cx: Context) -> Progress needs { Handl
         "tasks/update" => .Result(run_task_update(p, cx)?),
         "tasks/cancel" => .Result(run_task_cancel(p, cx)?),
         "subscriptions/listen" => .Open(run_listen(call, cx)?),
-        _ => fail RpcError { code: METHOD_NOT_FOUND, message: "Method not found" },
+        _ => run_method(call, cx)?,
     }
 }
 
-priv fn run_discover(options: Options) -> str needs { Handler } fails { std.json.Bad } {
+priv fn run_discover(options: Options) -> str needs { Handler } fails { RpcError, std.json.Bad } {
+    for e in Handler.extensions() { if e.problem() is .Some(why) { fail RpcError.internal(why) } }
     let hint = Handler.instructions()
     result_with("complete", "") { mut o =>
         o.field_array("supportedVersions") { mut a => a.str(PROTOCOL_VERSION) }
-        o.field_object("capabilities") { mut c => put_capabilities(mut c, Handler.capabilities()) }
+        o.field_object("capabilities") { mut c => put_capabilities(mut c, Handler.capabilities(), Handler.extensions())? }
         opt_str(mut o, "instructions", hint)
         put_cache(mut o, options.cache)
     }?

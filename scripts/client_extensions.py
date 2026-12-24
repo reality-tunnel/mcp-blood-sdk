@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Skills with real programs: our client with our servers, and with servers whose skills are not right.
+"""Extensions with real programs. Skills: our client with our servers, and with servers whose skills are not right.
 
-usage: client_skills.py path/to/conformance-client path/to/conformance-server path/to/library
+usage: client_extensions.py path/to/conformance-client path/to/conformance-server path/to/library
 """
 
 import hashlib
@@ -24,8 +24,8 @@ def check(name, ok, detail=""):
         failures.append(name)
 
 
-def go(url, *steps):
-    env = {**os.environ, "MCP_CONFORMANCE_SCENARIO": "own/steps", "MCP_CONFORMANCE_CONTEXT": json.dumps({"steps": steps})}
+def go(url, *steps, trace="", **context):
+    env = {**os.environ, "MCP_CONFORMANCE_SCENARIO": "own/steps", "MCP_CONFORMANCE_CONTEXT": json.dumps({"steps": steps, **context}), "TRACEPARENT": trace}
     r = subprocess.run([CLIENT, url], env=env, capture_output=True, text=True, timeout=30)
     return dict(line.split(": ", 1) for line in r.stdout.splitlines()), r.stderr
 
@@ -53,6 +53,14 @@ def test_ours():
         check("no path leads out of a skill", "not a path inside" in said[f"load {root}/SKILL.md ../git-workflow/SKILL.md"], said)
         check("a file that is not listed is not read", "not one of its files" in said[f"load {root}/SKILL.md letters/maybe.md"], said)
         check("a skill that does not exist is an error", "-32602" in said["skill skill://nobody/SKILL.md"], said)
+
+        url, parent = f"http://127.0.0.1:{port}/mcp", "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01"
+        said, _ = go(url, "echo hello", echo=True, trace=parent)
+        check("a method of an extension is called, and the trace goes with it", said["echo hello"] == f"hello {parent}", said)
+        said, _ = go(url, "echo hello", echo=True, trace="made up")
+        check("a trace that is none is not sent", said["echo hello"] == "hello ", said)
+        said, _ = go(url, "echo hello")
+        check("the client has to declare the extension", "-32021" in said["echo hello"], said)
     finally:
         server.kill()
 

@@ -24,6 +24,8 @@ pub struct Config {
     /// Says that you show the pages of tools. Do so with `Client.page`, offer your model only the tools that
     /// `is_for_model`, and let pages call only those of the same server that `is_for_page`.
     pub apps: bool = false,
+    /// Extensions of your own that this program understands. `Client.call` calls their methods.
+    pub extensions: Vec<mcp.Extension> = [],
     /// Uses lists, resources and what the server says about itself again for as long as the server allows.
     /// `listen` forgets what has changed, and `Client.forget` everything.
     pub cache: bool = true,
@@ -81,6 +83,8 @@ pub shareable service App default App.Quiet {
     fn answer(_question: mcp.InputRequest) -> Option<str> { .None }
     /// A notification: progress, a log message, or a change.
     fn notified(_method: str, _params: std.json.Value) {}
+    /// What this thread is doing, if the program traces that. Asked before every request, and sent with it.
+    fn trace() -> mcp.Trace { mcp.Trace {} }
     /// Something was wrong with what the server sent, and the SDK worked around it.
     fn warn(_text: str) {}
     /// A signed statement for signing in, needed only by some kinds of `SignIn`. They expire, so this is

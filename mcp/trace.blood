@@ -1,0 +1,89 @@
+/// Trace context, which ties what a server does to the program that asked for it, across processes.
+namespace mcp
+
+/// The values of the W3C headers of the same names, as MCP carries them in `_meta`. Only well-formed ones get
+/// here, so they are safe to pass on. They are the caller's word: anybody can send any id.
+pub struct Trace {
+    /// `traceparent`: version, trace id, the id of the caller's span, and flags. Empty if there is no trace.
+    pub parent: str = "",
+    /// `tracestate`, for the tracing systems on the way.
+    pub state: str = "",
+    /// `baggage`: names and values that the caller wants passed along. It may name things that are not meant for
+    /// others, so think before you send it to a stranger.
+    pub baggage: str = "",
+}
+
+/// The id that all spans of the trace share. Empty if there is none.
+pub fn Trace.trace_id(t: Trace) -> str { if t.parent.is_empty() { "" } else { t.parent[3..35].clone() } }
+
+/// The id of the span that made the request. Empty if there is none.
+pub fn Trace.span_id(t: Trace) -> str { if t.parent.is_empty() { "" } else { t.parent[36..52].clone() } }
+
+/// The same trace, seen from a span of yours: what to send with the requests that it makes. `span_id` is 16 small
+/// hexadecimal digits. Nothing if it is not, or if there is no trace.
+pub fn Trace.within(t: Trace, span_id: str) -> Option<Trace> {
+    let own = Trace { parent: if t.parent.is_empty() { "" } else { "${t.parent[..36]}$span_id${t.parent[52..]}" }, state: t.state.clone(), baggage: t.baggage.clone() }
+    if is_traceparent(own.parent) { .Some(own) } else { .None }
+}
+
+/// As HTTP headers, for a request to another service. Baggage is only for your own services.
+pub fn Trace.headers(t: Trace, with_baggage: bool = false) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if t.parent.is_empty() { return out }
+    out.push(("traceparent", t.parent.clone()))
+    if !t.state.is_empty() { out.push(("tracestate", t.state.clone())) }
+    if with_baggage && !t.baggage.is_empty() { out.push(("baggage", t.baggage.clone())) }
+    out
+}
+
+/// Without the parts that are not well-formed. W3C says to begin a new trace rather than to go on with half of one.
+pub fn Trace.checked(t: Trace) -> Trace {
+    let out = Trace {}
+    if is_traceparent(t.parent) {
+        out.parent = t.parent.clone()
+        if is_line(t.state, 512) { out.state = t.state.clone() }
+    }
+    if is_line(t.baggage, 8_192) { out.baggage = t.baggage.clone() }
+    out
+}
+
+/// `00-` and 32 digits, `-` and 16 digits, `-` and 2 digits. Neither id may be all zeros. Later versions may add more
+/// at the end, which this drops nothing of.
+priv fn is_traceparent(text: str) -> bool {
+    if text.len() < 55 || text.len() > 512 { return false }
+    if text.starts_with("ff") || (text.starts_with("00") && text.len() != 55) || (text.len() > 55 && text.byte(55) != '-') { return false }
+    for i in 0..55 {
+        let b = text.byte(i)
+        let dash = i == 2 || i == 35 || i == 52
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if dash != (b == '-') || (!dash && !hex) { return false }
+    }
+    if !is_line(text[55..], 512) { return false }
+    has_digit(text[3..35]) && has_digit(text[36..52])
+}
+
+/// Whether anything but zeros is in `digits`.
+priv fn has_digit(digits: str) -> bool {
+    for i in 0..digits.len() { if digits.byte(i) != '0' { return true } }
+    false
+}
+
+/// Whether `text` can be sent as the value of an HTTP header.
+priv fn is_line(text: str, most: u64) -> bool {
+    for i in 0..text.len() { if text.byte(i) < ' ' || text.byte(i) > '~' { return false } }
+    text.len() <= most
+}
+
+priv fn read_trace(meta: std.json.Value) -> Trace {
+    // Nearly every request has none.
+    if meta.get_view("traceparent") is .None && meta.get_view("baggage") is .None { return Trace {} }
+    Trace { parent: text_or(meta, "traceparent"), state: text_or(meta, "tracestate"), baggage: text_or(meta, "baggage") }.checked()
+}
+
+/// Writes the members of `_meta`.
+pub fn put_trace(mut o: std.json.Writer, t: Trace) {
+    let fine = t.checked()
+    opt_str(mut o, "traceparent", fine.parent)
+    opt_str(mut o, "tracestate", fine.state)
+    opt_str(mut o, "baggage", fine.baggage)
+}

@@ -7,12 +7,13 @@ namespace conformance.client
 const REDIRECT: str = "http://localhost:3118/callback"
 
 /// Answers every form with "yes".
-layer Eager(proof: Evidence): mcp.client.App needs { http.Client, std.sys.Stdio } {
+layer Eager(proof: Evidence, parent: str): mcp.client.App needs { http.Client, std.sys.Stdio } {
     fn abilities() -> mcp.client.Abilities { mcp.client.Abilities { forms: true } }
     fn answer(question: mcp.InputRequest) -> Option<str> {
         if question.kind is .Form { schema, .. } { .Some(mcp.client.accept(filled_in(object(schema)))) } else { .None }
     }
     fn notified(method: str, _params: std.json.Value) { say("notified $method") }
+    fn trace() -> mcp.Trace { mcp.Trace { parent: parent.clone() } }
     fn warn(text: str) { std.sys.Stdio.eprintln("warning: $text") }
     fn assertion(wanted: mcp.client.AssertionRequest) -> str fails { mcp.client.NoAssertion } { give_evidence(proof, wanted)? }
 }
@@ -70,18 +71,19 @@ pub fn main() -> u8 {
         }
         let url = args[args.len() - 1].clone()
         let scenario = std.os.env("MCP_CONFORMANCE_SCENARIO") ?? ""
-        if args[0] == "--" { return provide { mcp.client.Offline, Eager(evidence(std.json.Value.Null)) } { start(scenario, args[1..].to_vec()) } }
+        if args[0] == "--" { return provide { mcp.client.Offline, Eager(evidence(std.json.Value.Null), std.os.env("TRACEPARENT") ?? "") } { start(scenario, args[1..].to_vec()) } }
         let context = object(std.os.env("MCP_CONFORMANCE_CONTEXT") ?? "")
         if scenario == "auth/shared" {
-            return provide { http.Client.Reactor(mcp.client.reach(url)) } { provide { Eager(evidence(context)), Robot, mcp.client.Vault.File(std.os.env("SIGN_IN_VAULT") ?? "") } {
+            return provide { http.Client.Reactor(mcp.client.reach(url)) } { provide { Eager(evidence(context), std.os.env("TRACEPARENT") ?? ""), Robot, mcp.client.Vault.File(std.os.env("SIGN_IN_VAULT") ?? "") } {
                 shared(url, sign_in_for(scenario, context, url))
             } }
         }
-        provide { http.Client.Reactor(mcp.client.reach(url)) } { provide { Eager(evidence(context)), Robot, mcp.client.Vault.Forget } {
+        provide { http.Client.Reactor(mcp.client.reach(url)) } { provide { Eager(evidence(context), std.os.env("TRACEPARENT") ?? ""), Robot, mcp.client.Vault.Forget } {
             if scenario == "own/sign-in" { return sign_in_for_real(url) }
             let sign_in: mcp.client.SignIn = if scenario.starts_with("auth/") { sign_in_for(scenario, context, url) } else { .None }
             let config = mcp.client.Config {
                 url, info: mcp.Implementation { name: "mcp-blood-conformance-client", version: "0.1.0" }, sign_in, progress: scenario == "self", cache: !on(context, "no_cache"),
+                extensions: if on(context, "echo") { [mcp.Extension { name: "example.conformance/echo" }] } else { [] },
                 dpop: scenario.starts_with("auth/dpop") || context.get_view("dpop") is .Some(_),
                 tasks: on(context, "tasks_on"), apps: scenario == "own/page", quiet: mcp.span_from_ms(count(context, "client_quiet", 60_000)),
             }

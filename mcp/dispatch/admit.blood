@@ -9,6 +9,7 @@ priv struct Meta {
     client_version: str,
     progress_token: Option<str>,
     log_level: Option<LogLevel>,
+    trace: Trace,
 }
 
 priv fn read_meta(params: std.json.Value) -> Meta fails { RpcError } {
@@ -27,6 +28,7 @@ priv fn read_meta(params: std.json.Value) -> Meta fails { RpcError } {
         client_version: "",
         progress_token: .None,
         log_level: .None,
+        trace: read_trace(meta),
     }
     if meta.get_view("io.modelcontextprotocol/clientInfo") is .Some(info) {
         out.client_name = text_field(info, "name") ?? ""
@@ -56,6 +58,14 @@ priv fn is_served(method: str, c: Capabilities) -> bool {
         "events/list" | "events/poll" | "events/stream" | "events/subscribe" | "events/unsubscribe" => c.events,
         _ => false,
     }
+}
+
+/// Whether the protocol and the extensions that this SDK knows leave the method to others.
+priv fn is_foreign(method: str) -> bool {
+    let all = Capabilities {
+        tools: true, prompts: true, resources: true, completions: true, tasks: true, events: true, skills: true, tools_changed: true,
+    }
+    method != "initialize" && !method.starts_with("notifications/") && !is_served(method, all)
 }
 
 priv fn takes_input(method: str) -> bool {
@@ -98,7 +108,7 @@ priv fn admit(call: Call, options: Options) -> (Meta, std.json.Value, Option<str
     let meta = read_meta(call.params)?
     if call.headers is .Some(h) { check_standard_headers(h, call.method, call.params, meta.version)? }
     if meta.version != PROTOCOL_VERSION { fail unsupported(meta.version) }
-    if !is_served(call.method, Handler.capabilities()) {
+    if !is_served(call.method, Handler.capabilities()) && !(is_foreign(call.method) && !Handler.extensions().is_empty()) {
         fail RpcError { code: METHOD_NOT_FOUND, message: "Method not found: ${call.method}" }
     }
     let inputs: std.json.Value = .Null
@@ -137,6 +147,7 @@ priv fn open_context(call: Call, options: Options, out: std.sync.Sink<Frame>, go
             state,
             principal: call.principal.clone(),
             scopes: call.scopes.clone(),
+            trace: meta.trace,
             inputs,
             woken: .None,
             progress_token: meta.progress_token,

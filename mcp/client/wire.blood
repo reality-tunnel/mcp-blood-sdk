@@ -130,8 +130,10 @@ priv fn with_meta(c: Client, id: str, method: str, params: str) -> str needs { A
             }
             if can.roots { k.field_object("roots") { mut _r => () } }
             let events = method.starts_with("events/")
-            if c.config.tasks || events || c.config.apps {
+            if c.config.tasks || events || c.config.apps || !c.config.extensions.is_empty() {
                 k.field_object("extensions") { mut x =>
+                    // Checked in `Client.call`, and otherwise left out.
+                    for e in c.config.extensions { if e.problem() is .None { x.field_raw(e.name, e.settings) ?? () } }
                     if c.config.tasks { x.field_object(mcp.TASKS_EXTENSION) { mut _t => () } }
                     if events { x.field_object(mcp.EVENTS_EXTENSION) { mut _e => () } }
                     if c.config.apps { x.field_object(mcp.APPS_EXTENSION) { mut e => e.field_array("mimeTypes") { mut a => a.str(mcp.PAGE_TYPE) } } }
@@ -139,6 +141,7 @@ priv fn with_meta(c: Client, id: str, method: str, params: str) -> str needs { A
             }
         }
         if c.config.log_level is .Some(l) { o.field_str("io.modelcontextprotocol/logLevel", l.text()) }
+        mcp.put_trace(mut o, App.trace())
         if c.config.progress { o.field_raw("progressToken", id) ?? () }
     }
     let comma: str = if params == "{}" { "" } else { "," }

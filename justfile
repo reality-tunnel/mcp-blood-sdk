@@ -61,7 +61,7 @@ e2e-client: build
     python3 scripts/client_e2e.py {{client}} {{server}}
     python3 scripts/client_browser.py {{client}}
     python3 scripts/client_memo.py {{client}}
-    python3 scripts/client_skills.py {{client}} {{server}} build/library
+    python3 scripts/client_extensions.py {{client}} {{server}} build/library
 
 e2e-client-stdio: build
     python3 scripts/client_stdio.py {{client}} {{server}} build/tools
@@ -108,6 +108,7 @@ security: build
     python3 tests/security/http_edges.py build/gate
     python3 tests/security/cors.py build/gate
     python3 tests/security/scopes.py build/gate
+    python3 tests/security/tokens.py build/gate
     python3 tests/security/framing.py build/gate
     python3 tests/security/callbacks.py build/gate
     python3 tests/security/isolation.py build/gate

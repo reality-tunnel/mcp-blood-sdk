@@ -8,6 +8,10 @@ New:
 - The client uses lists, resources and what a server says about itself again for as long as the server allows. See `Config.cache` and `Client.forget`.
 - Every client method takes `Limits` for how long this one call may take.
 - `Abilities.sampling_tools`.
+- `mcp.http.Auth.Tokens` checks the access tokens of an OAuth authorization server.
+- `Options.rate` limits how often each caller may call tools, and `RpcError.too_often` is for limits of your own.
+- Tracing: `Context.trace` on the server, and `App.trace` on the client.
+- Extensions of your own: `Handler.extensions` and `Handler.call_method`, `Config.extensions` and `Client.call`.
 - The Skills extension: see `SkillBook`, `Handler.skills`, `Client.list_skills` and `Client.load_skill`.
 
 Breaking:

@@ -1,0 +1,91 @@
+namespace mcp
+
+priv layer Acme(name: str): Handler {
+    fn info() -> Implementation { Implementation { name: "acme", version: "1" } }
+    fn capabilities() -> Capabilities { Capabilities {} }
+    fn extensions() -> Vec<Extension> { if name.is_empty() { [] } else { [Extension { name: name.clone(), settings: r#"{"level":2}"# }] } }
+    fn call_method(cx: Context, method: str, params: std.json.Value) -> MethodReply fails { RpcError } {
+        match method {
+            "acme/echo" => {
+                cx.notify("notifications/acme/heard", "{}")
+                let level = if cx.extension("com.acme/echo") is .Some(s) { s.encode() } else { "none" }
+                let said = "${text_field(params, "say") ?? ""} $level ${cx.trace.span_id()}"
+                .Done("{\"said\":${std.json.Value.Str(said).encode()},\"resultType\":\"echo\",\"_meta\":{\"com.acme/x\":1}}")
+            }
+            "acme/strict" => {
+                cx.require_extension("com.acme/echo")?
+                .Done("{}")
+            }
+            "acme/broken" => .Done("[1]"),
+            _ => fail RpcError { code: METHOD_NOT_FOUND, message: "Method not found: $method" },
+        }
+    }
+}
+
+priv fn ask_acme(name: str, method: str, params: str, caps: str = "{}", meta: str = "") -> Vec<str>
+    needs { Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Random, std.sys.Clock }
+{
+    provide { Acme(name.clone()) } {
+        let lead: str = if params.is_empty() { "" } else { "$params," }
+        let text = "{$lead\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":$caps$meta}}"
+        let call = Call { id: "7", method: method.clone(), params: std.json.Value.parse(text) ?? .Null }
+        let ch: std.sync.Channel<Frame> = std.sync.Channel.unbounded<Frame>()
+        let spare = ch.sink()
+        let parking = Parking.new()
+        let end = answer(call, Options { state_key: b"secret" }, parking, ch.sink(), std.sync.Shared.new_atomic<bool>(false))
+        Parking.close(move parking)
+        std.sync.Sink.release(move spare)
+        let out: Vec<str> = []
+        while (ch.try_recv()).ok() is .Some(f) { if f is .Notify(t) { out.push(t.clone()) } }
+        std.sync.Channel.release(move ch)
+        if end is .Answered(a) { out.push("${a.status} ${a.body}") }
+        out
+    }
+}
+
+test "a method of an extension is answered, and tells who asked" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        let trace = ",\"traceparent\":\"00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01\""
+        let got = ask_acme("com.acme/echo", "acme/echo", "\"say\":\"hi\"", r#"{"extensions":{"com.acme/echo":{"level":1}}}"#, trace)
+        assert got.len() == 2 && got[0].contains("notifications/acme/heard")
+        assert got[1].starts_with("200 ") && got[1].contains("\"resultType\":\"echo\"") && got[1].contains("\"com.acme/x\":1") && got[1].contains("serverInfo")
+        assert got[1].contains("hi {\\\"level\\\":1} 00f067aa0ba902b7")
+        assert ask_acme("com.acme/echo", "acme/strict", "")[0].contains(r#"{"requiredCapabilities":{"extensions":{"com.acme/echo":{}}}}"#)
+        assert ask_acme("com.acme/echo", "acme/broken", "")[0].contains("-32603")
+    }
+}
+
+test "only extensions bring methods" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        assert ask_acme("", "acme/echo", "")[0].starts_with("404 ")
+        // Methods that the protocol has and this server does not offer stay away from the handler, and so does `initialize`.
+        for m in ["tools/list", "skills/get", "tasks/get", "events/poll", "acme/other", "initialize", "notifications/x"] { assert ask_acme("com.acme/echo", m, "")[0].starts_with("404 ") }
+        assert ask_acme("com.acme/echo", "server/discover", "")[0].contains(r#""extensions":{"com.acme/echo":{"level":2}}"#)
+        assert ask_acme("io.modelcontextprotocol/mine", "server/discover", "")[0].contains("reserved")
+    }
+}
+
+test "extensions have proper names" {
+    for good in ["com.acme/echo", "a/b", "x-y.z1/any thing"] { assert Extension { name: good.clone() }.problem() is .None }
+    for bad in ["", "echo", "/echo", "acme/", "com..acme/x", "1a/x", "a-/x", "é/x", "a/b/c", "io.modelcontextprotocol/x", "com.mcp.tools/x", "dev.mcp/x"] { assert Extension { name: bad.clone() }.problem() is .Some(_) }
+    assert Extension { name: "a/b", settings: "7" }.problem() is .Some(_)
+}
+
+priv const PARENT: str = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01"
+
+test "only well-formed trace context is passed on" {
+    let t = Trace { parent: PARENT.clone(), state: "a=1", baggage: "user=7" }.checked()
+    assert t.trace_id() == "0af7651916cd43dd8448eb211c80319c" && t.span_id() == "00f067aa0ba902b7" && t.state == "a=1" && t.baggage == "user=7"
+    assert t.headers().len() == 2 && t.headers(true).len() == 3
+    let mine = t.within("00000000000000ff")
+    assert if mine is .Some(m) { m.parent == "00-0af7651916cd43dd8448eb211c80319c-00000000000000ff-01" } else { false }
+    for bad in ["", "0", "0000000000000000", "00000000000000FF", "00000000000000ff0"] { assert t.within(bad) is .None }
+    assert Trace {}.within("00000000000000ff") is .None
+    for bad in ["", "x", PARENT.replace("0af", "0AF"), PARENT.replace("00-", "ff-"), "$PARENT-x", "${PARENT}x", PARENT.replace("0af7651916cd43dd8448eb211c80319c", "0".repeat(32)), PARENT.replace("00f067aa0ba902b7", "0".repeat(16)), PARENT.replace("-", "_"), "$PARENT\r\nX: y"] {
+        let kept = Trace { parent: bad.clone(), state: "a=1" }.checked()
+        assert kept.parent == "" && kept.state == ""
+    }
+    // A later version may say more.
+    assert Trace { parent: "01${PARENT[2..]}-more" }.checked().parent.ends_with("-more")
+    assert Trace { baggage: "a=1\nb: 2" }.checked().baggage == "" && Trace { parent: PARENT.clone(), state: "x".repeat(513) }.checked().state == ""
+}

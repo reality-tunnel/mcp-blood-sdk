@@ -262,6 +262,34 @@ If some callers cannot read every resource, implement `authorize_resource` too. 
 
 `mcp.Hub.Memory` reaches the clients of this process. To reach those of other processes, write a `Hub` layer over your message bus.
 
+## Tracing
+
+If the client traces its requests, `cx.trace` has the [trace context](https://www.w3.org/TR/trace-context/) that came with this one. Begin your span under `cx.trace.span_id()`, and pass the trace on to the services that you call:
+
+```blood
+if cx.trace.within(my_span_id) is .Some(t) {
+    for h in t.headers() { request = (move request).with_header(h.0, h.1)? }
+}
+```
+
+Malformed values never get to you. The ids are the caller's word, so do not use them to tell callers apart.
+
+## Extensions of your own
+
+A server can offer methods that the protocol does not have, as an [extension](https://modelcontextprotocol.io/extensions/overview):
+
+```blood
+fn extensions() -> Vec<mcp.Extension> { [mcp.Extension { name: "com.acme/search", settings: "{\"languages\":[\"en\"]}" }] }
+
+fn call_method(cx: mcp.Context, method: str, params: std.json.Value) -> mcp.MethodReply fails { mcp.RpcError } {
+    if method != "acme/search" { fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "Method not found: $method" } }
+    cx.require_extension("com.acme/search")?   // the client has to declare it too
+    .Done("{\"hits\":[]}")
+}
+```
+
+The SDK does not check `params`, because it does not know them: `mcp.validate` checks a value against a JSON Schema. Methods of the protocol never get here, not even those that you have turned off. `cx.extension(name)` has the settings that the client declared, and `cx.notify` sends notifications before the result.
+
 ## Options
 
 `mcp.http.Config` and `mcp.stdio.Config` both take `options: mcp.Options`: how long clients may cache lists and resources (`cache`), how many entries a page has (`page_size`), and the state settings above. By default nothing is cached. Only set `cache.shared` if every user sees the same thing.
@@ -289,7 +317,24 @@ layer TokenAuth(token: str): mcp.http.Auth {
 }
 ```
 
-The `name` that `check` returns becomes `cx.principal`. For OAuth, validate the access token and its audience here, name your metadata URL in `challenge`, and return the metadata document from `resource_metadata`. The SDK does not validate tokens for you.
+The `name` that `check` returns becomes `cx.principal`. Everything that belongs to somebody is kept under this name.
+
+With an OAuth authorization server that issues signed tokens (JWT), as most do, `Auth.Tokens` does all of this for you:
+
+```blood
+let rules = mcp.http.TokenRules {
+    resource: "https://notes.example.com/mcp",   // this server, as clients know it
+    issuer: "https://auth.example.com",
+    scopes: ["notes"],                           // what everybody needs
+}
+provide { http.DnsLookup } { provide { http.Client.Reactor(mcp.client.reach(rules.issuer)) } {
+    provide { Notes, mcp.http.Auth.Tokens(rules) } { mcp.http.serve(config)? }
+} }
+```
+
+It fetches the keys of the authorization server, checks signature, issuer, audience and times, tells clients where to sign in, and fills in `cx.principal` and `cx.scopes`. Tokens must name this server in `aud`: set that up at the authorization server, or list the name that it uses instead in `audiences`. A good token is remembered for up to five minutes, so one that is revoked works for that much longer. Tokens that are bound to a key (DPoP) are refused, because this does not check their proofs.
+
+For anything else, do it in your own layer. Check that a token was issued for this server and not for another one, name your metadata URL in `challenge`, and return the metadata document from `resource_metadata`.
 
 If a token allows some things and not others, return its `scopes` too, and let each tool say what it takes:
 
@@ -298,6 +343,16 @@ cx.require_scopes(["notes:read", "notes:write"])?
 ```
 
 A caller whose token lacks one gets a `403` that names them all, and clients then ask their user for more and try again. Name every scope that the operation needs, or the user is asked twice. Do this first in the handler: once you have reported progress, the answer has begun, and it is too late for a `403`.
+
+### Limits for callers
+
+`Options.rate` limits how often each caller may call tools, get completions and use methods of your extensions:
+
+```blood
+options: mcp.Options { rate: .Some(mcp.Rate { count: 60, per: std.time.seconds(60) }) }
+```
+
+Whoever goes over it gets a `429` that says when to try again. Callers without a name share one limit. For limits that depend on the tool, count yourself, and `fail mcp.RpcError.too_often(std.time.seconds(5))`. Each process counts for itself.
 
 ## Stdio
 
@@ -504,6 +559,18 @@ A skill is text from a server, and it tells your model what to do. The SDK check
 - Tell the model which server a skill is from, by the name that you or the user gave the server.
 - Ignore `allowed-tools` and anything else in a skill that would give it permissions, and ask before the model runs code because a skill says so.
 - Read the files of a skill only from the server that it is from.
+
+## Tracing and extensions
+
+To let servers join your traces, return the current span from `App.trace`. It is asked before every request, on the thread that makes it:
+
+```blood
+fn trace() -> mcp.Trace { mcp.Trace { parent: "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01" } }
+```
+
+Every server that you call sees it, so put nothing private into `baggage`.
+
+For an [extension](#extensions-of-your-own) that the SDK does not know, declare it in `Config.extensions`, and call its methods with `c.call("acme/search", params)`. `c.extension(name)` tells you whether the server has it.
 
 ## Signing in
 

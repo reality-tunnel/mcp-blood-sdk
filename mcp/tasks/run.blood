@@ -17,6 +17,7 @@ priv fn run_task(run: TaskRun, options: Options, parking: Parking) needs { Handl
                 state: run.state.clone(),
                 principal: run.call.principal.clone(),
                 scopes: run.call.scopes.clone(),
+                trace: meta.trace.clone(),
                 inputs: run.inputs.clone(),
                 woken: .None,
                 progress_token: .None,

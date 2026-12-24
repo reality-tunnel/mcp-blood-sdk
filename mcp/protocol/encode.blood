@@ -57,7 +57,7 @@ pub fn put_implementation(mut o: std.json.Writer, i: Implementation) {
     put_icons(mut o, i.icons)
 }
 
-pub fn put_capabilities(mut o: std.json.Writer, c: Capabilities) {
+pub fn put_capabilities(mut o: std.json.Writer, c: Capabilities, more: Vec<Extension> = []) fails { std.json.Bad } {
     if c.tools {
         o.field_object("tools") { mut w => if c.tools_changed { w.field_bool("listChanged", true) } }
     }
@@ -72,12 +72,13 @@ pub fn put_capabilities(mut o: std.json.Writer, c: Capabilities) {
     }
     if c.completions { o.field_object("completions") { mut _w => () } }
     if c.logging { o.field_object("logging") { mut _w => () } }
-    if c.tasks || c.events || c.apps || c.skills {
+    if c.tasks || c.events || c.apps || c.skills || !more.is_empty() {
         o.field_object("extensions") { mut x =>
             if c.tasks { x.field_object(TASKS_EXTENSION) { mut _w => () } }
             if c.events {
                 x.field_object(EVENTS_EXTENSION) { mut w => if c.events_changed { w.field_bool("listChanged", true) } }
             }
+            put_extensions(mut x, more)?
             if c.skills { x.field_object(SKILLS_EXTENSION) { mut w => w.field_bool("directoryRead", true) } }
             if c.apps { x.field_object(APPS_EXTENSION) { mut w => w.field_array("mimeTypes") { mut a => a.str(PAGE_TYPE) } } }
         }

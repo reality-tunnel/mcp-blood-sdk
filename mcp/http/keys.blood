@@ -1,0 +1,234 @@
+/// The public keys of an authorization server (JWKS, RFC 7517), and signatures made with them.
+namespace mcp.http
+
+/// What a token may be signed with. Nothing with a shared secret, and nothing without a signature.
+priv const SIGNED_WITH: Vec<str> = ["ES256", "ES384", "EdDSA", "RS256", "PS256"]
+
+priv enum KeyKind {
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    Ec { curve: tls.Curve, point: Vec<u8> },
+    Ed25519([u8; 32]),
+}
+
+priv struct PublicKey {
+    id: str,
+    /// The only algorithm it is for, if it says so.
+    alg: str,
+    kind: KeyKind,
+}
+
+/// The keys as they were last fetched.
+priv struct KeyRing {
+    all: Vec<PublicKey> = [],
+    /// When they were fetched, and when that was last tried. 0 is never.
+    got_ns: u64 = 0,
+    tried_ns: u64 = 0,
+}
+
+/// The authorization server's keys cannot be had.
+priv struct NoKeys {}
+
+priv const MINUTE: u64 = 60_000_000_000
+/// How long keys are used before they are fetched again, so that withdrawn ones go away.
+priv const FRESH_NS: u64 = 600_000_000_000
+/// How long they are used if fetching them fails.
+priv const STALE_NS: u64 = 86_400_000_000_000
+/// A token can name any key, and must not make this server ask for keys again and again.
+priv const RETRY_NS: u64 = 30_000_000_000
+priv const MAX_KEYS: u64 = 64
+priv const MAX_DOCUMENT: u64 = 1_048_576
+
+/// The keys that may have signed a token with this header.
+priv fn keys_for(rules: TokenRules, ring: std.sync.Mutex<KeyRing>, turn: std.sync.Mutex<bool>, head: jwt.RawHeader) -> Vec<PublicKey>
+    needs { http.Client, std.sys.Clock }
+    fails { NoKeys }
+{
+    let have = pick(ring, head)
+    if !have.is_empty() && !is_old(ring) { return have }
+    // One thread fetches. The others wait, unless what they have will do.
+    if have.is_empty() { let _ = turn.with { mut _t => refresh(rules, ring) } } else { let _ = turn.try_with { mut _t => refresh(rules, ring) } }
+    let age = ring.with { mut r => if r.got_ns == 0 { std.u64.MAX } else { elapsed(r.got_ns) } }
+    if age > STALE_NS { fail NoKeys {} }
+    pick(ring, head)
+}
+
+/// How long ago `then` was. Another thread's clock may be a little ahead.
+priv fn elapsed(then: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now > then { now - then } else { 0 }
+}
+
+priv fn is_old(ring: std.sync.Mutex<KeyRing>) -> bool needs { std.sys.Clock } {
+    let got = ring.with { mut r => r.got_ns }
+    got == 0 || elapsed(got) > FRESH_NS
+}
+
+priv fn pick(ring: std.sync.Mutex<KeyRing>, head: jwt.RawHeader) -> Vec<PublicKey> {
+    ring.with { mut r =>
+        let out: Vec<PublicKey> = []
+        for k in r.all { if (head.kid is .None || head.kid == .Some(k.id.clone())) && k.is_for(head.alg) { out.push(k.clone()) } }
+        out
+    }
+}
+
+/// Fetches the keys, unless that was tried a moment ago.
+priv fn refresh(rules: TokenRules, ring: std.sync.Mutex<KeyRing>) needs { http.Client, std.sys.Clock } {
+    let last = ring.with { mut r => r.tried_ns }
+    if last != 0 && elapsed(last) < RETRY_NS { return }
+    let found = fetch_keys(rules)
+    let now = std.num.max(std.sys.Clock.now(), 1)
+    ring.with { mut r =>
+        r.tried_ns = now
+        if !found.is_empty() {
+            r.all = found.clone()
+            r.got_ns = now
+        }
+    }
+}
+
+priv fn fetch_keys(rules: TokenRules) -> Vec<PublicKey> needs { http.Client } {
+    let url = if rules.keys_url.is_empty() { find_keys_url(rules.issuer) } else { rules.keys_url.clone() }
+    if url.is_empty() { return [] }
+    if fetch_json(url) is .Some(v) { read_keys(v) } else { [] }
+}
+
+/// Where the authorization server says that its keys are. Its metadata must be about itself.
+priv fn find_keys_url(issuer: str) -> str needs { http.Client } {
+    let u = std.url.parse(issuer) catch { std.Malformed { .. } => return "" }
+    let path = if u.path.ends_with("/") { u.path[..u.path.len() - 1].clone() } else { u.path.clone() }
+    let base = u.origin()
+    let places: Vec<str> = ["$base/.well-known/oauth-authorization-server$path", "$base/.well-known/openid-configuration$path"]
+    if !path.is_empty() { places.push("$base$path/.well-known/openid-configuration") }
+    for place in places {
+        if fetch_json(place) is .Some(v) {
+            let keys = mcp.text_field(v, "jwks_uri") ?? ""
+            if mcp.text_field(v, "issuer") == .Some(issuer.clone()) && is_private_way(keys, u) { return keys }
+        }
+    }
+    ""
+}
+
+/// Whether nobody on the way can change what is at `url`: over `https`, or on this machine if the issuer is.
+priv fn is_private_way(url: str, issuer: std.url.Url) -> bool {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return false }
+    u.scheme == "https" || (u.scheme == "http" && issuer.scheme == "http" && is_local(host_name(u.host)) && is_local(host_name(issuer.host)))
+}
+
+priv fn fetch_json(url: str) -> Option<std.json.Value> needs { http.Client } {
+    let limits = http.ClientTimeout { headers_ms: 5_000, idle_ms: 5_000, total_ms: 10_000 }
+    let request = http.ClientRequest.get(url).with_timeout(limits)
+    request.max_response_bytes = MAX_DOCUMENT
+    let r = http.Client.execute(request) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
+    if r.status != 200 { return .None }
+    let v = std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+/// The keys in a JWKS that this SDK can use. Others are skipped, as the RFC says.
+priv fn read_keys(v: std.json.Value) -> Vec<PublicKey> {
+    let out: Vec<PublicKey> = []
+    let .Some(all) = v.get_view("keys") else { return out }
+    for i in 0..std.num.min(all.len(), MAX_KEYS) {
+        if all.at_view(i) is .Some(k) { if read_key(k) is .Some(key) { out.push(key.clone()) } }
+    }
+    out
+}
+
+priv fn read_key(k: std.json.Value) -> Option<PublicKey> {
+    if (mcp.text_field(k, "use") ?? "sig") != "sig" { return .None }
+    let kind: KeyKind = match mcp.text_field(k, "kty") ?? "" {
+        "RSA" => {
+            let n = number_in(k, "n")
+            let e = number_in(k, "e")
+            // Also refuses keys under 2,048 bits.
+            if !tls.rsa_key_ok(n, e) { return .None }
+            .Rsa { n, e }
+        }
+        "EC" => {
+            let (curve, size): (tls.Curve, u64) = match mcp.text_field(k, "crv") ?? "" {
+                "P-256" => (.P256, 32),
+                "P-384" => (.P384, 48),
+                _ => return .None,
+            }
+            let x = bytes_in(k, "x")
+            let y = bytes_in(k, "y")
+            if x.len() != size || y.len() != size { return .None }
+            let point: Vec<u8> = [4]
+            point.push_bytes(x)
+            point.push_bytes(y)
+            .Ec { curve, point }
+        }
+        "OKP" => {
+            let x = bytes_in(k, "x")
+            if mcp.text_field(k, "crv") != .Some("Ed25519") || x.len() != 32 { return .None }
+            let key: [u8; 32] = [0; 32]
+            for i in 0u64..32 { key[i] = x[i] }
+            .Ed25519(key)
+        }
+        _ => return .None,
+    }
+    .Some(PublicKey { id: mcp.text_field(k, "kid") ?? "", alg: mcp.text_field(k, "alg") ?? "", kind })
+}
+
+priv fn bytes_in(k: std.json.Value, name: str) -> Vec<u8> {
+    std.enc.base64_decode_vec(mcp.text_field(k, name) ?? "", std.enc.Base64.UrlNoPad) ?? []
+}
+
+/// A number without the zeros in front, which some servers send although they should not.
+priv fn number_in(k: std.json.Value, name: str) -> Vec<u8> {
+    let raw = bytes_in(k, name)
+    let at: u64 = 0
+    while at < raw.len() && raw[at] == 0 { at += 1 }
+    raw[at..].to_vec()
+}
+
+/// Whether the key makes signatures of this kind. A token must not choose how its key is used.
+priv fn PublicKey.is_for(k: PublicKey, alg: str) -> bool {
+    if !k.alg.is_empty() && k.alg != alg { return false }
+    match k.kind {
+        .Rsa { .. } => alg == "RS256" || alg == "PS256",
+        .Ec { curve, .. } => alg == (if curve is .P256 { "ES256" } else { "ES384" }),
+        .Ed25519(_) => alg == "EdDSA",
+    }
+}
+
+priv fn verifies(k: PublicKey, alg: str, signed: [u8], sig: [u8]) -> bool {
+    if !k.is_for(alg) { return false }
+    match k.kind {
+        .Rsa { n, e } => {
+            if sig.len != n.len() { return false }
+            let sum = std.crypto.sha256(signed)
+            let done = if alg == "PS256" { try tls.rsa_pss_verify(n, e, .Sha256, sum, sig) } else { try tls.rsa_pkcs1_verify(n, e, .Sha256, sum, sig) }
+            done.is_ok()
+        }
+        .Ec { curve, point } => {
+            let size: u64 = if curve is .P256 { 32 } else { 48 }
+            if sig.len != size * 2 { return false }
+            let der = der_signature(sig[..size], sig[size..])
+            if curve is .P256 { (try tls.ecdsa_verify(curve, point, std.crypto.sha256(signed), der)).is_ok() } else { (try tls.ecdsa_verify(curve, point, std.crypto.sha384(signed), der)).is_ok() }
+        }
+        .Ed25519(key) => sig.len == 64 && std.crypto.ed25519_verify_bytes(key, signed, sig) is .Valid,
+    }
+}
+
+/// The two numbers of an ECDSA signature as X.509 writes them, which is what `tls` reads.
+priv fn der_signature(r: [u8], s: [u8]) -> Vec<u8> {
+    let inside: Vec<u8> = []
+    put_der_number(mut inside, r)
+    put_der_number(mut inside, s)
+    // At most 2 * (48 + 3) bytes, so one byte says how many.
+    let out: Vec<u8> = [0x30, inside.len().to_u8()]
+    out.push_bytes(inside)
+    out
+}
+
+priv fn put_der_number(mut out: Vec<u8>, n: [u8]) {
+    let at: u64 = 0
+    while at + 1 < n.len && n[at] == 0 { at += 1 }
+    // Without a zero in front, it would be negative.
+    let pad: u64 = if n[at] >= 0x80 { 1 } else { 0 }
+    out.push(0x02)
+    out.push((n.len - at + pad).to_u8())
+    if pad == 1 { out.push(0) }
+    out.push_bytes(n[at..])
+}

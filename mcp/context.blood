@@ -5,8 +5,9 @@ namespace mcp
 pub struct Answer {
     pub status: u16,
     pub body: str,
-    /// See `RpcError.scopes`.
+    /// See `RpcError.scopes` and `RpcError.retry_after`.
     pub scopes: Vec<str> = [],
+    pub retry_after: Option<std.time.Duration> = .None,
 }
 
 /// One message on its way to the client.
@@ -31,6 +32,8 @@ pub linear struct Context {
     pub principal: str,
     /// What the caller's token allows, as the transport says.
     pub scopes: Vec<str>,
+    /// What the caller is tracing, if it is.
+    pub trace: Trace,
     priv inputs: std.json.Value,
     /// Set for a run that follows a `Wait`.
     priv woken: Option<Vec<Woken>>,
@@ -121,7 +124,9 @@ pub fn Context.log(cx: Context, level: LogLevel, data: str, logger: str = "") {
     cx.notify("notifications/message", w.finish())
 }
 
-priv fn Context.notify(cx: Context, method: str, params: str) {
+/// Sends a notification of an extension that the client declared. `params` is a raw JSON object. It must be about
+/// this request, and is lost in a task, which has nobody listening.
+pub fn Context.notify(cx: Context, method: str, params: str) {
     if cx.cancelled() { return }
     let _ = cx.out.send(.Notify(encode_notification(method, params)))
 }

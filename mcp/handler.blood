@@ -49,6 +49,15 @@ pub shareable service Handler {
     /// this is for those that do not.
     fn read_directory(_cx: Context, _uri: str) -> Option<Vec<Resource>> fails { RpcError } { .None }
 
+    /// Extensions of your own. Their methods go to `call_method`.
+    fn extensions() -> Vec<Extension> { [] }
+    /// Runs a method that belongs to one of your `extensions`. Start its name with a word of your own, such as
+    /// `acme/search`. A client that did not declare the extension cannot be expected to understand the answer: see
+    /// `Context.require_extension`.
+    fn call_method(_cx: Context, method: str, _params: std.json.Value) -> MethodReply fails { RpcError } {
+        fail RpcError { code: METHOD_NOT_FOUND, message: "Method not found: $method" }
+    }
+
     fn complete(_request: CompletionRequest) -> Completion fails { RpcError } { Completion {} }
 
     /// The event types `principal` may know about, in a stable order. Turn on

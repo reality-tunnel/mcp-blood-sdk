@@ -78,6 +78,7 @@ fn steps(c: mcp.client.Client, context: std.json.Value)
             "skill" => match (try c.get_skill(what)) { .Ok(s) => .Ok(s.name()), .Err(e) => .Err(e) },
             "load" => match (try load_and_read(c, what, if w.len() > 2 { w[2].clone() } else { "SKILL.md" })) { .Ok(n) => .Ok("$n"), .Err(e) => .Err(e) },
             "dir" => match (try c.read_directory(what)) { .Ok(all) => .Ok(std.text.join(names_of(all), " ")), .Err(e) => .Err(e) },
+            "echo" => match (try c.call("example/echo", object("{\"say\":\"$what\"}"))) { .Ok(v) => .Ok("${text(v, "said")} ${text(v, "parent")}"), .Err(e) => .Err(e) },
             "discover" => match (try c.discover()) { .Ok(d) => .Ok(d.info.name), .Err(e) => .Err(e) },
             "read" => match (try c.read(what)) { .Ok(r) => .Ok("${r.contents.len()}"), .Err(e) => .Err(e) },
             "call" => match (try c.call_tool(what, object("{}"))) { .Ok(r) => .Ok(first_text(r)), .Err(e) => .Err(e) },

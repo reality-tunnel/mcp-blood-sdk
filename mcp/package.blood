@@ -6,6 +6,9 @@ Package {
     deps: [
         Dep { name: "regex", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        // For access tokens, with the signatures of `tls`.
+        Dep { name: "jwt", source: .Blood }
+        Dep { name: "ratelimit", source: .Blood }
         // For the top of `SKILL.md` files.
         Dep { name: "yaml", source: .Blood }
         // Already underneath `http`. Used directly for the client's signatures.

@@ -1,0 +1,73 @@
+/// Extensions of your own: capabilities and methods that the protocol does not know.
+namespace mcp
+
+pub struct Extension {
+    /// `vendor.example/name`. The part before the slash should be a domain of yours, backwards. Names that begin
+    /// with `io.modelcontextprotocol` or `dev.mcp` are not for you.
+    pub name: str,
+    /// Raw JSON object that tells the other side the details.
+    pub settings: str = "{}",
+}
+
+/// How a method of an extension ended.
+pub enum MethodReply {
+    /// The result, as a raw JSON object. `resultType` is `complete` unless it says something else.
+    Done(str),
+    /// Lets go of the thread, and runs the handler again once the wait is over.
+    Wait(Wait),
+}
+
+/// What is wrong with the name, or nothing.
+pub fn Extension.problem(e: Extension) -> Option<str> {
+    let parts = e.name.split("/")
+    if parts.len() != 2 || parts[1].is_empty() { return .Some("an extension is called vendor/name") }
+    for label in parts[0].split(".") { if !is_label(label) { return .Some("${parts[0]} is not a proper prefix") } }
+    for reserved in parts[0].split(".")[..std.num.min(parts[0].split(".").len(), 2)] {
+        if reserved == "modelcontextprotocol" || reserved == "mcp" { return .Some("${parts[0]} is reserved for the protocol") }
+    }
+    if !(std.json.Value.parse(e.settings) ?? .Null).is_object() { return .Some("the settings of ${e.name} are not a JSON object") }
+    .None
+}
+
+/// Begins with a letter, ends with a letter or digit, and has only those and hyphens in it.
+priv fn is_label(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let digit = b >= '0' && b <= '9'
+        if !(letter || (digit && i > 0) || (b == '-' && i > 0 && i + 1 < text.len())) { return false }
+    }
+    !text.is_empty()
+}
+
+/// Writes the entries of `extensions`.
+pub fn put_extensions(mut o: std.json.Writer, all: Vec<Extension>) fails { std.json.Bad } {
+    for e in all {
+        o.field_raw(e.name, e.settings)?
+    }
+}
+
+/// What the client says about an extension, if it declared it.
+pub fn Context.extension(cx: Context, name: str) -> Option<std.json.Value> {
+    let .Some(all) = cx.client_capabilities.get_view("extensions") else { return .None }
+    if all.get_view(name) is .Some(v) { if v.is_object() { return .Some(v.to_owned()) } }
+    .None
+}
+
+/// Fails with the error that the protocol has for this, unless the client declared the extension.
+pub fn Context.require_extension(cx: Context, name: str) fails { RpcError } {
+    if !has_extension(cx, name) { fail missing("{\"extensions\":{${std.json.Value.Str(name.clone()).encode()}:{}}}") }
+}
+
+priv fn run_method(call: Call, cx: Context) -> Progress needs { Handler } fails { RpcError, std.json.Bad } {
+    match move Handler.call_method(cx, call.method, call.params)? {
+        .Wait(w) => .Wait(move w),
+        .Done(json) => {
+            let own = std.json.Value.parse(json)?
+            if !own.is_object() { fail RpcError.internal("The result of ${call.method} is not an object") }
+            .Result(result_with(text_field(own, "resultType") ?? "complete", raw_or(own, "_meta")) { mut o =>
+                put_others(mut o, own, ["resultType", "_meta"])?
+            }?)
+        }
+    }
+}

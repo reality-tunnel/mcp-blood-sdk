@@ -180,7 +180,10 @@ priv fn put_answer(mut x: Exchange, move a: mcp.Answer) needs { std.sys.Clock } 
         push_chunk(mut x.out, "event: message\ndata: ${a.body}\n\n", x.chunked)
         if x.chunked { http.encode_final_chunk(mut x.out) }
     } else {
-        let extra: str = if a.scopes.is_empty() { x.cors.clone() } else { "${scope_challenge(a.scopes, x.metadata)}${x.cors}" }
+        let extra = x.cors.clone()
+        if !a.scopes.is_empty() { extra.push(scope_challenge(a.scopes, x.metadata)) }
+        // Whole seconds, and never less than it really takes.
+        if a.retry_after is .Some(d) { extra.push("Retry-After: ${(mcp.span_ms(d) + 999) / 1_000}\r\n") }
         push_reply(mut x.out, Reply { status: a.status, body: a.body, extra }, x.keep)
     }
 }

@@ -1,0 +1,138 @@
+/// Checks the access tokens of an OAuth authorization server, so that a server need not do it by hand.
+///
+/// This is for tokens that are signed JWTs (RFC 9068), which most authorization servers issue. For opaque ones,
+/// write your own `Auth` layer that asks the authorization server.
+namespace mcp.http
+
+pub struct TokenRules {
+    /// This server's own URL as clients know it, such as `https://notes.example.com/mcp`. Tokens must have been issued
+    /// for it, because one that was meant for another service proves nothing here.
+    pub resource: str,
+    /// Names for this server that the authorization server puts into tokens in place of `resource`, if it does.
+    pub audiences: Vec<str> = [],
+    /// The authorization server, exactly as it names itself.
+    pub issuer: str,
+    /// What every caller needs. Tools can ask for more with `Context.require_scopes`.
+    pub scopes: Vec<str> = [],
+    /// Every scope that this server knows, for clients that want to ask for all of them at once.
+    pub scopes_supported: Vec<str> = [],
+    /// The address of the authorization server's keys. Empty looks it up in the server's own metadata.
+    pub keys_url: str = "",
+    /// How far the clocks of the two servers may be apart.
+    pub leeway: std.time.Duration = std.time.seconds(30),
+}
+
+/// Lets in whoever has a valid token for this server. `Context.principal` is the token's `sub`, and `Context.scopes` its
+/// `scope`. Tells clients where to sign in.
+///
+/// Provide `http.Client.Reactor(mcp.client.reach(issuer))` around it, for fetching the keys.
+pub layer Auth.Tokens(rules: TokenRules): Auth needs { http.Client, std.sys.Clock } {
+    let keys: std.sync.Mutex<KeyRing> = std.sync.Mutex.new(KeyRing {})
+    /// Whoever has it may fetch.
+    let turn: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    /// By the digest of the token. Only good ones get here, so nobody can fill it with names that make it slow.
+    let seen: std.sync.Mutex<Map<str, Admitted>> = std.sync.Mutex.new(Map.new<str, Admitted>())
+
+    fn check(authorization: Option<str>) -> Caller fails { Denied } {
+        let token = bearer_in(authorization ?? "")
+        if token.is_empty() { fail unsigned(rules, "") }
+        let id = mcp.skill_digest(token)
+        let now_s = std.time.wall_ns() / 1_000_000_000
+        let known = seen.with { mut m => m.get_cloned(id) }
+        let who: Admitted = if known is .Some(a) && now_s < a.until_s { a.clone() } else {
+            let fresh = admit_token(rules, keys, turn, token, now_s)?
+            seen.with { mut m =>
+                if m.len() >= MAX_SEEN { m.clear() }
+                let _ = m.insert(id.clone(), fresh.clone())
+            }
+            fresh
+        }
+        for s in rules.scopes {
+            if !who.caller.scopes.contains(s) { fail Denied { status: 403, challenge: challenge(rules, "insufficient_scope", rules.scopes) } }
+        }
+        who.caller
+    }
+
+    fn resource_metadata() -> str {
+        let w = std.json.Writer.new()
+        w.object { mut o =>
+            o.field_str("resource", rules.resource)
+            o.field_array("authorization_servers") { mut a => a.str(rules.issuer) }
+            o.field_array("bearer_methods_supported") { mut a => a.str("header") }
+            let all = if rules.scopes_supported.is_empty() { rules.scopes.clone() } else { rules.scopes_supported.clone() }
+            if !all.is_empty() { o.field_array("scopes_supported") { mut a => for s in all { a.str(s) } } }
+        }
+        w.finish()
+    }
+}
+
+/// A caller whose token was good, and until when that need not be checked again.
+priv struct Admitted { caller: Caller, until_s: i64 }
+
+priv const MAX_SEEN: u64 = 10_000
+/// Checking a signature is much slower than remembering it. A key that is withdrawn counts this much longer.
+priv const REMEMBERED_S: i64 = 300
+
+/// The token in `Bearer TOKEN`, or nothing.
+priv fn bearer_in(header: str) -> str {
+    if header.len() <= 7 || std.text.ascii_lower_str(header[..7].clone()) != "bearer " { return "" }
+    header[7..].trim().clone()
+}
+
+priv fn challenge(rules: TokenRules, error: str, scopes: Vec<str>) -> str {
+    let out: str = "Bearer resource_metadata=\"${well_known(rules.resource)}\""
+    if !error.is_empty() { out.push(", error=\"$error\"") }
+    let fine: Vec<str> = []
+    for s in scopes { if is_scope(s) { fine.push(s.clone()) } }
+    if !fine.is_empty() { out.push(", scope=\"${std.text.join(fine, " ")}\"") }
+    out
+}
+
+/// Turns a caller away without saying what was wrong with the token, which only helps those who make them up.
+priv fn unsigned(rules: TokenRules, error: str) -> Denied { Denied { status: 401, challenge: challenge(rules, error, rules.scopes) } }
+
+priv fn admit_token(rules: TokenRules, keys: std.sync.Mutex<KeyRing>, turn: std.sync.Mutex<bool>, token: str, now_s: i64) -> Admitted
+    needs { http.Client, std.sys.Clock }
+    fails { Denied }
+{
+    let head = jwt.peek_raw_header_with(token) catch { _ => fail unsigned(rules, "invalid_token") }
+    if !SIGNED_WITH.contains(head.alg) || !is_access_type(head.typ) { fail unsigned(rules, "invalid_token") }
+    let fits = keys_for(rules, keys, turn, head) catch { NoKeys { .. } => fail Denied { status: 503 } }
+    let policy = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.empty(), now: now_s, leeway: (mcp.span_ms(rules.leeway) / 1_000), require_sub: true, issuer: .Some(rules.issuer.clone()), require_iss: true, require_aud: true,
+    }
+    let good = jwt.verify_with(token, SIGNED_WITH, policy, 1_024) { h, signed, sig =>
+        let ok = false
+        for k in fits { ok = ok || verifies(k, h.alg, signed, sig) }
+        ok
+    } catch { _ => fail unsigned(rules, "invalid_token") }
+    let meant = if good.claims.aud is .Some(a) { a.contains(rules.resource) || rules.audiences.any({ n => a.contains(n) }) } else { false }
+    let name = good.claims.sub ?? ""
+    let payload = std.json.Value.parse(good.payload_json) ?? .Null
+    // `cnf` binds the token to a key that the caller must prove to have. Whoever sends it as a plain token did not.
+    if !meant || name.is_empty() || payload.get_view("cnf") is .Some(_) { fail unsigned(rules, "invalid_token") }
+    let ends = good.claims.exp ?? now_s
+    Admitted { caller: Caller { name, scopes: scopes_in(payload) }, until_s: std.num.min(ends, now_s + REMEMBERED_S) }
+}
+
+/// Whether the token may be an access token. ID tokens and others say what they are, or are for somebody else.
+priv fn is_access_type(typ: Option<str>) -> bool {
+    let t = std.text.ascii_lower_str(typ ?? "jwt")
+    t == "jwt" || t == "at+jwt" || t == "application/at+jwt"
+}
+
+/// `scope` is a text with spaces, says RFC 8693. Some servers write `scp`, or a list.
+priv fn scopes_in(claims: std.json.Value) -> Vec<str> {
+    for key in ["scope", "scp"] {
+        let .Some(v) = claims.get_view(key) else { continue }
+        if v.as_str() is .Some(text) {
+            let out: Vec<str> = []
+            for s in text.split(" ") { if !s.is_empty() { out.push(s.clone()) } }
+            return out
+        }
+        let out: Vec<str> = []
+        for i in 0..v.len() { if v.at_view(i) is .Some(m) { if m.as_str() is .Some(s) { out.push(s) } } }
+        return out
+    }
+    []
+}
