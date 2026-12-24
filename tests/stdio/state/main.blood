@@ -1,0 +1,13 @@
+namespace blackbox
+
+layer Hello(p0: str, p1: str, p2: str, p3: str, p4: str, p5: str, p6: str, p7: str, p8: str, p9: str, p10: str): mcp.Handler {
+    fn info() -> mcp.Implementation {
+        mcp.Implementation { name: "hello", version: "$p0 $p1 $p2 $p3 $p4 $p5 $p6 $p7 $p8 $p9 $p10" }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, mcp.Local, Hello("p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10") } {
+        mcp.stdio.serve(mcp.stdio.Config { max_requests: 1 })?
+    }
+}

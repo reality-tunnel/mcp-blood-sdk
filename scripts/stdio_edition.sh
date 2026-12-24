@@ -57,6 +57,18 @@ server() {
   blood build quiet.main -o ./quiet
   python3 "$root/tests/stdio/calls.py" ./quiet
   python3 "$root/scripts/permissions.py" . ./quiet --only Clock,Random,Scheduler,Stdio
+
+  # A handler with enough state once passed blood check and failed native
+  # lowering at the webhook fork, even with events and tasks turned off.
+  mkdir -p "$work/state"
+  cp "$root/tests/stdio/state/main.blood" "$work/state/"
+  sed -e 's/"quiet/"blackbox/g' -e "s|@SDK@|file://$repos/release|" "$root/tests/stdio/server/package.blood.in" > "$work/state/package.blood"
+  cd "$work/state"
+  blood pkg lock
+  blood check
+  blood build blackbox.main -o ./blackbox
+  ./blackbox < /dev/null
+  echo "ok   native handler with eleven strings"
 }
 
 # A program that calls `dep.go()`. usage: app NAME DEP EXTERNAL|MEMBER CAPS PROVIDED
