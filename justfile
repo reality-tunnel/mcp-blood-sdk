@@ -71,6 +71,7 @@ e2e-http: build
 
 e2e-stdio: build
     python3 scripts/e2e.py {{server}} stdio
+    python3 scripts/stdio_reuse.py {{server}} 1000
 
 e2e-client: build
     python3 scripts/client_e2e.py {{client}} {{server}}
@@ -121,6 +122,9 @@ hostile: build
 # What an untrusted caller can reach or cost
 security: build
     python3 tests/security/http_edges.py build/gate
+    python3 tests/security/fallback.py build/gate
+    python3 tests/security/ports.py build/gate
+    python3 tests/security/capacity.py build/gate
     python3 tests/security/cors.py build/gate
     python3 tests/security/scopes.py build/gate
     python3 tests/security/tokens.py build/gate
@@ -144,17 +148,22 @@ conformance: build
     scripts/conformance.sh {{server}}
 
 events: build events-suite
-    scripts/events.sh {{server}} build/events-suite/dist/index.js
+    scripts/events.sh {{server}} build/events-{{events_commit}}/dist/index.js
 
 # The Events scenarios are still a pull request, so they are built from one exact commit
 events-suite:
     #!/bin/sh
     set -eu
-    [ ! -f build/events-suite/dist/index.js ] || exit 0
-    rm -rf build/events-suite
-    git init -q build/events-suite
-    cd build/events-suite
-    git fetch -q --depth 1 https://github.com/modelcontextprotocol/conformance {{events_commit}}
-    git checkout -q FETCH_HEAD
+    dir=build/events-{{events_commit}}
+    if [ -f "$dir/.built" ] && [ -f "$dir/dist/index.js" ]; then exit 0; fi
+    repo=$(mktemp -d)
+    trap 'rm -rf "$repo"' EXIT
+    git init --bare -q "$repo"
+    git -C "$repo" fetch -q --depth 1 https://github.com/modelcontextprotocol/conformance {{events_commit}}
+    git -C "$repo" archive {{events_commit}} > "$repo/source.tar"
+    mkdir -p "$dir"
+    tar -xf "$repo/source.tar" -C "$dir"
+    cd "$dir"
     npm ci --ignore-scripts --no-audit --no-fund --silent
     npm run build --silent
+    touch .built

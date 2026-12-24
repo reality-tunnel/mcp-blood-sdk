@@ -15,6 +15,7 @@ pub struct Config {
 
 /// A request that has not been answered, or a subscription that is still open.
 priv linear struct Running {
+    key: u64,
     id: str,
     gone: std.sync.Shared<std.sync.Atomic<bool>>,
     held: Option<mcp.Held>,
@@ -29,6 +30,7 @@ priv fn Running.close(move r: Running) {
 
 /// A request waiting for a worker.
 priv linear struct Job {
+    key: u64,
     call: mcp.Call,
     gone: std.sync.Shared<std.sync.Atomic<bool>>,
 }
@@ -51,7 +53,7 @@ pub fn serve(move config: Config)
     let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new<Job>(1024)
     let table: std.sync.Mutex<Table> = std.sync.Mutex.new(Table { all: Vec.new_linear<Running>() })
-    let parking = mcp.Parking.new()
+    let parking = mcp.Parking.new(std.u64.MAX, true)
     let failed: Option<std.sys.IoError> = scope {
         let writer = fork { write_frames(out) }
         let helpers = fork { mcp.background(config.options, parking, over) }
@@ -102,13 +104,13 @@ priv fn work(jobs: std.sync.Channel<Job>, table: std.sync.Mutex<Table>, out: std
     needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, std.sys.Random, std.sys.Clock }
 {
     while (try jobs.recv()).ok() is .Some(job) {
-        let Job { call, gone } = move job
-        match move mcp.answer(call, options, parking, out.sink(), std.sync.Shared.share(gone)) {
-            .Held(k) => hold(table, call.id, k, gone, parking),
-            .Dropped => forget(table, call.id),
+        let Job { key, call, gone } = move job
+        match move mcp.answer(call, options, parking, out.sink(), std.sync.Shared.share(gone), .Some(key)) {
+            .Held(k) => hold(table, key, k, gone, parking),
+            .Dropped => forget_key(table, key),
             .Answered(a) => {
                 // In this order, because the client may use the id again as soon as it has the answer.
-                forget(table, call.id)
+                forget_key(table, key)
                 let _ = out.send(.Final(a))
             }
         }
@@ -116,42 +118,27 @@ priv fn work(jobs: std.sync.Channel<Job>, table: std.sync.Mutex<Table>, out: std
     }
 }
 
-/// Notes what the request `id` holds open, unless it has ended in the meantime.
-priv fn hold(table: std.sync.Mutex<Table>, id: str, k: mcp.Held, gone: std.sync.Shared<std.sync.Atomic<bool>>, parking: mcp.Parking) needs { mcp.Hub, mcp.Events } {
+/// A short wait may already have finished and another request may own its ID.
+/// Only touch the entry with this worker's key.
+priv fn hold(table: std.sync.Mutex<Table>, key: u64, k: mcp.Held, gone: std.sync.Shared<std.sync.Atomic<bool>>, parking: mcp.Parking) needs { mcp.Hub, mcp.Events } {
     let cancelled = table.with { mut t =>
+        if std.sync.Shared.with(gone, { g => g.load(.Acquire) }) { return true }
         for i in 0..t.all.len_linear() {
-            if t.all[i].id == id { t.all[i].held = .Some(k) }
+            if t.all[i].key == key { t.all[i].held = .Some(k) }
         }
-        std.sync.Shared.with(gone, { g => g.load(.Acquire) })
+        false
     }
-    if cancelled { k.release(parking) }
-    // It may have been answered before it got here.
-    let over = if k is .Waiting(n) { !parking.holds(n) } else { false }
-    if cancelled || over { let _ = forget(table, id) }
-}
-
-/// Drops the request `id` from the table, and returns what it holds open.
-priv fn forget(table: std.sync.Mutex<Table>, id: str) -> Option<mcp.Held> {
-    table.with { mut t =>
-        let key: Option<mcp.Held> = .None
-        let at = t.all.len_linear()
-        for i in 0..t.all.len_linear() {
-            if t.all[i].id == id { at = i }
-        }
-        if move t.all.try_remove(at) is .Some(r) {
-            key = r.held
-            Running.close(move r)
-        }
-        key
+    if cancelled {
+        k.release(parking)
+        forget_key(table, key)
     }
 }
 
-/// Drops the request whose wait had `key`, now that it has been answered.
-priv fn forget_waiting(table: std.sync.Mutex<Table>, key: u64) {
+/// Drops the request even if the worker has yet to record what it holds.
+priv fn forget_key(table: std.sync.Mutex<Table>, key: u64) {
     table.with { mut t =>
         for i in 0..t.all.len_linear() {
-            let mine = if t.all[i].held is .Some(.Waiting(k)) { k == key } else { false }
-            if mine {
+            if t.all[i].key == key {
                 if move t.all.try_remove(i) is .Some(r) { Running.close(move r) }
                 return
             }
@@ -162,25 +149,20 @@ priv fn forget_waiting(table: std.sync.Mutex<Table>, key: u64) {
 priv fn cancel(table: std.sync.Mutex<Table>, params: std.json.Value, parking: mcp.Parking) needs { mcp.Hub, mcp.Events } {
     let .Some(raw) = params.get_view("requestId") else { return }
     let .Some(id) = mcp.token_json(raw) else { return }
-    table.with { mut t =>
+    let held = table.with { mut t =>
         for i in 0..t.all.len_linear() {
-            if t.all[i].id == id { std.sync.Shared.with(t.all[i].gone, { g => g.store(true, .Release) }) }
+            if t.all[i].id != id { continue }
+            std.sync.Shared.with(t.all[i].gone, { g => g.store(true, .Release) })
+            // If the worker has not handed off the call, it sees the flag in hold.
+            if t.all[i].held is .Some(h) {
+                if move t.all.try_remove(i) is .Some(r) { Running.close(move r) }
+                return Option<mcp.Held>.Some(h)
+            }
+            break
         }
+        Option<mcp.Held>.None
     }
-    if held_by(table, id) is .Some(key) {
-        forget(table, id)
-        key.release(parking)
-    }
-}
-
-priv fn held_by(table: std.sync.Mutex<Table>, id: str) -> Option<mcp.Held> {
-    table.with { mut t =>
-        let key: Option<mcp.Held> = .None
-        for i in 0..t.all.len_linear() {
-            if t.all[i].id == id { key = t.all[i].held }
-        }
-        key
-    }
+    if held is .Some(h) { h.release(parking) }
 }
 
 priv fn read_messages(config: Config, out: std.sync.Channel<mcp.Frame>, jobs: std.sync.Channel<Job>, table: std.sync.Mutex<Table>, parking: mcp.Parking) -> Option<std.sys.IoError>
@@ -222,14 +204,15 @@ priv fn take_message(line: [u8], out: std.sync.Channel<mcp.Frame>, jobs: std.syn
         .Err(bad) => refuse(out, bad.id, bad.error),
         .Ok(.Notification { method, params }) => if method == "notifications/cancelled" { cancel(table, params, parking) },
         .Ok(.Request { id, method, params }) => {
-            while parking.settled() is .Some(key) { forget_waiting(table, key) }
+            while parking.settled() is .Some(key) { forget_key(table, key) }
+            let key = parking.fresh_key()
             let gone = std.sync.Shared.new_atomic<bool>(false)
             let added = table.with { mut t =>
                 let taken = false
                 for i in 0..t.all.len_linear() {
                     if t.all[i].id == id { taken = true }
                 }
-                if !taken { t.all.push_linear(Running { id: id.clone(), gone: std.sync.Shared.share(gone), held: .None }) }
+                if !taken { t.all.push_linear(Running { key, id: id.clone(), gone: std.sync.Shared.share(gone), held: .None }) }
                 !taken
             }
             if !added {
@@ -239,12 +222,12 @@ priv fn take_message(line: [u8], out: std.sync.Channel<mcp.Frame>, jobs: std.syn
             }
             // Keep the parser's buffers on this thread. Passing them to workers
             // grew resident memory under sustained stdio load on Blood 0.0.21.
-            match move jobs.try_send(Job { call: mcp.Call { id: id.clone(), method, params: params.clone() }, gone: move gone }) {
+            match move jobs.try_send(Job { key, call: mcp.Call { id: id.clone(), method, params: params.clone() }, gone: move gone }) {
                 .Ok(_) => (),
                 .Err(.Closed { item }) => Job.close(move item),
                 .Err(.Full { item }) => {
                     Job.close(move item)
-                    forget(table, id)
+                    forget_key(table, key)
                     refuse(out, .Some(id), mcp.RpcError.internal("Too many requests are waiting"))
                 }
             }

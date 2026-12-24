@@ -42,16 +42,44 @@ pub fn SkillBook.add(mut b: SkillBook, path: str, files: Vec<SkillPage>) fails {
 }
 
 /// The path as part of a URI.
-priv fn encoded_path(path: str) -> str fails { BadSkill } {
+priv fn encoded_path(path: str, relative: bool = false) -> str fails { BadSkill } {
     let out: str = ""
     for part in path.split("/") {
+        if relative && part == "." { continue }
         if part.is_empty() || part == "." || part == ".." || part.contains("\\") { fail no_skill("$path is not a path inside a skill") }
         if !out.is_empty() { out.push("/") }
         std.url.encode_component(mut out, part)
     }
+    if out.is_empty() { fail no_skill("$path is not a path inside a skill") }
     out
 }
 
+/// Constructs the URI of a file relative to this skill. A leading `./` is fine.
+/// Does not check whether the file exists, since some skills have no file list.
+pub fn Skill.file_uri(s: Skill, path: str) -> str fails { BadSkill } {
+    let root = s.root()
+    if root.is_empty() { fail no_skill("its URI does not end in /SKILL.md") }
+    "$root/${encoded_path(path, true)?}"
+}
+
+/// The most deeply nested skill listing this exact URI, and the file's relative path.
+pub fn SkillBook.locate(b: SkillBook, uri: str) -> Option<(Skill, str)> {
+    let found: Option<u64> = .None
+    let start: u64 = 0
+    for i in 0..b.entries.len() {
+        let root = b.entries[i].root()
+        if root.len() < start || !uri.starts_with("$root/") { continue }
+        let .Some(files) = b.entries[i].files else { continue }
+        if files.any({ f => f.uri == uri }) {
+            start = root.len() + 1
+            found = .Some(i)
+        }
+    }
+    let .Some(i) = found else { return .None }
+    let path: str = ""
+    std.url.decode_component(uri[start..], mut path) catch { std.Malformed { .. } => return .None }
+    .Some((b.entries[i].clone(), path))
+}
 /// For `Handler.skills`.
 pub fn SkillBook.skills(b: SkillBook) -> Vec<Skill> { b.entries.clone() }
 

@@ -80,7 +80,7 @@ pub fn main() -> u8 {
         let port = (std.num.parse_u64(std.sys.Env.var("PORT") ?? "3000") ?? 3000).to_u16()
         std.sys.Stdio.eprintln("Serving dice at http://127.0.0.1:$port/mcp")
         let origins: Vec<str> = if std.sys.Env.var("ORIGIN") is .Some(o) { [o] } else { [] }
-        mcp.http.serve(mcp.http.Config { port, allowed_origins: origins }) catch {
+        mcp.http.serve_on_host(mcp.http.Config { port, allowed_origins: origins }) catch {
             std.sys.IoError { kind, .. } => {
                 std.sys.Stdio.eprintln("dice: ${kind.message()}")
                 return 1

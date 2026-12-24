@@ -1,0 +1,109 @@
+/// File handles for the listener, workers, callers and outgoing requests.
+namespace mcp.http
+
+/// Fill in the process file limit on Linux when procfs is available. Call at the program
+/// root so that serving does not require access to the filesystem.
+pub fn Config.for_host(move config: Config) -> Config needs { std.sys.Fs } {
+    if config.file_limit == 0 && std.os.target() is .Linux {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("/proc/self/limits", 65_536) catch {
+            std.sys.IoError { .. } => return move config,
+        }
+        config.file_limit = open_files(std.text.from_utf8_lossy(bytes.view_of()))
+    }
+    move config
+}
+
+priv fn open_files(limits: str) -> u64 {
+    for line in limits.split("\n") {
+        let label = "Max open files"
+        if !line.starts_with(label) { continue }
+        for word in line[label.len()..].clone().split(" ") {
+            if !word.is_empty() { return std.num.parse_u64(word) ?? 0 }
+        }
+    }
+    0
+}
+
+/// Keep room for stdio, the listener, pollers and wakers, signals, the runtime and
+/// the spare socket. Allow one poller per worker, then split the rest between
+/// clients and fetches. Spare client capacity can go to fetches.
+priv fn fit(mut config: Config, workers: u64) -> u64 needs { Diagnostics } {
+    let n = config.file_limit
+    if n == 0 { return std.u64.MAX }
+    let available = n.saturating_sub(32)
+    let staff = std.num.min(workers, std.num.max(1, available / 4))
+    let sockets = available.saturating_sub(staff)
+    let clients = std.num.min(config.max_connections, std.num.max(1, sockets / 2))
+    let fetches = sockets.saturating_sub(clients)
+    if clients < config.max_connections || staff < workers {
+        Diagnostics.warn("mcp.http: open files limit $n, max_connections $clients (requested ${config.max_connections}), $staff workers and $fetches fetch sockets")
+    }
+    config.max_requests = staff
+    config.max_connections = clients
+    fetches
+}
+
+/// One unused socket buys one last accept when the process has no descriptors left.
+priv linear struct Reserve {
+    spare: Option<std.os.Fd>,
+    warned: bool = false,
+    highest: i32 = -1,
+}
+
+priv fn spare_socket() -> Option<std.os.Fd> needs { std.sys.Net } {
+    match move (try std.sys.Net.socket(.V4, .Datagram)) {
+        .Ok(fd) => .Some(move fd),
+        .Err(_) => .None,
+    }
+}
+
+priv fn replace_spare(mut reserve: Reserve, move next: Option<std.os.Fd>) needs { std.sys.Net } {
+    if move std.mem.replace(mut reserve.spare, move next) is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn close_reserve(move reserve: Reserve) needs { std.sys.Net } {
+    let Reserve { spare, .. } = move reserve
+    if move spare is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn busy(move fd: std.os.Fd) needs { std.sys.Net } {
+    // Closing over unread input can reset the connection before the client sees the status.
+    // Never wait for a request or a slow reader on the accept thread.
+    let discard = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut discard, FIRST_READ) ?? 0
+    std.sys.Net.send(fd, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n") ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn warn_once(mut reserve: Reserve, limit: u64) needs { Diagnostics } {
+    if !reserve.warned {
+        Diagnostics.warn("mcp.http: out of open files, refusing connections with 503. Lower max_connections ($limit) or raise the process file limit.")
+        reserve.warned = true
+    }
+}
+
+/// On Darwin accept can discard a pending connection before reporting EMFILE. Check
+/// for room to accept one more whenever we reach a new highest descriptor number.
+priv fn last_socket(mut reserve: Reserve, fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    if !(std.os.target() is .MacOs) { return false }
+    let n = fd.borrow().raw_fd()
+    if n <= reserve.highest { return false }
+    match move (try std.sys.Net.socket(.V4, .Datagram)) {
+        .Ok(extra) => {
+            std.sys.Net.close_quiet(move extra)
+            reserve.highest = n
+            false
+        }
+        .Err(e) => {
+            if e.kind is .Other { code } { return code == std.os.EMFILE || code == std.os.ENFILE }
+            false
+        }
+    }
+}
+
+priv fn out_of_files(mut reserve: Reserve, listener: std.os.Fd, limit: u64) needs { std.sys.Net, Diagnostics } {
+    warn_once(mut reserve, limit)
+    replace_spare(mut reserve, .None)
+    if move (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) { busy(move fd) }
+    replace_spare(mut reserve, spare_socket())
+}

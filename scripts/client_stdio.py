@@ -285,6 +285,10 @@ def test_life():
 def test_tools():
     r = subprocess.run([TOOLS, "greet", '{"name":"Ada"}', "--", SERVER, "--stdio"], capture_output=True, text=True, timeout=30)
     check("tools calls a tool of a local server", r.stdout == "Hello, Ada!\n" and r.returncode == 0, (r.stdout, r.stderr))
+    r = subprocess.run([TOOLS, "test_error_handling", "{}", "--", SERVER, "--stdio"], capture_output=True, text=True, timeout=30)
+    check("tools preserves a tool error and exits 3", r.stdout == "This tool intentionally returns an error for testing\n" and r.returncode == 3, (r.returncode, r.stdout, r.stderr))
+    r = subprocess.run([TOOLS, "not_a_tool", "{}", "--", SERVER, "--stdio"], capture_output=True, text=True, timeout=30)
+    check("tools exits 1 on an RPC error", not r.stdout and "-32602" in r.stderr and r.returncode == 1, (r.returncode, r.stdout, r.stderr))
     r = subprocess.run([TOOLS, "--", SERVER, "--stdio"], capture_output=True, text=True, timeout=30)
     check("tools lists them", "greet: " in r.stdout and r.returncode == 0, (r.stdout, r.stderr))
 

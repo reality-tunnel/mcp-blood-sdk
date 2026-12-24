@@ -1,0 +1,28 @@
+/// Writes the client's typed results as JSON objects, without a JSON-RPC envelope.
+namespace mcp.client
+
+/// Writes one tools/call result, including structuredContent, isError and _meta when present.
+pub fn write_tool_result(mut w: std.json.Writer, r: mcp.ToolResult) fails { std.json.Bad } {
+    write_complete(mut w, r.meta) { mut o => mcp.put_tool_result(mut o, r)? }?
+}
+
+/// Writes one prompts/get result, including its messages and _meta.
+pub fn write_prompt_result(mut w: std.json.Writer, r: mcp.PromptResult) fails { std.json.Bad } {
+    write_complete(mut w, r.meta) { mut o => mcp.put_prompt_result(mut o, r)? }?
+}
+
+/// Writes one resources/read result, including all its contents and _meta.
+pub fn write_read_result(mut w: std.json.Writer, r: mcp.ReadResult) fails { std.json.Bad } {
+    write_complete(mut w, r.meta) { mut o => mcp.put_read_result(mut o, r)? }?
+}
+
+/// Preserve the server's metadata without adding any of our own.
+@inline priv fn write_complete(mut w: std.json.Writer, meta: str, fields: (mut std.json.Writer) -> () fails E)
+    fails { E, std.json.Bad }
+{
+    w.begin_object()
+    w.field_str("resultType", "complete")
+    fields(mut w)?
+    if !meta.is_empty() { w.field_raw("_meta", meta)? }
+    w.end_object()
+}

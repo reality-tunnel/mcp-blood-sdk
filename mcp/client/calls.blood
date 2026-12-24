@@ -36,8 +36,7 @@ pub fn Client.list_tools(c: Client, limits: Limits = Limits {}) -> Vec<mcp.Tool>
     let promises: Vec<(str, str)> = []
     for v in c.list("tools/list", "tools", limits)? {
         let .Some(t) = mcp.read_tool(v) else {
-            App.warn("ignored a tool without a name or an input schema")
-            continue
+            fail .Protocol("tools/list returned a tool without a name or input schema")
         }
         if c.local {
             if !t.output_schema.is_empty() { promises.push((t.name.clone(), t.output_schema.clone())) }
@@ -69,9 +68,14 @@ pub fn Client.call_tool(c: Client, name: str, args: std.json.Value, limits: Limi
     fails { Failure }
 {
     let r = call_raw(c, name, args, limits)?
-    let got = if is_task(r) { finish_task(c, r)? } else { mcp.read_tool_result(r) }
+    let got = if is_task(r) { finish_task(c, r)? } else { tool_result(r)? }
     check_promise(c, name, got)?
     got
+}
+
+priv fn tool_result(r: std.json.Value) -> mcp.ToolResult fails { Failure } {
+    let .Some(done) = mcp.ToolResult.decode(r) else { fail .Protocol("tools/call returned invalid content or isError") }
+    done
 }
 
 /// Fails if a tool's result is not what `list_tools` said it would be.
@@ -139,7 +143,8 @@ pub fn Client.list_resources(c: Client, limits: Limits = Limits {}) -> Vec<mcp.R
 {
     let out: Vec<mcp.Resource> = []
     for v in c.list("resources/list", "resources", limits)? {
-        if mcp.read_resource(v) is .Some(r) { out.push(r) }
+        let .Some(r) = mcp.read_resource(v) else { fail .Protocol("resources/list returned an invalid resource") }
+        out.push(r)
     }
     out
 }
@@ -150,7 +155,8 @@ pub fn Client.list_templates(c: Client, limits: Limits = Limits {}) -> Vec<mcp.R
 {
     let out: Vec<mcp.ResourceTemplate> = []
     for v in c.list("resources/templates/list", "resourceTemplates", limits)? {
-        if mcp.read_template(v) is .Some(t) { out.push(t) }
+        let .Some(t) = mcp.read_template(v) else { fail .Protocol("resources/templates/list returned an invalid template") }
+        out.push(t)
     }
     out
 }
@@ -161,7 +167,9 @@ pub fn Client.read(c: Client, uri: str, limits: Limits = Limits {}) -> mcp.ReadR
 {
     let w = std.json.Writer.new()
     w.object { mut o => o.field_str("uri", uri) }
-    mcp.read_read_result(c.ask("resources/read", w.finish(), [], limits)?)
+    let r = c.ask("resources/read", w.finish(), [], limits)?
+    let .Some(done) = mcp.ReadResult.decode(r) else { fail .Protocol("resources/read returned invalid contents") }
+    done
 }
 
 pub fn Client.list_prompts(c: Client, limits: Limits = Limits {}) -> Vec<mcp.Prompt>
@@ -170,7 +178,8 @@ pub fn Client.list_prompts(c: Client, limits: Limits = Limits {}) -> Vec<mcp.Pro
 {
     let out: Vec<mcp.Prompt> = []
     for v in c.list("prompts/list", "prompts", limits)? {
-        if mcp.read_prompt(v) is .Some(p) { out.push(p) }
+        let .Some(p) = mcp.read_prompt(v) else { fail .Protocol("prompts/list returned an invalid prompt") }
+        out.push(p)
     }
     out
 }
@@ -184,7 +193,9 @@ pub fn Client.get_prompt(c: Client, name: str, args: Vec<(str, str)> = [], limit
         o.field_str("name", name)
         o.field_object("arguments") { mut a => for p in args { a.field_str(p.0, p.1) } }
     }
-    mcp.read_prompt_result(c.ask("prompts/get", w.finish(), [], limits)?)
+    let r = c.ask("prompts/get", w.finish(), [], limits)?
+    let .Some(done) = mcp.PromptResult.decode(r) else { fail .Protocol("prompts/get returned invalid messages") }
+    done
 }
 
 /// Suggestions for a prompt argument or a template variable.
@@ -216,14 +227,21 @@ pub fn Client.complete(c: Client, target: mcp.CompletionRef, argument: str, valu
     }
     let r = c.request("completion/complete", w.finish(), limits)?
     let out = mcp.Completion {}
-    if r.get_view("completion") is .Some(m) {
-        if m.get_view("values") is .Some(all) {
-            for i in 0..all.len() {
-                if all.at_view(i) is .Some(v) { if v.as_str() is .Some(s) { out.values.push(s) } }
-            }
-        }
-        if m.get_view("total") is .Some(t) { out.total = t.as_u64() }
-        if m.get_view("hasMore") is .Some(b) { out.has_more = b.as_bool() ?? false }
+    let .Some(m) = r.get_view("completion") else { fail .Protocol("no completion") }
+    let .Some(all) = m.get_view("values") else { fail .Protocol("no completion values") }
+    if !all.is_array() { fail .Protocol("completion values must be an array") }
+    for i in 0..all.len() {
+        let .Some(v) = all.at_view(i) else { fail .Protocol("missing completion value") }
+        let .Some(s) = v.as_str() else { fail .Protocol("invalid completion value") }
+        out.values.push(s)
+    }
+    if m.get_view("total") is .Some(t) {
+        out.total = t.as_u64()
+        if out.total is .None { fail .Protocol("invalid completion total") }
+    }
+    if m.get_view("hasMore") is .Some(b) {
+        let .Some(more) = b.as_bool() else { fail .Protocol("invalid completion hasMore") }
+        out.has_more = more
     }
     out
 }
@@ -261,17 +279,21 @@ priv fn Client.list(c: Client, method: str, member: str, limits: Limits, asked: 
     let size: u64 = 0
     for _page in 0..MAX_PAGES {
         let r = send(c, method, params, [], limits)?
+        require_complete(r, method)?
         fresh = std.num.min(fresh, fresh_ms(r))
         size += r.encode().len()
         if size > c.config.max_message.saturating_mul(MAX_LIST) { fail .Protocol("$method is too long a list") }
         let .Some(all) = r.get_view(member) else { fail .Protocol("the answer to $method has no $member") }
+        if !all.is_array() { fail .Protocol("$method must return an array of $member") }
         for i in 0..all.len() {
-            if all.at_view(i) is .Some(v) { out.push(v.to_owned()) }
+            let .Some(v) = all.at_view(i) else { fail .Protocol("missing entry in $method") }
+            out.push(v.to_owned())
         }
-        let .Some(next) = mcp.text_field(r, "nextCursor") else {
+        let .Some(cursor) = r.get_view("nextCursor") else {
             keep(c, method, asked, out, fresh, age)
             return out
         }
+        let .Some(next) = cursor.as_str() else { fail .Protocol("invalid nextCursor for $method") }
         if next == last { fail .Protocol("$method repeats a page forever") }
         let w = std.json.Writer.new()
         w.object { mut o => o.field_str("cursor", next) }
@@ -287,6 +309,17 @@ priv const MAX_PAGES: u64 = 1_000
 priv const MAX_LIST: u64 = 4
 /// How often a server may ask for more input before it gets an error.
 priv const MAX_ROUNDS: u64 = 16
+
+/// Older servers may omit the discriminator. A present one must be a string.
+priv fn result_type(r: std.json.Value) -> str fails { Failure } {
+    let .Some(kind) = r.get_view("resultType") else { return "complete" }
+    let .Some(s) = kind.as_str() else { fail .Protocol("invalid resultType") }
+    s
+}
+
+priv fn require_complete(r: std.json.Value, method: str) fails { Failure } {
+    if result_type(r)? != "complete" { fail .Protocol("unexpected result type for $method") }
+}
 
 /// A request that may come back with questions. Answers them and asks again.
 priv fn Client.ask(c: Client, method: str, params: str, headers: Vec<(str, str)>, limits: Limits) -> std.json.Value
@@ -304,8 +337,7 @@ priv fn Client.ask(c: Client, method: str, params: str, headers: Vec<(str, str)>
     let extra: str = ""
     for _round in 0..MAX_ROUNDS {
         let r = send(c, method, "${params[..params.len() - 1]}$extra}", headers, limits)?
-        // A result that does not say what it is, is complete.
-        let kind = mcp.text_field(r, "resultType") ?? "complete"
+        let kind = result_type(r)?
         if kind == "complete" {
             // What depends on somebody's answers is good for this once.
             if method == "resources/read" && extra.is_empty() { keep(c, method, params, [r.clone()], fresh_ms(r), age) }
@@ -358,6 +390,7 @@ priv fn Client.request(c: Client, method: str, params: str, limits: Limits) -> s
         .Err(n) => n,
     }
     let r = send(c, method, params, [], limits)?
+    require_complete(r, method)?
     keep(c, method, params, [r.clone()], fresh_ms(r), age)
     r
 }

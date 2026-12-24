@@ -71,7 +71,7 @@ pub fn Client.start_tool(c: Client, name: str, args: std.json.Value, limits: Lim
     check_tasks_on(c)?
     let r = call_raw(c, name, args, limits)?
     if !is_task(r) {
-        let done = mcp.read_tool_result(r)
+        let done = tool_result(r)?
         check_promise(c, name, done)?
         return .Done(done)
     }
@@ -155,7 +155,7 @@ priv fn about_task(c: Client, method: str, id: str, more: str) -> std.json.Value
     if id.is_empty() || id.len() > MAX_ID { fail .Invalid("not a task id") }
     match (try send(c, method, "{\"taskId\":${std.json.Value.Str(id.clone()).encode()}$more}", [])) {
         .Ok(r) => {
-            if (mcp.text_field(r, "resultType") ?? "complete") != "complete" { fail .Protocol("unexpected result type for $method") }
+            require_complete(r, method)?
             r
         }
         .Err(.Rpc(e)) => if e.code == mcp.INVALID_PARAMS { fail .NoResult { task: id.clone(), why: .Vanished } } else { fail .Rpc(e.clone()) },
@@ -174,8 +174,8 @@ priv fn read_task(v: std.json.Value) -> Option<Task> {
         "cancelled" => .Cancelled,
         "completed" => {
             let .Some(r) = v.get_view("result") else { return .None }
-            if !r.is_object() { return .None }
-            .Completed(mcp.read_tool_result(r))
+            let .Some(done) = mcp.ToolResult.decode(r) else { return .None }
+            .Completed(done)
         }
         "failed" => {
             let .Some(e) = v.get_view("error") else { return .None }

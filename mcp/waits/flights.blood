@@ -57,13 +57,18 @@ priv struct Ended { key: u64, errand: u64, how: Woken }
 
 priv struct Fetches {
     core: http.ClientReactorCore,
+    max_active: u64,
     /// By the slot `core` gave them.
     flights: Vec<Option<Flight>>,
 }
 
 /// Nothing if the system has no poller left.
 priv fn open_fetches(p: Parking) -> Option<Fetches> needs { Waits, Wires } {
-    let core = http.ClientReactorCore.open(Waits.fetch_config()) catch { std.sys.IoError { .. } => return .None }
+    let config = Waits.fetch_config()
+    // Idle sockets and active responses share the budget set by the listener.
+    config.max_idle_total = std.num.min(config.max_idle_total, p.fetch_sockets / 4)
+    if config.max_idle_per_host == 0 { config.max_idle_total = 0 }
+    let core = http.ClientReactorCore.open(config) catch { std.sys.IoError { .. } => return .None }
     match move (try core.waker(std.sys.WAKE_TOKEN)) {
         .Ok(w) => {
             Waits.watch(p.names.sink(), w.share())
@@ -72,11 +77,11 @@ priv fn open_fetches(p: Parking) -> Option<Fetches> needs { Waits, Wires } {
         // Everything still works, up to `TICK_NS` late.
         .Err(_) => (),
     }
-    .Some(Fetches { core: move core, flights: Vec.new_linear<Option<Flight>>() })
+    .Some(Fetches { max_active: p.fetch_sockets - config.max_idle_total, core: move core, flights: Vec.new_linear<Option<Flight>>() })
 }
 
 priv fn close_fetches(move f: Fetches) needs { Wires, std.sys.Clock, std.sys.Random } {
-    let Fetches { core, flights } = move f
+    let Fetches { core, flights, .. } = move f
     for one in move flights {
         if move one is .Some(it) { stop_flight(mut core, move it) }
     }
@@ -88,14 +93,18 @@ priv fn await_fetches(mut f: Fetches, pause_ns: u64) needs { Wires, std.sys.Cloc
     let _ = try f.core.poll_once(.Some(if f.core.has_events() { 0 } else { pause_ns }))
 }
 
-/// Sends a request, and returns where to find it. Nothing if it cannot be sent.
-priv fn begin_fetch(mut f: Fetches, move trip: Trip, key: u64, errand: u64, now: u64) -> Option<u64> needs { Wires, std.sys.Clock, std.sys.Random } {
+/// Sends a request, and returns where to find it. Reports the reason for an immediate refusal.
+priv fn begin_fetch(mut f: Fetches, move trip: Trip, key: u64, errand: u64, now: u64) -> Result<u64, str> needs { Wires, std.sys.Clock, std.sys.Random } {
     let Trip { open, limit } = move trip
+    if f.core.active_count() >= f.max_active {
+        http.PreparedOpen.zeroize(move open)
+        return .Err("No file handles left for another fetch")
+    }
     let ticket = f.core.submit_open(move open, now)
-    if ticket.gen == 0 { return .None }
+    if ticket.gen == 0 { return .Err("The request could not be started") }
     let slot = ticket.slot.to_u64()
     put_flight(mut f, Flight { ticket, key, errand, limit, status: 0, headers: http.ClientHeaders.new(), data: std.bytes.Bytes.new(), body: .None })
-    .Some(slot)
+    .Ok(slot)
 }
 
 /// Gives up the request in `slot`, if it still belongs to the call `key`.

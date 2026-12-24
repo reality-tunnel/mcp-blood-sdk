@@ -463,7 +463,7 @@ pub fn main() -> u8 {
 fn serve_beside_events(first: str) -> u8
     needs {
         mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, mcp.http.Auth, Fixture,
-        std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+        std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
     }
 {
     let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
@@ -481,7 +481,7 @@ fn serve_beside_events(first: str) -> u8
 fn serve_as(first: str) -> u8
     needs {
         mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, mcp.http.Auth,
-        std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+        std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
     }
 {
     let options = mcp.Options { event_poll: std.time.seconds(1), webhook_workers: 16, drain: std.time.seconds(2), task_ttl: mcp.span_from_ms(std.num.parse_u64(std.os.env("MCP_TASK_TTL_MS") ?? "") ?? 3_600_000) }
@@ -491,7 +491,7 @@ fn serve_as(first: str) -> u8
         } else {
             let port = std.num.parse_u64(first)?.to_u16()
             std.sys.Stdio.eprintln("listening on http://127.0.0.1:$port/mcp")
-            mcp.http.serve(mcp.http.Config { port, options })?
+            mcp.http.serve_on_host(mcp.http.Config { port, options })?
         }
         0
     } catch {

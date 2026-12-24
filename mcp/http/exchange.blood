@@ -18,13 +18,17 @@ priv fn after(keep: bool) -> After { if keep { .Next } else { .Close } }
 
 /// Answers `req`.
 priv fn respond(shop: Shop, mut c: Conn, req: Request, config: Config) -> After
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError }
 {
     let keep = req.head.keep_alive
     let cors = cors_lines(req, config)
-    let who = verdict_on(req, config) catch {
+    let route = verdict_on(req, config) catch {
         r => return after(send_reply(c.fd, Reply { status: r.status, body: r.body.clone(), extra: "${r.extra}$cors" }, keep, config)?),
+    }
+    let who = match route {
+        .Mcp(caller) => caller,
+        .Other(caller) => return fallback(c.fd, req, caller, cors, config)?,
     }
     match (try mcp.parse_message(req.body)) {
         .Err(bad) => {
@@ -38,6 +42,29 @@ priv fn respond(shop: Shop, mut c: Conn, req: Request, config: Config) -> After
             run_call(shop, mut c, call, req.head.minor >= 1, keep, move cors, config)
         }
     }
+}
+
+/// Only a fallback needs to join the head and decoded body into an http.Request.
+priv fn fallback(fd: std.os.Fd, req: Request, caller: Caller, cors: str, config: Config) -> After
+    needs { Fallback, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    if req.body.len() > 4_294_967_295 - req.raw.len() {
+        return after(send_reply(fd, Reply { status: 413, extra: cors.clone() }, false, config)?)
+    }
+    let rx = std.bytes.Bytes.with_capacity(req.raw.len() + req.body.len())
+    rx.push_bytes(req.raw.view_of())
+    rx.push_bytes(req.body.view_of())
+    let span = std.bytes.Span { off: req.raw.len().to_u32(), len: req.body.len().to_u32() }
+    let request = http.Request { head: req.head, rx, body_span: span }
+    let response = Fallback.handle(mut request, caller)
+    response.headers.push(cors)
+    let keep = req.head.keep_alive
+    let mode: http.BodyMode = if req.head.method is .Head { .HeadOnly } else { .Full }
+    let out = std.bytes.Bytes.new()
+    http.write_response(mut out, move response, http.date_header(std.sys.Clock.wall()), !keep, mode)
+    push(fd, out, 0, config)?
+    after(keep)
 }
 
 /// A request's answer on its way out. Its worker and the keeper take turns with it.

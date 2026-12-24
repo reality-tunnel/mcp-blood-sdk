@@ -17,6 +17,22 @@ layer Notes: mcp.Handler needs { mcp.Hub } {
 
 The protocol has no sessions. Do not infer anything from earlier requests, even on the same connection. If calls must share something, return an identifier from one tool and accept it in the next.
 
+### Testing a handler
+
+Call a handler directly with a test context. It starts with an anonymous caller and no capabilities. Set fields such as `principal`, `scopes` and `state` to exercise a particular case.
+
+```blood
+test "the server offers tools" {
+    provide { Hello } {
+        let cx = mcp.Context.for_test()
+        defer mcp.Context.close(move cx)
+        assert !mcp.Handler.tools(cx).is_empty()
+    }
+}
+```
+
+Pass input responses and wakeups to simulate a later call, for example `mcp.Context.for_test(.Null, .Some([.Slept]))`. Notifications are discarded. Calling the handler directly skips transport, schema, authorization and request-state checks. Close only contexts you create yourself.
+
 ## Tools
 
 A service with `@derive(mcp.Tools)` is a set of tools. Each function is one: its doc comment is the description, its parameters are the arguments, and what it returns is the result. The schemas are made from the types while compiling.
@@ -91,6 +107,7 @@ If the tools are only known when the server runs, `Handler.tools` lists them and
 |---|---|
 | Here is some text | `.Done(mcp.ToolResult.text("..."))` |
 | Here is data matching `output_schema` | `.Done(mcp.ToolResult.json("{...}"))` |
+| A summary plus separate data | `.Done(mcp.ToolResult.both("Two rows", r#"{"rows":[1,2]}"#))` |
 | That failed, and the model could fix it | `.Done(mcp.ToolResult.error("..."))` |
 | The request itself was wrong | `fail mcp.RpcError.invalid_params("...")` |
 | I need something from the user first | `.NeedInput(...)`, see [Asking for input](#asking-for-input) |
@@ -175,7 +192,7 @@ match ends[0] {
 
 Anything can end as `.Failed(reason)` instead, and does if it takes longer than `timeout`, which is a minute unless you say otherwise. The reason can contain the URL, so log it rather than showing it to a model.
 
-- To wait again, return another `.Wait`. Set its `state` to remember which step you are on: it comes back as `cx.state`.
+- To wait again, return another `.Wait`. Its `timeout` starts afresh. For a deadline across steps, keep the deadline in `state` and use the remaining time on each pass. The next call receives `cx.state`.
 - Code before the check for `cx.woken()` runs on every pass, so put anything that must happen once after it.
 - If the client leaves or cancels, the request is dropped and the handler does not run again.
 - Tools, prompts, resources and tasks can all wait, over HTTP and stdio. A waiting task does not count against `Options.task_workers`.
@@ -221,7 +238,7 @@ mcp.Tool { name: "count_words", description: "Counts the words in every note", t
 With `.Optional`, clients that support tasks get one, and others get the answer directly. With `.Required`, the others get an error. `call_tool` is the same either way:
 
 - `cx.progress` sets the task's status message.
-- Returning `.NeedInput` makes the task wait. When the answers arrive, `call_tool` runs again from the top with them and with your `state`, as it would for a retried request.
+- Returning `.NeedInput` makes the task wait. When the answers arrive, `call_tool` runs again from the top with them and with your `state`, as it would for a retried request. Wait for `input_required` before sending `tasks/update`. The server acknowledges updates for a known task but ignores answers to questions it has yet to ask.
 - `cx.cancelled` becomes true when the task is cancelled or its time is up.
 
 To ask something before the work is accepted at all, return it from `before_task`.
@@ -309,6 +326,8 @@ layer Library(book: mcp.SkillBook): mcp.Handler {
 }
 ```
 
+- `skill.file_uri("letters/yes.md")?` builds a URI from a relative path. It checks the path even when the skill has no file list. `book.locate(uri)` returns the skill and decoded relative path for a listed file. If nested skills both list the file, the innermost wins.
+- For a skill that changes while the server runs, include a version in the directory before the name, such as `v3/refunds`. Keep the old directory readable while clients finish using that entry. This lets a client read exactly the bytes whose digests it received.
 - `load` leaves out hidden files and symbolic links. Everything else in a skill's directory is published, so keep secrets elsewhere.
 - The last part of the path must be the skill's `name`. A skill may have 512 files and 16 MiB. The book refuses others, and says why.
 - To show skills only to some callers, filter `book.skills()`, and check in `read_resource` too.
@@ -364,9 +383,73 @@ The SDK does not check `params`, because it does not know them: `mcp.validate` c
 
 `mcp.http.serve(config)` runs until SIGINT or SIGTERM, then ends subscriptions and waits for running requests. If your program starts a thread before that, for example to emit events, open `std.sys.Signals.open([.Int, .Term])` before the first `fork` and close it at the end. Without it, those signals end the program at once on Linux. Calls that have returned `.Wait` get `Options.drain`. To control it yourself, use `Server.bind`, `Server.run` and `Stop`.
 
+To ask the OS for a free port and keep the signal handling of `serve`, bind once and pass that same server on. This avoids a race between finding a port and opening it.
+
+```blood
+let config = mcp.http.Config.for_host(mcp.http.Config { port: 0 })
+let server = mcp.http.Server.bind(move config)?
+std.sys.Stdio.write_out("Listening on http://127.0.0.1:${server.port()}/mcp\n") ?? ()
+mcp.http.Server.run_on_signals(move server)?
+```
+
 The server listens on `127.0.0.1` and accepts only local `Host` and `Origin` values, which stops web pages from reaching it through DNS rebinding. To serve others, set `address`, and list your public names in `allowed_hosts`.
 
 Clients that run in a browser, such as some hosts of [pages](#pages), are web pages of another origin. List each in `allowed_origins`, like `https://app.example.com`. The server then sends the headers (CORS) without which browsers keep the answers from them. Pages on your own machine need that too: list `http://localhost:8080`, for example.
+
+### Open files
+
+Use `mcp.http.serve_on_host(config)` for a standalone server. This calls `mcp.http.Config.for_host(move config)` before binding. For `serve_with` or `Server.bind`, call `Config.for_host` yourself. On Linux it reads the soft open-file limit from `/proc/self/limits` using `std.sys.Fs`. Elsewhere, or when procfs is unavailable, set `Config.file_limit` to your process budget if you know it. Zero means unknown. Without this step the server uses your configured connection cap. The SDK leaves process limits unchanged.
+
+With a known budget, the server reserves 32 descriptors for the runtime and listener, then up to a quarter of the remainder for worker pollers. Up to half the sockets left go to incoming connections, capped at `max_connections`. The rest cover active and idle fetches for `.Wait`. A single call can request many fetches. Those beyond the budget return `.Failed` individually. Allow extra space for files and sockets your own code opens by choosing a smaller `file_limit`.
+
+At the connection cap, every entry point sends HTTP 503 with `Retry-After: 1`. If the process runs out first, the server uses a spare descriptor to attempt the same reply. Other threads can still claim that descriptor first.
+
+`serve_on_host`, `serve_with`, `Server.run_on_signals`, `Server.run_on_signals_with` and `Server.run_with` log any reduction at startup and the first exhaustion to standard error. The original `serve` and `Server.run` work without file or console permissions. They respect an explicit `file_limit` and run quietly.
+
+For example, check `ulimit -n` in the shell that starts the server. A budget of 1,024 cannot support 1,000 concurrent callers and their outgoing fetches. Set an adequate limit in the service manager before launch.
+
+### Try a request
+
+With the [README server](../README.md#a-server) serving HTTP on port 3000, this calls `add` and returns `42` in the first text block. The method and tool name in the headers must match the body.
+
+```sh
+curl -sS http://127.0.0.1:3000/mcp \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/call' -H 'Mcp-Name: add' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add","arguments":{"a":19,"b":23},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"curl","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+With this HTTP server configured in Codex CLI 0.179.0, start it with `codex --enable mcp_2026_07_28`. Otherwise that version sends the older `initialize` request, which this SDK does not implement.
+
+### Other HTTP paths
+
+To serve a page, health check or webhook on the same port, provide a `mcp.http.Fallback` layer alongside your handler and call `mcp.http.serve_with(config)`. Add `http` as a direct dependency as in the [client manifest](../README.md#standalone-client).
+
+```blood
+layer Pages: mcp.http.Fallback {
+    fn handle(mut req: http.Request, _caller: mcp.http.Caller) -> http.Response {
+        if req.method() is .Get && std.text.from_utf8_lossy(req.path()) == "/health" {
+            return http.Response.text(200, "ok")
+        }
+        http.Response.status(404)
+    }
+}
+```
+
+The server still owns the MCP path, OAuth resource metadata and CORS preflights. A rejected MCP request never reaches the fallback. Host, Origin, CORS, body, connection, worker and timeout settings apply on every path. By default, `Auth.check` runs before `handle`. Check any extra scopes, rate limits and webhook signatures in your handler. `Options.rate` covers MCP methods only.
+
+To serve a public page on a server that requires a token for MCP, implement `access` in the layer. It gets the path without the query, possibly before the body arrives. A public route gets an anonymous caller, even if credentials were sent. Return `.Missing` for a 404 without calling `handle`.
+
+```blood
+fn access(method: http.Method, path: str) -> mcp.http.Access {
+    if method is .Get && path == "/health" { return .Public }
+    .Protected
+}
+```
+
+The request has the decoded body (`req.body_bytes()`) and headers (`req.header("name")`). No router has run. Return a buffered `http.Response`. The worker stays busy until you return.
+
+For an already bound server, use `Server.run_on_signals_with` or `Server.run_with`. The original `serve`, `run_on_signals` and `run` still return 404 for other paths.
 
 ### Authorization
 
@@ -479,12 +562,26 @@ provide { http.Client.Reactor(mcp.client.reach(url)), mcp.client.App.Quiet, mcp.
 
 - One `Client` can be shared by many threads. Make one for each server.
 - `list_tools`, `list_resources`, `list_templates` and `list_prompts` fetch every page. `call_tool`, `read`, `get_prompt`, `complete` and `discover` do what they say.
-- A tool that fails returns a result with `is_error`, for the model to read. Everything else that goes wrong is a `mcp.client.Failure`.
+- A missing array, an unreadable item or an unknown content block fails the whole typed call with `Failure.Protocol`. An empty `content` array is valid. Older servers may omit `resultType`. To inspect a result the SDK cannot represent, use `Client.call` from the start. Repeating a tool call may repeat its effects.
+- Lists fail on malformed entries. Exceptions that the client filters with `App.warn` include invalid HTTP header mappings and invalid skills.
+- A tool that fails returns a result with `is_error`, for the model to read. Everything else that goes wrong is a `mcp.client.Failure`. The example `tools` client prints the tool’s text and exits 3 on `is_error`. It exits 0 on success, 1 on client or RPC failure and 2 for a usage error.
 - `reach(url)` allows `https` to public addresses, or this machine if that is where the server is. Servers tell clients where to sign in, so do not replace it with something looser.
 - A result that does not fit the output schema its tool declared is a `Failure`. The client knows the schema once you have called `list_tools`.
 - Lists, resources and `discover` are not fetched again while they are fresh, if the server says for how long they are. `listen` forgets what has changed, `c.forget()` forgets everything, and `Config.cache` turns this off.
 - `Config.quiet` and `Config.total` limit how long a request may take. Every method also takes `mcp.client.Limits` as its last argument, for a call that needs more time than others, or less.
 - What a server says about itself and its tools is not to be trusted. Ask the user before calling tools that change things.
+
+## Writing results as JSON
+
+Use `mcp.client.write_tool_result`, `write_read_result` or `write_prompt_result` for a complete JSON result object, including `resultType` and any top-level `_meta`. Each writes one value, so it can go into an array too.
+
+```blood
+let w = std.json.Writer.new()
+mcp.client.write_tool_result(mut w, result)?
+let json = w.finish()
+```
+
+These writers can fail with `std.json.Bad` on invalid raw JSON. They render the typed result. For the original result including fields the SDK does not model, use `Client.call`. The lower-level `mcp.put_tool_result`, `put_read_result` and `put_prompt_result` write only fields inside an open object.
 
 ## Local servers
 
@@ -601,7 +698,7 @@ c.stream_events("note.saved", args, mcp.client.Since { cursor: last.clone() }) {
 }?
 ```
 
-A stream that breaks is `Failure.Network`. Wait a moment, and call `stream_events` again with the newest cursor. If the server takes your access away, that is `Failure.Rpc`.
+A malformed event, cursor or gap flag fails the poll or stream with `Failure.Protocol`. Keep the last cursor you processed. A null or omitted cursor still means no replay. The client also rejects event types with empty or unknown delivery modes. A stream that breaks is `Failure.Network`. Wait a moment, and call `stream_events` again with the newest cursor. If the server takes your access away, that is `Failure.Rpc`.
 
 ### Webhooks
 

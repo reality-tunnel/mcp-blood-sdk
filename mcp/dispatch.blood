@@ -34,14 +34,15 @@ priv enum Progress {
 
 /// Runs `call`. What its handler reports on the way goes to `out`, and so does everything that comes
 /// after `answer` has returned `.Held`. Set `gone` once the client has given up.
-pub fn answer(call: Call, options: Options, parking: Parking, move out: std.sync.Sink<Frame>, move gone: std.sync.Shared<std.sync.Atomic<bool>>) -> Outcome
+/// A transport that tracks keys in advance can supply one from `Parking.fresh_key`.
+pub fn answer(call: Call, options: Options, parking: Parking, move out: std.sync.Sink<Frame>, move gone: std.sync.Shared<std.sync.Atomic<bool>>, fresh: Option<u64> = .None) -> Outcome
     needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Random, std.sys.Clock }
 {
     defer std.sync.Sink.release(move out)
     defer std.sync.Shared.release_atomic(move gone)
     if over_rate(call, options, parking) is .Some(e) { return .Answered(refusal(call.id, e)) }
     match move open_context(call, options, out, gone) {
-        .Ok(cx) => conclude(call, options, parking, move cx, .None),
+        .Ok(cx) => conclude(call, options, parking, move cx, .None, fresh),
         .Err(e) => if std.sync.Shared.with(gone, { g => g.load(.Acquire) }) { .Dropped } else { .Answered(refusal(call.id, e)) },
     }
 }
@@ -49,14 +50,14 @@ pub fn answer(call: Call, options: Options, parking: Parking, move out: std.sync
 priv fn refusal(id: str, e: RpcError) -> Answer { Answer { status: http_status_of(e), body: encode_error(.Some(id.clone()), e), scopes: e.scopes.clone(), retry_after: e.retry_after } }
 
 /// Runs the handler, and parks the call if it asks to wait. `key` is the call's, if it was parked before.
-priv fn conclude(call: Call, options: Options, parking: Parking, move cx: Context, key: Option<u64>) -> Outcome
+priv fn conclude(call: Call, options: Options, parking: Parking, move cx: Context, key: Option<u64>, fresh: Option<u64> = .None) -> Outcome
     needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Random, std.sys.Clock }
 {
     let end: Outcome = match move (try attempt(call, options, cx)) {
         .Ok(.Result(json)) => .Answered(Answer { status: 200, body: encode_result(call.id, json) }),
         .Ok(.Open(h)) => .Held(h),
         .Ok(.Wait(w)) => {
-            if reserve(parking, key) is .Some(k) {
+            if reserve(parking, key, fresh) is .Some(k) {
                 park(parking, k, call, move cx, move w, .None)
                 return .Held(.Waiting(k))
             }

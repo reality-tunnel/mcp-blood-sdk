@@ -85,7 +85,7 @@ priv struct Request {
     /// Set when the request cannot be read any further.
     refused: u16,
     /// What `admit` said, if it was asked before the body came.
-    verdict: Option<Result<Caller, Reply>> = .None,
+    verdict: Option<Result<Route, Reply>> = .None,
 }
 
 /// Whether the caller was turned away, so that its body need not be kept.
@@ -103,7 +103,7 @@ priv fn refusal(status: u16) -> Request {
 }
 
 /// Takes the next request as far as it has arrived, without waiting.
-priv fn advance(mut c: Conn, config: Config) -> Step needs { Auth, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn advance(mut c: Conn, config: Config) -> Step needs { Auth, Fallback, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     loop {
         if read_buffered(mut c, config)? is .Some(r) { return .Whole(r) }
         if !pull(mut c)? { return .Wait }
@@ -111,7 +111,7 @@ priv fn advance(mut c: Conn, config: Config) -> Step needs { Auth, std.sys.Net, 
     }
 }
 
-priv fn read_buffered(mut c: Conn, config: Config) -> Option<Request> needs { Auth, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn read_buffered(mut c: Conn, config: Config) -> Option<Request> needs { Auth, Fallback, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     if c.partial is .None {
         if c.rx.is_empty() { return .None }
         let limits = http.ConnLimits { max_head: MAX_HEAD, max_headers: 100, max_body: config.max_body }

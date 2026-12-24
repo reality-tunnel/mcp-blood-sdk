@@ -31,7 +31,7 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
 }
 ```
 
-The schemas come from the types, and the arguments arrive decoded. To serve HTTP instead, provide `mcp.http.Auth.Open` as well and call `mcp.http.serve(mcp.http.Config { port: 3000 })`.
+The schemas come from the types, and the arguments arrive decoded. To serve HTTP instead, provide `mcp.http.Auth.Open` as well and call `mcp.http.serve(mcp.http.Config { port: 3000 })`. When building from this branch, use `serve_on_host` to check the Linux [open-file limit](docs/guide.md#open-files) at startup. That helper is new since v0.3.0.
 
 The [guide](docs/guide.md) covers every feature. [`examples/hello`](examples/hello/main.blood) is the server above, and [`examples/notes`](examples/notes/main.blood) uses most of the server side. [`examples/dice`](examples/dice/main.blood) has a page to roll its dice on, and [`examples/library`](examples/library/main.blood) serves skills. [`examples/tools`](examples/tools/main.blood) is a client.
 
@@ -62,6 +62,32 @@ Package {
 Then run `blood pkg lock`.
 
 A server that only uses stdio needs none of that network access. For those, each release after 0.3.0 has a [second tag](docs/guide.md#without-the-network) that needs four permissions and no `grants`, and the compiler refuses the rest.
+
+### Standalone client
+
+Copy [the tools client](examples/tools/main.blood) into a new directory as `main.blood`. Save this beside it as `package.blood` and run `blood pkg lock`, then `blood build tools.main -o tools`.
+
+```blood
+Package {
+    name: "tools"
+    entry: "tools.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep {
+            name: "mcp"
+            source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "v0.3.0", path: "mcp" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+The client uses `http` directly. Its permissions belong on the `Dep`, and grants for its dependencies start at `["http", ...]`. The same applies to servers that import `http` themselves.
 
 ## Limits
 

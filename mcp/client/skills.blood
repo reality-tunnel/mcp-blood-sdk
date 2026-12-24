@@ -65,7 +65,7 @@ pub fn Client.skill_file(c: Client, skill: mcp.Skill, path: str, limits: Limits 
     fails { Failure }
 {
     if skill.problem() is .Some(why) { fail .Invalid("the skill is not valid: $why") }
-    let uri = file_uri(skill, path)?
+    let uri = skill.file_uri(path) catch { mcp.BadSkill { reason } => fail .Invalid(reason) }
     let want: Option<mcp.SkillFile> = .None
     if skill.files is .Some(files) {
         let .Some(at) = files.find_index({ f => f.uri == uri }) else { fail changed(c, skill, "$path is not one of its files") }
@@ -111,7 +111,8 @@ pub fn Client.read_directory(c: Client, uri: str, limits: Limits = Limits {}) ->
     let w = std.json.Writer.new()
     w.object { mut o => o.field_str("uri", uri) }
     for v in list_all(c, "resources/directory/read", "resources", limits, w.finish())? {
-        if mcp.read_resource(v) is .Some(r) { out.push(r) }
+        let .Some(r) = mcp.read_resource(v) else { fail .Protocol("resources/directory/read returned an invalid resource") }
+        out.push(r)
     }
     out
 }
@@ -146,16 +147,4 @@ priv fn changed(c: Client, s: mcp.Skill, why: str) -> Failure {
     forget_if(c.memo, "skills/")
     forget_if(c.memo, "resources/read")
     .Protocol("the skill ${s.uri} is not what its entry describes: $why")
-}
-
-/// The URI of a file, given as a path from the skill's directory. It cannot lead out of there.
-priv fn file_uri(s: mcp.Skill, path: str) -> str fails { Failure } {
-    let out = s.root()
-    for part in path.split("/") {
-        if part == "." { continue }
-        if part.is_empty() || part == ".." { fail .Invalid("$path is not a path inside the skill") }
-        out.push("/")
-        std.url.encode_component(mut out, part)
-    }
-    out
 }

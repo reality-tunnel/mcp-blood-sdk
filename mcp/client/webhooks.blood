@@ -125,6 +125,7 @@ priv fn signer_of(secrets: Vec<str>, message: str, at: str, marks: str, body: [u
 }
 
 priv fn read_news(v: std.json.Value) -> News fails { Refused } {
+    if !valid_position(v) { fail bad("invalid event cursor or gap") }
     let cursor = mcp.text_field(v, "cursor")
     if v.get_view("type") is .None {
         let .Some(event) = event_of(v) else { fail bad("the delivery is not an event") }

@@ -29,7 +29,7 @@ priv fn run_read(call: Call, options: Options, cx: Context) -> Progress needs { 
             // An empty list would hide that the resource does not exist.
             if r.contents.is_empty() { fail RpcError.resource_not_found(uri) }
             .Result(result_with("complete", r.meta) { mut o =>
-                o.field_array("contents") { mut a => for c in r.contents { put_contents(mut a, c)? } }
+                put_read_result(mut o, r)?
                 put_cache(mut o, options.cache)
             }?)
         }

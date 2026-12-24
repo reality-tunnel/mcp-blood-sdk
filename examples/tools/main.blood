@@ -13,7 +13,7 @@ const ME: mcp.Implementation = mcp.Implementation { name: "tools", version: "1.0
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
-        let ended: Result<(), mcp.client.Failure> = if (try args.index_of("--")).ok() is .Some(at) {
+        let ended: Result<u8, mcp.client.Failure> = if (try args.index_of("--")).ok() is .Some(at) {
             let wanted = args[..at].to_vec()
             if wanted.len() != 0 && wanted.len() != 2 { return usage() }
             provide { mcp.client.Offline, Warnings } { try start(args[at + 1..].to_vec(), wanted) }
@@ -24,11 +24,13 @@ pub fn main() -> u8 {
                 try connect(args[0], args[1..].to_vec())
             } }
         }
-        if ended is .Err(e) {
-            std.sys.Stdio.eprintln(e.message())
-            return 1
+        match ended {
+            .Ok(code) => code,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(e.message())
+                1
+            }
         }
-        0
     }
 }
 
@@ -37,7 +39,7 @@ fn usage() -> u8 needs { std.sys.Stdio } {
     2
 }
 
-fn connect(url: str, wanted: Vec<str>)
+fn connect(url: str, wanted: Vec<str>) -> u8
     needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio }
     fails { mcp.client.Failure }
 {
@@ -49,7 +51,7 @@ fn connect(url: str, wanted: Vec<str>)
     ended?
 }
 
-fn start(argv: Vec<str>, wanted: Vec<str>)
+fn start(argv: Vec<str>, wanted: Vec<str>) -> u8
     needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio }
     fails { mcp.client.Failure }
 {
@@ -60,18 +62,19 @@ fn start(argv: Vec<str>, wanted: Vec<str>)
 }
 
 /// Lists the tools, or calls the one that is `wanted`.
-fn run(c: mcp.client.Client, wanted: Vec<str>)
+fn run(c: mcp.client.Client, wanted: Vec<str>) -> u8
     needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { mcp.client.Failure }
 {
     let tools = c.list_tools()?
     if wanted.is_empty() {
         for t in tools { say(mcp.client.printable("${t.name}: ${t.description}")) }
-        return
+        return 0
     }
     let input = std.json.Value.parse(wanted[1]) catch { std.json.Bad { .. } => fail mcp.client.Failure.Invalid("the arguments are not JSON") }
     let r = c.call_tool(wanted[0], input)?
     for part in r.content { if part.kind is .Text(text) { say(mcp.client.printable(text)) } }
+    if r.is_error { 3 } else { 0 }
 }
 
 fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }

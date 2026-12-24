@@ -21,6 +21,8 @@ flowchart LR
 
 Both transports do only this much, so a feature that works over one works over the other.
 
+A stdio client can reuse a request ID as soon as it reads the answer. Each job gets a fresh internal key before a worker sees it. The resumer queues that key for removal before sending the final frame, even if the original worker has yet to record the wait. A late worker can only touch its own key. Over HTTP, each call has its own output channel and the keeper reads it when the key arrives, so the resumer sends the frame first.
+
 ## Threads
 
 A handler blocks its thread, and a process has a few hundred at most. So threads go to requests that are running, and to nothing else.
@@ -99,5 +101,7 @@ It is done this way because of what Blood 0.0.21 allows. A package from outside 
 | `tests/outside/` | Types that programs outside can no longer copy, drop or share |
 | `scripts/previous.sh` | Changes that break the example programs of the last release |
 | `scripts/refused.sh` | Mistakes with derived tools that compile, or that the compiler does not explain |
+
+`just events-suite` fetches the pinned commit in a temporary bare repository and exports it to `build/events-<commit>`. The cache contains plain files so checkout tools see only the SDK repository. Run `scripts/test-events-build.sh` to check a cold build and a second run with Git transfers disabled. The old `build/events-suite` checkout, if present, is left alone.
 
 A new model or script should be seen to fail first: plant the bug it is for in a copy.

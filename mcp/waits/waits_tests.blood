@@ -24,3 +24,14 @@ test "a call keeps its place while it waits again, and none are taken while clos
     assert !p.holds(key)
     Parking.close(move p)
 }
+
+test "a transport can name a wait before it starts but cannot take a live key" {
+    let p = Parking.new()
+    let k = p.fresh_key()
+    assert !p.holds(k)
+    assert reserve(p, .None, .Some(k)) == .Some(k)
+    assert reserve(p, .None, .Some(k)) is .None
+    assert reserve(p, .Some(k)) == .Some(k)
+    leave(p, k)
+    Parking.close(move p)
+}

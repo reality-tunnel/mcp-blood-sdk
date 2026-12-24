@@ -147,12 +147,51 @@ def test_promises():
     check("a form that is filled in wrongly is not sent", "filled in a form wrongly" in said["call form"], said)
 
 
+def test_decoding():
+    text = {"type": "text", "text": "partial"}
+    good = {"uri": "a:1", "text": "ok"}
+    cases = [
+        ("call missing", {"structuredContent": 1}),
+        ("call wrong", {"content": {}}),
+        ("call unknown", {"content": [text, {"type": "extra"}]}),
+        ("call text", {"content": [{"type": "text"}]}),
+        ("call image", {"content": [{"type": "image", "data": "AQ=="}]}),
+        ("call audio", {"content": [{"type": "audio", "data": "!", "mimeType": "audio/wav"}]}),
+        ("call link", {"content": [{"type": "resource_link", "uri": "a:1"}]}),
+        ("call error", {"content": [], "isError": "true"}),
+        ("call wrongtype", {"content": [], "resultType": 3}),
+        ("read a:1", {"contents": [good, {"uri": "a:2", "blob": "!"}]}),
+        ("read a:2", {"contents": {}}),
+        ("read a:3", {"contents": [{**good, "blob": "AQ=="}]}),
+        ("prompt a", {"messages": [{"role": "user", "content": text}, {"role": "other", "content": text}]}),
+        ("prompt b", {"messages": [{"role": "user", "content": {"type": "unknown"}}]}),
+        ("prompt c", {}),
+        ("tools", {"tools": {}}),
+        ("tools", {"tools": [tool("ok"), {}]}),
+        ("tools", {"tools": [{"name": "bad", "inputSchema": 7}]}),
+        ("resources", {"resources": [{"name": "a", "uri": "a:1"}, {}]}),
+        ("templates", {"resourceTemplates": [{"uriTemplate": "a:{x}"}]}),
+        ("prompts", {"prompts": [{"name": "a", "arguments": [{}]}]}),
+        ("prompts", {"prompts": [], "nextCursor": 3}),
+        ("complete a", {"completion": {"values": ["ok", 1]}}),
+        ("complete b", {"completion": {"values": [], "hasMore": "true"}}),
+    ]
+    server = Server()
+    replies = iter([result for _, result in cases] + [{"content": []}])
+    server.result = lambda q: next(replies)
+    r = go(server, *(step for step, _ in cases), "call empty", no_cache=True)
+    for (step, result), line in zip(cases, r.said):
+        check(f"{step} refuses {result}", line.startswith(f"{step}: failed the server does not speak MCP"), line)
+    check("an empty content array is valid", len(r.said) == len(cases) + 1 and r.said[-1] == "call empty: ", r.said)
+
+
 def test_limits():
     r = go(Server(), "within 300 slow", "within 5000 slow")
     check("one call can be given less time", "failed" in r.said[0] and r.took < 4, (r.said, r.took))
     check("and the next one more", r.said[1] == "within 5000 slow: done", r.said)
 
 
+test_decoding()
 test_memory()
 test_promises()
 test_limits()

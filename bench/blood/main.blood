@@ -40,7 +40,8 @@ const FETCHES: http.ClientReactorConfig = http.ClientReactorConfig { allow_http:
 pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
     provide { std.sys.Host, std.tasks.PoolTasks, mcp.Local, mcp.http.Auth.Open, Bench } {
         provide { mcp.Waits.With(FETCHES) } {
-            mcp.http.serve(mcp.http.Config { port: std.num.parse_u64(std.os.args().get(0)?)?.to_u16() })?
+            let config = mcp.http.Config { port: std.num.parse_u64(std.os.args().get(0)?)?.to_u16() }
+            mcp.http.serve_on_host(move config)?
         }
     }
 }

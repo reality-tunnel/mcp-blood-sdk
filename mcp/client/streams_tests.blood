@@ -142,6 +142,7 @@ test "control messages are told from events" {
     provide { std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.seconds(5))
         assert told(BODY) is .Some(.Event { .. })
+        assert told(r#"{"type":"gap","cursor":9}"#) is .None
         let gap = told(r#"{"type":"gap","cursor":"z"}"#)
         assert if gap is .Some(.Gap { cursor }) { cursor == .Some("z") } else { false }
         let over = told(r#"{"type":"terminated","error":{"code":-32024,"message":"no"}}"#)

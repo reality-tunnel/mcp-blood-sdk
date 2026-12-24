@@ -1,0 +1,10 @@
+namespace mcp
+
+test "a readable summary and structured output can differ" {
+    let r = ToolResult.both("Two rows", r#"{"rows":[1,2]}"#)
+    assert r.content.len() == 1 && !r.is_error
+    assert if r.content[0].kind is .Text(t) { t == "Two rows" } else { false }
+    assert r.structured == r#"{"rows":[1,2]}"#
+    let repeated = ToolResult.json("42")
+    assert if repeated.content[0].kind is .Text(t) { t == repeated.structured } else { false }
+}
