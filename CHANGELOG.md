@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-23)
 
 New:
 
@@ -18,7 +18,8 @@ Breaking:
 
 - `mcp.http.Auth.check` returns a `Caller` and not a `str`. Write `mcp.http.Caller { name: "owner" }` for `"owner"`.
 - The client fails a call whose result does not fit the output schema that `list_tools` declared, or for which `App.answer` filled in a form wrongly.
-- The server refuses forms that do not fit their schema, drops answers to questions that were not asked, and does not send a prompt with tools to clients that cannot use them.
+- The server refuses forms that do not fit their schema, drops answers to questions that were not asked, and does not send a prompt with tools to clients that cannot use them. Handlers need not change.
+- The package has new dependencies, all from Blood itself. Run `blood pkg lock` again.
 
 ## 0.2.0 (2026-12-23)
 

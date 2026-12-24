@@ -63,7 +63,7 @@ Package {
     deps: [
         Dep {
             name: "mcp"
-            source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "v0.2.0", path: "mcp" }
+            source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "v0.3.0", path: "mcp" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
