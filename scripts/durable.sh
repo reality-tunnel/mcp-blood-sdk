@@ -6,6 +6,8 @@ trap 'rm -rf "$stores"' EXIT
 export MCP_SERVER="$stores/server"
 cp scripts/durable-server.sh "$MCP_SERVER"
 python3 scripts/restart.py build/durable-server
+# Evict a real cursor before running other journal writers in parallel.
+bun tests/tear/eviction.ts
 
 # As in just test, run independent scenarios together and collect every result.
 pids=
