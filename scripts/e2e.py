@@ -513,7 +513,8 @@ def test_shutdown(server, port, streams, beats):
 
 def test_stdio():
     p = subprocess.Popen([SERVER, "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    watchdog = threading.Timer(15, p.kill)
+    # Only against a server that hangs. A busy machine may take several times as long as usual.
+    watchdog = threading.Timer(60, p.kill)
     watchdog.start()
 
     def send(*messages):
