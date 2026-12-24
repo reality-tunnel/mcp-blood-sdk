@@ -23,9 +23,9 @@ def free_port():
 
 
 class Server:
-    def __init__(self, binary, args=None, env=None):
+    def __init__(self, binary, args=None, env=None, extra=()):
         self.port = free_port()
-        argv = [binary] + (args if args is not None else [str(self.port)])
+        argv = [binary] + (args if args is not None else [str(self.port), *extra])
         self.proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
         deadline = time.time() + 10
         while time.time() < deadline:

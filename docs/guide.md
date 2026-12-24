@@ -244,7 +244,9 @@ If some callers cannot read every resource, implement `authorize_resource` too. 
 
 `mcp.http.serve(config)` runs until SIGINT or SIGTERM, then ends subscriptions and waits for running requests. If your program starts a thread before that, for example to emit events, open `std.sys.Signals.open([.Int, .Term])` before the first `fork` and close it at the end. Without it, those signals end the program at once on Linux. Calls that have returned `.Wait` get `Options.drain`. To control it yourself, use `Server.bind`, `Server.run` and `Stop`.
 
-The server listens on `127.0.0.1` and accepts only local `Host` and `Origin` values, which stops web pages from reaching it through DNS rebinding. To serve others, set `address`, and list your public names in `allowed_hosts` and any web clients in `allowed_origins`.
+The server listens on `127.0.0.1` and accepts only local `Host` and `Origin` values, which stops web pages from reaching it through DNS rebinding. To serve others, set `address`, and list your public names in `allowed_hosts`.
+
+Clients that run in a browser, such as some hosts of [pages](#pages), are web pages of another origin. List each in `allowed_origins`, like `https://app.example.com`. The server then sends the headers (CORS) without which browsers keep the answers from them. Pages on your own machine need that too: list `http://localhost:8080`, for example.
 
 ### Authorization
 

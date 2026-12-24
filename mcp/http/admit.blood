@@ -73,6 +73,7 @@ priv fn admit(req: Request, config: Config) -> str needs { Auth } fails { Reply 
     if header_of(req, "origin") is .Some(origin) {
         if !origin_allowed(origin, config) { fail rpc_refusal(.None, 403, mcp.INVALID_REQUEST, "Origin not allowed") }
     }
+    if is_preflight(req, config) { fail Reply { status: 200, extra: PREFLIGHT.clone() } }
     let path = http.path(req.raw, req.head)
     if path == RESOURCE_METADATA || path == "${RESOURCE_METADATA}${config.path}" {
         let doc = Auth.resource_metadata()

@@ -2,7 +2,7 @@
 /// `Bearer ` names the caller, so two tokens are two tenants. Webhooks use the SDK's own sender,
 /// with nothing loosened.
 ///
-///   gate PORT
+///   gate PORT [ORIGIN ...]
 namespace gate
 
 const ANY: str = r#"{"type": "object"}"#
@@ -107,7 +107,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let port = (std.num.parse_u64(if args.len() > 0 { args[0].clone() } else { "3000" }) ?? 3000).to_u16()
         provide { Gate, NamedAuth } {
-            mcp.http.serve(mcp.http.Config { port }) catch {
+            mcp.http.serve(mcp.http.Config { port, allowed_origins: if args.len() > 1 { args[1..].to_vec() } else { [] } }) catch {
                 std.sys.IoError { kind, .. } => {
                     std.sys.Stdio.eprintln("gate: ${kind.message()}")
                     return 1

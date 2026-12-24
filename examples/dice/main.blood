@@ -2,6 +2,8 @@
 /// only the page uses, and an answer for clients that show no pages.
 ///
 ///   PORT=3001 blood run dice.main
+///
+/// Set ORIGIN if the host is a web page, such as http://localhost:8080 for the `basic-host` example of MCP Apps.
 namespace dice
 
 const PAGE_URI: str = "ui://dice/table"
@@ -80,7 +82,8 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, mcp.Local, mcp.http.Auth.Open, Dice } {
         let port = (std.num.parse_u64(std.sys.Env.var("PORT") ?? "3000") ?? 3000).to_u16()
         std.sys.Stdio.eprintln("Serving dice at http://127.0.0.1:$port/mcp")
-        mcp.http.serve(mcp.http.Config { port }) catch {
+        let origins: Vec<str> = if std.sys.Env.var("ORIGIN") is .Some(o) { [o] } else { [] }
+        mcp.http.serve(mcp.http.Config { port, allowed_origins: origins }) catch {
             std.sys.IoError { kind, .. } => {
                 std.sys.Stdio.eprintln("dice: ${kind.message()}")
                 return 1

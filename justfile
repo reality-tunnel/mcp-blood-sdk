@@ -103,6 +103,7 @@ hostile: build
 # What an untrusted caller can reach or cost
 security: build
     python3 tests/security/http_edges.py build/gate
+    python3 tests/security/cors.py build/gate
     python3 tests/security/framing.py build/gate
     python3 tests/security/callbacks.py build/gate
     python3 tests/security/isolation.py build/gate

@@ -12,7 +12,9 @@ pub struct Config {
     /// `Host` values to accept, without ports. Empty accepts only this machine's own names, which
     /// stops DNS rebinding; list your public names when serving others.
     pub allowed_hosts: Vec<str> = [],
-    /// `Origin` values to accept, such as `https://app.example`. Empty accepts only local pages.
+    /// `Origin` values to accept, such as `https://app.example`. Browsers let pages from there read the
+    /// answers (CORS). Empty accepts only local pages, and those only if a proxy of their own origin
+    /// passes their requests on, because browsers stop them otherwise.
     /// Requests without an `Origin` do not come from a web page and are always let through.
     pub allowed_origins: Vec<str> = [],
     /// Beyond this many, new connections get `503`. The operating system's limit on open files

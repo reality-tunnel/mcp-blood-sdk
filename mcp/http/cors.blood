@@ -1,0 +1,26 @@
+/// What browsers want to hear before a web page from elsewhere may call this server and read the answer.
+///
+/// Only the origins in `Config.allowed_origins` get that. Local pages do not, unless they are listed:
+/// otherwise anything that runs on some port of this machine could use every server on it.
+namespace mcp.http
+
+/// The header lines for the page that sent `req`. Empty if there is none, or it is not listed.
+priv fn cors_lines(req: Request, config: Config) -> str {
+    if config.allowed_origins.is_empty() || req.refused != 0 { return "" }
+    // Caches must not give one page the answer for another.
+    let vary = "Vary: Origin\r\n"
+    let .Some(origin) = header_of(req, "origin") else { return vary }
+    if !config.allowed_origins.contains(origin) { return vary }
+    // The page has to read `WWW-Authenticate` to find out where to sign in.
+    "${vary}Access-Control-Allow-Origin: $origin\r\nAccess-Control-Expose-Headers: WWW-Authenticate\r\n"
+}
+
+/// Whether a browser is asking if a page may send a request. It never sends credentials with that.
+priv fn is_preflight(req: Request, config: Config) -> bool {
+    if !(req.head.method is .Options) || header_of(req, "access-control-request-method") is .None { return false }
+    if header_of(req, "origin") is .Some(o) { config.allowed_origins.contains(o) } else { false }
+}
+
+/// `*` stands for every header but `Authorization`. It is needed for `Mcp-Param-*`, which tools name as they
+/// like. Browsers do not honor it for requests with cookies, and this server does not use those.
+priv const PREFLIGHT: str = "Access-Control-Allow-Methods: GET, POST\r\nAccess-Control-Allow-Headers: *, Authorization\r\nAccess-Control-Max-Age: 7200\r\n"

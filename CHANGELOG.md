@@ -3,6 +3,7 @@
 ## Unreleased
 
 - MCP Apps: tools can have pages. See `Tool.ui`, `ReadResult.page` and `Client.page`.
+- Web pages can call a server that lists them in `allowed_origins` (CORS).
 
 ## 0.1.0 (2026-12-22)
 
