@@ -61,30 +61,36 @@ test "a listener hears nothing older than it already has" {
     }
 }
 
-test "a listener hears of everything that changes after its acknowledgment" {
-    provide { std.tasks.PoolTasks, Hub.Memory } {
-        let lost: u64 = 0
-        let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
-        scope {
-            // Others publish all the time, so whoever opens a subscription often has to wait for its turn.
-            let others = fork { while !over.load(.Acquire) { Hub.publish(.PromptsChanged) } }
-            for i in 0..500 {
-                let out: std.sync.Channel<Frame> = std.sync.Channel.new<Frame>(16)
-                scope {
-                    let opening = fork { Hub.subscribe("$i", Filter { tools: true }, out.sink()) }
-                    // A client reads the acknowledgment and causes a change at once. Waking up would take longer than that.
-                    while out.try_recv().ok() is .None {}
-                    Hub.publish(.ToolsChanged)
-                    let key = opening.join_ok()
-                    if out.try_recv().ok() is .None { lost += 1 }
-                    Hub.unsubscribe(key)
+test "a listener hears of what changes while its acknowledgment waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Hub.Memory } {
+        // The queue is full, so the acknowledgment has to wait until the client reads. All changes come before that. A Hub
+        // that adds the listener after the acknowledgment can never pass one on. On a busy machine a round proves nothing if
+        // the changes come before the subscription, or if the client reads too slowly. Hence more than one.
+        let heard = false
+        for round in 1..21 {
+            if heard { break }
+            let out: std.sync.Channel<Frame> = std.sync.Channel.new<Frame>(8)
+            for _i in 0..8 { let _ = out.try_send(.Notify("old")) }
+            scope {
+                let client = fork {
+                    for _i in 0..round * 5 {
+                        // One revision, so that a listener takes it only once.
+                        Hub.publish(.TaskChanged { id: "t", task: "{\"n\":7}", revision: 1 })
+                        std.time.sleep(std.time.millis(1))
+                    }
+                    for _i in 0..8 { let _ = try out.recv() }
                 }
-                std.sync.Channel.release(move out)
+                let key = Hub.subscribe("1", Filter { tasks: ["t"] }, out.sink())
+                client.join_ok()
+                let told: str = ""
+                while out.try_recv().ok() is .Some(f) { if f is .Notify(text) { told.push(text) } }
+                let ack = told.find("acknowledged") ?? told.len()
+                heard = (told.find("\"n\":7") ?? 0) > ack
+                Hub.unsubscribe(key)
             }
-            over.store(true, .Release)
-            others.join_ok()
+            std.sync.Channel.release(move out)
         }
-        assert lost == 0
+        assert heard
     }
 }
 

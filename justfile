@@ -130,8 +130,8 @@ e2e-client-stdio: server client tools
 [parallel]
 e2e-client-streams: (streams "client_streams") (streams "client_both")
 
-[private]
-streams name: client
+[parallel, private]
+streams name: server client
     python3 scripts/{{name}}.py {{client}} {{server}}
 
 e2e-client-auth: client
