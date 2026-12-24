@@ -1,0 +1,105 @@
+/// Uses the SDK's types in every way that a program outside might: it keeps them in its own types, copies them,
+/// drops them, and shares them between threads.
+///
+/// In Blood, a hidden change can break such a program. If a type gets a private field that has to be released, such
+/// as a lock, nobody can copy or drop it any more. So this only has to compile. If it no longer does, either undo
+/// what you did, or put it in the changelog as a breaking change.
+namespace outside
+
+/// Dropped, copied and kept in lists: everything that a tool describes or returns, and all settings.
+struct Kept {
+    tools: Vec<mcp.Tool>,
+    results: Vec<mcp.ToolResult>,
+    resources: Vec<mcp.Resource>,
+    templates: Vec<mcp.ResourceTemplate>,
+    pages: Vec<mcp.ReadResult>,
+    prompts: Vec<mcp.Prompt>,
+    messages: Vec<mcp.PromptResult>,
+    questions: Vec<mcp.InputRequired>,
+    completions: Vec<mcp.Completion>,
+    skills: Vec<mcp.Skill>,
+    book: mcp.SkillBook,
+    events: Vec<mcp.EventType>,
+    happened: Vec<mcp.Event>,
+    extensions: Vec<mcp.Extension>,
+    errors: Vec<mcp.RpcError>,
+    trace: mcp.Trace,
+    filter: mcp.Filter,
+    info: mcp.Implementation,
+    can: mcp.Capabilities,
+    options: mcp.Options,
+    http: mcp.http.Config,
+    rules: mcp.http.TokenRules,
+    caller: mcp.http.Caller,
+    client: mcp.client.Config,
+    program: mcp.client.Program,
+    limits: mcp.client.Limits,
+    task: Option<mcp.client.Task>,
+    page: Option<mcp.client.Page>,
+}
+
+fn kept() -> Kept {
+    let info = mcp.Implementation { name: "outside", version: "1" }
+    Kept {
+        tools: [mcp.Tool { name: "t", ui: .Some(mcp.ToolUi {}), annotations: .Some(mcp.ToolAnnotations {}) }], results: [mcp.ToolResult.text("x")],
+        resources: [mcp.Resource { uri: "a:b", name: "b", ui: .Some(mcp.PageUi {}) }], templates: [mcp.ResourceTemplate { uri_template: "a:{b}", name: "b" }],
+        pages: [mcp.ReadResult.page("ui://x", "", mcp.PageUi {})], prompts: [mcp.Prompt { name: "p", arguments: [mcp.PromptArgument { name: "a" }] }],
+        messages: [mcp.PromptResult { messages: [mcp.PromptMessage { role: .User, content: mcp.Content.text("x") }] }],
+        questions: [mcp.InputRequired { requests: [mcp.InputRequest { key: "k", kind: .Roots }] }], completions: [mcp.Completion {}],
+        skills: [], book: mcp.SkillBook.new(), events: [mcp.EventType { name: "e", description: "" }], happened: [mcp.Event { name: "e", data: "{}" }],
+        extensions: [mcp.Extension { name: "com.acme/x" }], errors: [mcp.RpcError.invalid_params("x")], trace: mcp.Trace {}, filter: mcp.Filter {},
+        info: info.clone(), can: mcp.Capabilities {}, options: mcp.Options {}, http: mcp.http.Config {},
+        rules: mcp.http.TokenRules { resource: "https://a.example/mcp", issuer: "https://b.example" }, caller: mcp.http.Caller { name: "x" },
+        client: mcp.client.Config { info }, program: mcp.client.Program { argv: ["x"] }, limits: mcp.client.Limits {}, task: .None, page: .None,
+    }
+}
+
+/// Copies everything, keeps the copies in a map, and drops them.
+fn copy_all(k: Kept) -> u64 {
+    let again = k.clone()
+    let by_name: Map<str, Kept> = Map.new()
+    let _ = by_name.insert("one", again.clone())
+    let _ = by_name.insert("one", k.clone())
+    again.tools.push(k.tools[0].clone())
+    by_name.len() + again.tools.len()
+}
+
+/// A layer that keeps them, and a lock around some.
+layer Mine(k: Kept): mcp.Handler {
+    let changing: std.sync.Mutex<Vec<mcp.Tool>> = std.sync.Mutex.new(Vec.new<mcp.Tool>())
+    let shelf: mcp.SkillBook = mcp.SkillBook.new()
+
+    fn info() -> mcp.Implementation { k.info.clone() }
+    fn tools(_cx: mcp.Context) -> Vec<mcp.Tool> { changing.with { mut t => t.clone() } }
+    fn skills(_cx: mcp.Context) -> Vec<mcp.Skill> { if k.skills.is_empty() { shelf.skills() } else { k.book.skills() } }
+    fn call_tool(cx: mcp.Context, _name: str, _args: std.json.Value) -> mcp.ToolReply fails { mcp.RpcError } { .Done(helper(cx)) }
+}
+
+/// Handlers hand the context on to functions of their own.
+fn helper(cx: mcp.Context) -> mcp.ToolResult {
+    cx.progress(1.0)
+    mcp.ToolResult.text("${cx.principal} ${cx.cancelled()} ${cx.trace.span_id()}")
+}
+
+/// Several threads share a client, and somebody closes it.
+fn share(config: mcp.client.Config) needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let c = mcp.client.Client.new(config.clone())
+    scope {
+        let one = fork { ask(c) }
+        ask(c)
+        one.join_ok()
+    }
+    mcp.client.Client.close(move c)
+}
+
+fn ask(c: mcp.client.Client) needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random } {
+    let _ = try c.list_tools()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, mcp.Local, mcp.client.Offline, mcp.client.App.Quiet } {
+        let k = kept()
+        share(k.client)
+        provide { Mine(k) } { if copy_all(k) == 3 { 0 } else { 1 } }
+    }
+}

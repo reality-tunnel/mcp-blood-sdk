@@ -1,5 +1,5 @@
 Workspace {
-    members: ["mcp", "conformance/server", "conformance/client", "examples/*", "bench/blood", "tests/security/gate"]
+    members: ["mcp", "conformance/server", "conformance/client", "examples/*", "bench/blood", "tests/security/gate", "tests/outside"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }

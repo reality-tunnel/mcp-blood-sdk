@@ -1,0 +1,48 @@
+diff --git a/conformance/server/events.blood b/conformance/server/events.blood
+index 19b4eeb..43de49b 100644
+--- a/conformance/server/events.blood
++++ b/conformance/server/events.blood
+@@ -98,7 +98,7 @@ layer SuiteCallbacks: mcp.Webhooks needs { mcp.Webhooks, Fixture } {
+ 
+ /// The suite signs in as nobody, but webhooks belong to someone.
+ layer SuiteAuth: mcp.http.Auth {
+-    fn check(_authorization: Option<str>) -> str { "conformance" }
++    fn check(_authorization: Option<str>) -> mcp.http.Caller { mcp.http.Caller { name: "conformance" } }
+ }
+ 
+ const TICK: str = r#"{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}"#
+diff --git a/examples/notes/main.blood b/examples/notes/main.blood
+index 6c263c4..7d6d74d 100644
+--- a/examples/notes/main.blood
++++ b/examples/notes/main.blood
+@@ -146,11 +146,11 @@ layer Notes: mcp.Handler needs { mcp.Hub, mcp.Events, std.sys.Clock } {
+ 
+ /// Lets in whoever presents `token`.
+ layer TokenAuth(token: str): mcp.http.Auth {
+-    fn check(authorization: Option<str>) -> str fails { mcp.http.Denied } {
++    fn check(authorization: Option<str>) -> mcp.http.Caller fails { mcp.http.Denied } {
+         if !std.crypto.ct_eq(authorization ?? "", "Bearer $token") {
+             fail mcp.http.Denied { status: 401, challenge: "Bearer" }
+         }
+-        "owner"
++        mcp.http.Caller { name: "owner" }
+     }
+ }
+ 
+diff --git a/tests/security/gate/main.blood b/tests/security/gate/main.blood
+index 2c0c1a2..dc95684 100644
+--- a/tests/security/gate/main.blood
++++ b/tests/security/gate/main.blood
+@@ -95,10 +95,10 @@ layer Gate: mcp.Handler needs { mcp.Hub, mcp.Events, std.sys.Clock } {
+ }
+ 
+ layer NamedAuth: mcp.http.Auth {
+-    fn check(authorization: Option<str>) -> str fails { mcp.http.Denied } {
++    fn check(authorization: Option<str>) -> mcp.http.Caller fails { mcp.http.Denied } {
+         let given = authorization ?? ""
+         if !given.starts_with("Bearer ") || given.len() < 8 { fail mcp.http.Denied { status: 401, challenge: "Bearer" } }
+-        given[7..].clone()
++        mcp.http.Caller { name: given[7..].clone() }
+     }
+ }
+ 

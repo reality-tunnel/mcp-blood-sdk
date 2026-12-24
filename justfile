@@ -5,11 +5,14 @@ events_commit := "1279d831cf49abb3cf25ab68ae0591aa94dd7e29"
 # Everything, at once
 test: build suites
 
+# `memory` is not part of it, because it needs programs of its own
 [parallel]
 suites: lint security stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-client-streams e2e-client-auth apps tear-server tear-tasks tear-webhooks tear-client hostile properties conformance conformance-client events inspector
 
 # The same in two halves for small machines. What measures time runs alone
 ci-scripts: build steady hostile stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-client-streams apps
+
+ci-memory: memory
 
 ci-models: build tear-server tear-tasks tear-webhooks tear-client
 
@@ -28,6 +31,13 @@ unit: packages
 lint: unit
     blood lint
     shellcheck scripts/*.sh
+    BLOOD_RT_NOCACHE=1 blood test mcp --asan --all-reaching --skip-tag vm-only
+    BLOOD_RT_NOCACHE=1 blood test mcp --tsan --all-reaching --skip-tag vm-only
+    scripts/previous.sh
+
+# The real programs with every use of memory checked. Blood's ownership checker has gaps, and strangers talk to these
+memory: packages
+    scripts/memory.sh
 
 build: packages
     mkdir -p build

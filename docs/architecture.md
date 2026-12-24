@@ -60,6 +60,7 @@ What one process keeps is always a service: `TaskStore`, `EventLog`, `Events`, `
 - **Names from outside.** Blood's `Map` can be slow for keys that an attacker picked. Use `std.SecureMap`, or a list with a limit.
 - **Check and act together.** Counting under one lock and adding under another lets two callers through. So limits are checked where the entry is added.
 - **Text from the other side** goes through `mcp.client.printable` before it is shown.
+- **Public types.** Give one a private field that has to be released, such as a lock, and programs that copy or drop it no longer compile. Return what you own, and not a view into something: Blood infers what a view borrows from, so a change inside the function can break its callers.
 - **A refresh token works once.** `Vault.take_turn` keeps programs that share a vault from using the same one.
 
 ## How it is tested
@@ -72,5 +73,8 @@ What one process keeps is always a service: `TaskStore`, `EventLog`, `Events`, `
 | `tests/security/` | What hostile callers can do to a server |
 | `tests/tear/*.tear.ts` | Races: random orders of overlapping actions |
 | `tests/tear/properties.test.ts` | Mistakes in parsers and the schema validator, with random input and a reference to compare with |
+| `just memory` | Uses of memory after it was released, in the real programs, with Blood's `--asan` |
+| `tests/outside/` | Types that programs outside can no longer copy, drop or share |
+| `scripts/previous.sh` | Changes that break the example programs of the last release |
 
 A new model or script should be seen to fail first: plant the bug it is for in a copy.

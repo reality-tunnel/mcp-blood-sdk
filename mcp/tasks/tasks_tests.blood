@@ -43,6 +43,8 @@ test "a task asks twice under different keys, then finishes" {
     }
 }
 
+// Blood runs it in a virtual machine, where memory cannot be checked.
+@tag("vm-only")
 test "a listener hears nothing older than it already has" {
     provide { Hub.Memory } {
         let out: std.sync.Channel<Frame> = std.sync.Channel.new<Frame>(16)

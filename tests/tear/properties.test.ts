@@ -77,9 +77,11 @@ const pinned = <P extends { example(v: any): P }>(p: P) => PINNED.reduce((q, e) 
 /** Where ajv is the one that departs from 2020-12, so it cannot judge. It does not count what `contains`
  *  matched as evaluated. It counts the items a subschema would have looked at when that subschema did not
  *  apply or did not match: `{unevaluatedItems: false, dependentSchemas: {a: {prefixItems: [false]}}}` and
- *  `{unevaluatedItems: false, anyOf: [{properties: {a: false}}, {prefixItems: [false]}]}` both accept `[1]`. */
+ *  `{unevaluatedItems: false, anyOf: [{properties: {a: false}}, {prefixItems: [false]}]}` both accept `[1]`.
+ *  And `{contains: false}` refuses `[]`, as it should, but `{contains: false, prefixItems: [false]}` accepts it. */
 const ajvDiffers = (s: string) => (s.includes('"unevaluatedItems"') && /"(contains|dependentSchemas|anyOf|oneOf|if|not)"/.test(s))
-  || (s.includes('"unevaluatedProperties"') && s.includes('"dependentSchemas"'));
+  || (s.includes('"unevaluatedProperties"') && s.includes('"dependentSchemas"'))
+  || (s.includes('"contains"') && /"prefixItems":\[[^\]]*false/.test(s));
 
 propTest("a schema accepts what the reference validator accepts", { maxRuns: RUNS * 10 }, pinned(property(root, value, async (s, v, cx) => {
   let want: boolean;
