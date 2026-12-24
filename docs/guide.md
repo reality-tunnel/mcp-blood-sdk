@@ -311,6 +311,19 @@ The server listens on `127.0.0.1` and accepts only local `Host` and `Origin` val
 
 Clients that run in a browser, such as some hosts of [pages](#pages), are web pages of another origin. List each in `allowed_origins`, like `https://app.example.com`. The server then sends the headers (CORS) without which browsers keep the answers from them. Pages on your own machine need that too: list `http://localhost:8080`, for example.
 
+### Try a request
+
+With the [README server](../README.md#a-server) serving HTTP on port 3000, this calls `add` and returns `42` in the first text block. The method and tool name in the headers must match the body.
+
+```sh
+curl -sS http://127.0.0.1:3000/mcp \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/call' -H 'Mcp-Name: add' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add","arguments":{"a":19,"b":23},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"curl","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+With this HTTP server configured in Codex CLI 0.179.0, start it with `codex --enable mcp_2026_07_28`. Otherwise that version sends the older `initialize` request, which this SDK does not implement.
+
 ### Other HTTP paths
 
 Set `fallback: true` in `mcp.http.Config` to serve a page, health check or webhook on the same port. Add a direct dependency on `http` as in the [client manifest](../README.md#standalone-client), then implement this method in your `mcp.Handler` layer.
