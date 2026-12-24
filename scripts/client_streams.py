@@ -15,7 +15,10 @@ import threading
 import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from socket import SHUT_WR, create_connection, create_server, socket, timeout
+from socket import SHUT_WR, create_connection, create_server, timeout
+
+from servers import start
+from together import together
 
 CLIENT, SERVER = sys.argv[1:3]
 SUB = "io.modelcontextprotocol/subscriptionId"
@@ -96,17 +99,8 @@ class Proxy:
 
 @contextmanager
 def our_server():
-    with socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    server = subprocess.Popen([SERVER, str(port)], stderr=subprocess.DEVNULL)
+    server, port = start(SERVER)
     try:
-        for _ in range(100):
-            try:
-                create_connection(("127.0.0.1", port)).close()
-                break
-            except ConnectionRefusedError:
-                time.sleep(0.05)
         yield server, port
     finally:
         server.kill()
@@ -128,7 +122,7 @@ def test_listen_ours(server, port):
     check("and closes its connection", p.closed_early(b"subscriptions/listen", time.monotonic()), p.seen)
 
 
-def test_tasks_ours(port):
+def test_tasks_ours(_, port):
     url = f"http://127.0.0.1:{port}/mcp"
     slow = dict(tool="slow_compute", args={"seconds": 1, "label": "x"})
     r = run("task", url, how="call", **slow)
@@ -157,12 +151,15 @@ def test_tasks_ours(port):
     check("a tool that failed is a result", r.has("result The job failed"), r)
     r = run("task", url, tasks_on=True, tool="protocol_error_job", how="call")
     check("a request that failed is an error", r.code == 1 and "-32603" in r.err and "The job crashed" in r.err, r)
+
+
+def test_long_task_ours(_, port):
     p = Proxy(port)
     r = run("task", p.url, tasks_on=True, tool="slow_compute", args={"seconds": 14, "label": "long"}, how="call")
     check("a long task is listened to, not asked about", r.has("result Computed long") and p.count(b"subscriptions/listen") == 1 and p.count(b"tasks/get") <= 12, (r, p.count(b"tasks/get")))
 
 
-def test_events_ours(port):
+def test_events_ours(_, port):
     url = f"http://127.0.0.1:{port}/mcp"
     r = run("poll", url, name="clock.tick", list=True, times=4)
     check("event types are listed", r.has("type clock.tick true true true", "type polled.tick true false false"), r)
@@ -221,7 +218,7 @@ class Receiver(BaseHTTPRequestHandler):
         self.wfile.write(reply)
 
 
-def test_webhooks_ours(port):
+def test_webhooks_ours(_, port):
     url = f"http://127.0.0.1:{port}/mcp"
     first, second, other = (run("hook", url, secret_only=True).lines[0] for _ in range(3))
     check("secrets are new each time", first != second and re.fullmatch(r"whsec_[A-Za-z0-9+/]{43}=", first), first)
@@ -471,6 +468,8 @@ def test_listen_fakes():
         r = run("listen", s.url, tools=True)
         check("a message without end is cut off", r.code == 1 and "too large" in r.err, r)
 
+
+def test_listen_again():
     turns = []
 
     def flaky(h, m):
@@ -528,11 +527,12 @@ def tasks_that(get, listen=None, seed=None):
     return play
 
 
-def test_task_fakes():
-    def go(play, how="call", **more):
-        with fake(play) as s:
-            return run("task", s.url, tasks_on=True, how=how, tool="t", **more), s
+def go(play, how="call", **more):
+    with fake(play) as s:
+        return run("task", s.url, tasks_on=True, how=how, tool="t", **more), s
 
+
+def test_task_fakes():
     r, s = go(tasks_that(lambda n: DONE if n > 3 else task("working", pollIntervalMs=0)))
     gaps = [b[0] - a[0] for a, b in zip(s.asked, s.asked[1:])]
     check("a server cannot make the client hurry", r.has("result fine") and min(gaps) > 0.45, gaps)
@@ -553,14 +553,26 @@ def test_task_fakes():
           and s.count("tasks/get") == 1 and not s.count("tasks/cancel"), (r, s.count("tasks/get")))
     r, s = go(tasks_that(lambda n: None if n == 1 else DONE), how="wait", deaf=True, most=5000)
     check("a retry can finish within the wait limit", r.has("result fine") and s.count("tasks/get") == 2, r)
+
+
+def test_task_hangups():
     r, _ = go(tasks_that(lambda n: None if n in (1, 2) else DONE))
     check("a broken connection is not the end of a task", r.has("result fine"), r)
     r, s = go(tasks_that(lambda n: None))
     check("many are", r.code == 1 and s.count("tasks/get") == 5, (r, s.count("tasks/get")))
+
+
+def test_task_new_questions():
     r, s = go(tasks_that(lambda n: task("input_required", pollIntervalMs=1, inputRequests=question(f"q{n}"))), how="call")
     check("a question under ever new keys ends", r.code == 1 and "keeps asking" in r.err and s.count("tasks/update") == 16 and s.count("tasks/cancel") == 1, (r, s.count("tasks/update")))
+
+
+def test_task_same_question():
     r, s = go(tasks_that(lambda n: task("input_required", pollIntervalMs=1, inputRequests=question("q"))), how="call")
     check("the same question is answered once, and not waited for forever", r.code == 1 and s.count("tasks/update") == 1 and r.took < 25, r)
+
+
+def test_task_replies():
     r, s = go(tasks_that(lambda n: task("input_required", inputRequests=question("q", "sampling/createMessage"))))
     check("a question nobody can answer cancels the task", r.code == 1 and "cannot give: q" in r.err and s.count("tasks/cancel") == 1, r)
     r, _ = go(tasks_that(lambda n: {**DONE, "taskId": "other"}))
@@ -576,6 +588,8 @@ def test_task_fakes():
         r = run("task", s.url, how="call", tool="t")
         check("a task nobody asked for is an error", r.code == 1 and "unexpected result type task" in r.err and len(s.asked) == 1, r)
 
+
+def test_task_pushes():
     def pushes(h, m):
         h.stream()
         h.note(m, ACK, notifications={"taskIds": ["t 1"]})
@@ -669,6 +683,11 @@ def test_event_fakes():
         r = run("hook", s.url, name="n", url="https://example.com/h", secret="whsec_" + "A" * 32)
         check("a bad cursor fails the subscription", r.code == 1 and "cursor" in r.err, r)
 
+
+def test_event_beats():
+    beat = {"heartbeatMs": 1000}
+    event = dict(eventId="e1", name="n", timestamp="2026-01-01T00:00:00Z", data={"a": 1})
+
     def slow(h, m):
         h.stream()
         h.note(m, "events/active", cursor=f"at {m['params']['cursor']}", truncated=m["params"]["cursor"] is None, heartbeatMs=2500)
@@ -721,16 +740,22 @@ def test_event_fakes():
         check("a lifetime that makes no sense is an error", r.code == 1 and "how long it lasts" in r.err, r)
 
 
-test_listen_fakes()
-test_task_fakes()
-test_event_fakes()
-with our_server() as (server, port):
-    test_listen_ours(server, port)
-    test_tasks_ours(port)
-    test_events_ours(port)
-    test_webhooks_ours(port)
+def test_goodbye_ours(server, port):
     threading.Timer(1.0, server.send_signal, [signal.SIGTERM]).start()
     r = run("listen", f"http://127.0.0.1:{port}/mcp", tools=True)
     check("a server that stops says goodbye", r.has("ended by server"), r)
+
+
+def ours(test):
+    """A server for each, because they turn on faults in it and count what it holds."""
+    with our_server() as (server, port):
+        test(server, port)
+
+
+OURS = [test_listen_ours, test_tasks_ours, test_long_task_ours, test_events_ours, test_webhooks_ours, test_goodbye_ours]
+failures += together(
+    test_listen_fakes, test_listen_again, test_task_fakes, test_task_hangups, test_task_new_questions, test_task_same_question, test_task_replies,
+    test_task_pushes, test_event_fakes, test_event_beats, *((ours, t) for t in OURS),
+)
 print(f"{len(failures)} failed")
 sys.exit(1 if failures else 0)

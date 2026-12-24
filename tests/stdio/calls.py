@@ -69,15 +69,16 @@ for i in range(500):
 check("500 calls sleep at once", all(s.text(f"many{i}") == "slept" for i in range(500)) and time.monotonic() - start < 3, time.monotonic() - start)
 
 took = []
-for i in range(10):
+for i in range(20):
     s.call(f"l{i}", "listen", name=f"a{i}")
     time.sleep(0.13)
     start = time.monotonic()
     s.call(f"r{i}", "ring", name=f"a{i}")
     if s.text(f"l{i}") == "rung":
         took.append(s.answer(f"l{i}")[0] - start)
-# The driver looks around every 100 ms by itself, so one quick answer could be luck.
-check("signals wake the driver at once", len(took) == 10 and max(took) < 0.05, took)
+# The driver looks around every 100 ms by itself, so half of the answers would be this quick without being woken, and 17 of
+# 20 would be in one run of 800. A busy machine delays one or two.
+check("signals wake the driver at once", len(took) == 20 and sum(t < 0.05 for t in took) >= 17, took)
 
 s.call("early", "ring", name="b")
 s.text("early")

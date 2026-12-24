@@ -20,6 +20,9 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socket import AF_INET6, SHUT_WR, create_connection, socket
 
+from servers import free_port
+from together import together
+
 
 # The fake browser: `client_browser.py --browse MODE LOG URL`.
 
@@ -174,12 +177,6 @@ def check(name, ok, detail=""):
     print(("ok   " if ok else "FAIL ") + name + ("" if ok else f": {detail!r}"))
     if not ok:
         failures.append(name)
-
-
-def free_port():
-    with socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 class Home:
@@ -380,10 +377,9 @@ def test_crash(root):
 
 
 with tempfile.TemporaryDirectory() as tmp:
-    for test in [
+    failures += together(*((test, tmp) for test in [
         test_success, test_second_run, test_refusal, test_forged, test_noise, test_stalled, test_timeout, test_taken, test_no_browser, test_no_shell,
         test_files, test_crash,
-    ]:
-        test(tmp)
+    ]))
 print(f"{len(failures)} failed")
 sys.exit(1 if failures else 0)

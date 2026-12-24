@@ -19,6 +19,8 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from together import together
+
 CLIENT = sys.argv[1]
 JWT_BEARER = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 ID_JAG = "urn:ietf:params:oauth:token-type:id-jag"
@@ -397,12 +399,6 @@ def test_user():
         check(f"dpop={dpop}: the code is bound too", ("dpop_jkt" in s.visits[0]) == dpop and "code_challenge" in s.visits[0], s.visits[0])
 
 
-test_keys()
-test_client()
-test_workload()
-test_enterprise()
-test_dpop()
-test_nonces()
-test_user()
+failures += together(test_keys, test_client, test_workload, test_enterprise, test_dpop, test_nonces, test_user)
 print(f"{len(failures)} failed")
 sys.exit(1 if failures else 0)

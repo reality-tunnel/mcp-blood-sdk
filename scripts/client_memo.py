@@ -12,6 +12,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from together import together
+
 CLIENT = sys.argv[1]
 failures = []
 
@@ -191,8 +193,5 @@ def test_limits():
     check("and the next one more", r.said[1] == "within 5000 slow: done", r.said)
 
 
-test_decoding()
-test_memory()
-test_promises()
-test_limits()
+failures += together(test_decoding, test_memory, test_promises, test_limits)
 sys.exit(f"{len(failures)} failed" if failures else 0)

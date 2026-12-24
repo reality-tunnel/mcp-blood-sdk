@@ -13,8 +13,9 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
+
+from together import together
 
 
 # The servers
@@ -197,7 +198,10 @@ def meet(name, scenario="local/eight", **env):
     with tempfile.TemporaryDirectory() as dir:
         r = run(scenario, [sys.executable, os.path.abspath(__file__), "--fake", name, dir], **env)
         r.files = {f: open(os.path.join(dir, f)).read().splitlines() for f in os.listdir(dir)}
-    left = [p for p in map(int, r.files.get("pids", [])) if alive(p)]
+    # Whoever inherits an orphan has to collect it, which takes a moment after the kill.
+    end = time.monotonic() + 3
+    while (left := [p for p in map(int, r.files.get("pids", [])) if alive(p)]) and time.monotonic() < end:
+        time.sleep(0.01)
     check(f"{name}: no process is left", not left, left)
     r.got = [json.loads(line) for line in r.files.get("got", [])]
     return r
@@ -228,6 +232,9 @@ def test_broken_servers():
     fails("killed", "ended by signal 9")
     fails("half-answer", "ended with exit code 0")
     fails("close-output", "closed its output")
+
+
+def test_broken_streams():
     r = meet("close-input", "local/retry", QUIET_MS="700")
     check("close-input: is noticed at the next message", "said nothing" in r.lines[0] and all("closed its input" in l for l in r.lines[1:]) and len(r.lines) == 3, r.lines)
     r = fails("garbage", "something other than JSON-RPC")
@@ -246,6 +253,9 @@ def test_timeouts():
     check("late: both were cancelled by id", r.got[:5] == [["tools/call", 1, None], ["notifications/cancelled", None, 1], ["tools/call", 2, None], ["notifications/cancelled", None, 2], ["tools/call", 3, None]], r.got)
     r = meet("chatty", "local/retry", QUIET_MS="1000", TOTAL_MS="1500")
     check("chatty: progress puts off one limit but not the other", "took longer than 1500 ms" in [l for l in r.lines if l.startswith("failed ")][0], r.lines)
+
+
+def test_deaf():
     r = meet("deaf", "local/big", QUIET_MS="1500")
     check("deaf: four calls of 3 MB give up", len(r.lines) == 4 and all("said nothing" in l for l in r.lines) and r.took < 6, (r.lines, r.took))
 
@@ -293,7 +303,6 @@ def test_tools():
     check("tools lists them", "greet: " in r.stdout and r.returncode == 0, (r.stdout, r.stderr))
 
 
-for test in [test_own_server, test_broken_servers, test_timeouts, test_full_pipes, test_routing, test_life] + ([test_tools] if TOOLS else []):
-    test()
+failures += together(test_own_server, test_broken_servers, test_broken_streams, test_timeouts, test_deaf, test_full_pipes, test_routing, test_life, *([test_tools] if TOOLS else []))
 print(f"{len(failures)} failed")
 sys.exit(1 if failures else 0)

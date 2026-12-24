@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Points the client at MCP servers and authorization servers that mean harm.
 
-usage: client_hostile.py path/to/conformance-client [SEED]
+usage: client_hostile.py path/to/conformance-client [SEED [RUNS]]   With RUNS, only that many runs among spoiled documents
 
 Whatever they say, the client ends every call, asks the user no more often than it must, repeats
 nothing that could trick a terminal, and shows its secrets to nobody else. "Nobody else" is the
@@ -18,11 +18,13 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CLIENT = sys.argv[1]
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+RUNS = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 SECRET = "SECRET-"
 failures = []
 
@@ -419,12 +421,14 @@ def fuzz(seed):
     wrong = common(r, 300)
     late = sum(b" ok " in x for x in r.lines[200:])
     if len(wins) < 30 or late < 5:
-        wrong.append(f"{len(wins)} calls got through, {late} of them among the last 100: something sticks")
+        said = Counter(x.split(b" ", 1)[1][:160] for x in r.lines[200:]).most_common(4)
+        wrong.append(f"{len(wins)} calls got through, {late} of them among the last 100: something sticks. They said {said}")
     return f"300 calls among spoiled documents, seed {seed} ({len(wins)} got through)", wrong
 
 
-with ThreadPoolExecutor(8) as pool:
-    jobs = [pool.submit(slow, c) for c in SLOW] + [pool.submit(one_fixed, c) for c in FIXED] + [pool.submit(switch), pool.submit(registered)] + [pool.submit(recovers, *c) for c in BAD_ONCE] + [pool.submit(fuzz, SEED + i) for i in range(6)]
+# The slow ones mostly wait, and come first, because nothing here can end before they do.
+with ThreadPoolExecutor(12) as pool:
+    jobs = [pool.submit(fuzz, SEED + i) for i in range(RUNS)] if RUNS else [pool.submit(slow, c) for c in SLOW] + [pool.submit(one_fixed, c) for c in FIXED] + [pool.submit(switch), pool.submit(registered)] + [pool.submit(recovers, *c) for c in BAD_ONCE] + [pool.submit(fuzz, SEED + i) for i in range(6)]
     for j in jobs:
         what, bad = j.result()
         check(what, not bad, "; ".join(bad))

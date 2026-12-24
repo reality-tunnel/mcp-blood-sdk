@@ -6,6 +6,7 @@ usage: tokens.py path/to/gate
 """
 
 import base64
+import itertools
 import json
 import os
 import random
@@ -17,7 +18,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from probe import Server, body_of, json_of, post, raw, status_of
+from probe import Server, body_of, json_of, post, raw, status_of, together
 
 GATE = sys.argv[1]
 HERE = "https://gate.example/mcp"
@@ -48,11 +49,11 @@ class Key:
         "EdDSA": ["-algorithm", "ED25519"],
         "RS256": ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
     }
-    made = 0
+    made = itertools.count(1)
 
     def __init__(self, alg, bits=None):
-        Key.made += 1
-        self.alg, self.kid, self.path = alg, f"k{Key.made}", os.path.join(tmp.name, f"k{Key.made}")
+        self.alg, self.kid = alg, f"k{next(Key.made)}"
+        self.path = os.path.join(tmp.name, self.kid)
         how = Key.HOW["RS256" if alg == "PS256" else alg]
         openssl("genpkey", *(how if bits is None else [*how[:-1], f"rsa_keygen_bits:{bits}"]), "-out", self.path)
         der = openssl("pkey", "-in", self.path, "-pubout", "-outform", "DER")
@@ -69,7 +70,7 @@ class Key:
     def sign(self, text, alg=None):
         alg = alg or self.alg
         if alg == "EdDSA":
-            path = os.path.join(tmp.name, "text")
+            path = f"{self.path}-text"
             open(path, "wb").write(text)
             return openssl("pkeyutl", "-sign", "-inkey", self.path, "-rawin", "-in", path)
         pss = ["-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:32"] if alg == "PS256" else []
@@ -237,6 +238,10 @@ def test_keys():
         check("it needs no authorization server afterwards", status_of(ask(server.port, issuer.token(key, sub="bob"))) == 200)
     finally:
         server.stop()
+
+
+def test_made_up_keys():
+    key = Key("ES256")
     # Everybody can make up a token with the name of a key that is not known yet, and that must not cost a thread.
     issuer = Issuer(key)
     server = Server(GATE, extra=["--tokens", issuer.base])
@@ -264,7 +269,11 @@ def test_keys():
         check("made-up tokens hold up one thread at most", first == 200 and slow <= 1 and ok == 200 and waited < 1, (first, slow, ok, waited))
     finally:
         server.stop()
-    # Nor when there are no keys at all, after the first try.
+
+
+def test_no_keys():
+    key = Key("ES256")
+    # Callers do not cost a thread each when there are no keys at all, after the first try.
     issuer = Issuer(key, jwks_uri=None)
     server = Server(GATE, extra=["--tokens", issuer.base])
     try:
@@ -304,7 +313,5 @@ def test_rate():
         server.stop()
 
 
-test_tokens()
-test_keys()
-test_rate()
+failures += together(test_made_up_keys, test_tokens, test_keys, test_no_keys, test_rate)
 sys.exit(f"{len(failures)} failed" if failures else 0)
