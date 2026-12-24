@@ -6,6 +6,7 @@ usage: e2e.py path/to/conformance-server [http | stdio]
 
 import asyncio
 import json
+import resource
 import signal
 import socket
 import subprocess
@@ -592,7 +593,9 @@ def test_stdio():
 
 
 def run_http():
-    server, port = start(SERVER)
+    # As the guide says for more than 900 connections: outside Linux, a server has to be told how many files it may open.
+    files = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    server, port = start(SERVER, **({} if sys.platform == "linux" else {"MCP_FILE_LIMIT": str(min(files, 90_000))}))
     try:
         test_http(port)
         streams = test_subscriptions(port)
