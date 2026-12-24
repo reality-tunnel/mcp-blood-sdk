@@ -104,6 +104,8 @@ It is done this way because of what Blood 0.0.21 allows. A package from outside 
 | `scripts/previous.sh` | Changes that break the example programs of the last release |
 | `scripts/refused.sh` | Mistakes with derived tools that compile, or that the compiler does not explain |
 
+`just durable` runs the restart checks and the task and event scenarios with a private journal per server. Its webhook backlog check uses the model's 50 ms tick. The in-memory check uses 5 ms. Each tick publishes seven events. Both checks require 100 distinct attempts during an outage, deliveries spanning more than 400 sequence numbers after recovery, no duplicate or lost pending messages and no gap. Run `MCP_BACKLOG_TICK_MS=5 just durable` to stress the journal at the higher rate. On busy disks the producer can outrun delivery and exhaust the bounded replay log. Test the expected event rate and outage length on the deployment filesystem.
+
 `just events-suite` fetches the pinned commit in a temporary bare repository and exports it to `build/events-<commit>`. The cache contains plain files so checkout tools see only the SDK repository. Run `scripts/test-events-build.sh` to check a cold build and a second run with Git transfers disabled. The old `build/events-suite` checkout, if present, is left alone.
 
 A new model or script should be seen to fail first: plant the bug it is for in a copy.

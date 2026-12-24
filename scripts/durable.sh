@@ -18,7 +18,9 @@ run_durable python3 scripts/client_streams.py build/conformance-client "$MCP_SER
 run_durable python3 scripts/client_both.py build/conformance-client "$MCP_SERVER"
 run_durable python3 scripts/stalled_stream.py "$MCP_SERVER" 47401 25
 run_durable npm --prefix tests/tear run tasks
-run_durable npm --prefix tests/tear run webhooks
+# Each tick writes seven events. At 5 ms a busy journal can exhaust the bounded
+# replay log during the outage. Keep the ordinary webhook model's 50 ms tick.
+run_durable env MCP_BACKLOG_TICK_MS="${MCP_BACKLOG_TICK_MS:-50}" npm --prefix tests/tear run webhooks
 run_durable scripts/conformance.sh "$MCP_SERVER" build/results-durable
 run_durable scripts/events.sh "$MCP_SERVER" "$1" build/events-durable
 code=0

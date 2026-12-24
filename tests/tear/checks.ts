@@ -75,31 +75,42 @@ async function many(): Promise<boolean> {
 
 /** An endpoint that is down while 100 messages and more pile up for it. Once it is back it gets every event, once. */
 async function backlog(): Promise<boolean> {
-  process.env.MCP_TICK_MS = "5";
+  process.env.MCP_TICK_MS = process.env.MCP_BACKLOG_TICK_MS ?? "5";
+  const slower = Number(process.env.MCP_TICK_MS) > 5;
   const s = await startHttp();
   let down = true;
   const taken: number[] = [];
   const held = new Set<number>();
-  const ends = await receiver((d) => { if (down) held.add(d.body.data.count); else taken.push(d.body.data.count); void d.answer(down ? "fail" : "ok"); });
+  let gaps = 0;
+  const ends = await receiver((d) => {
+    const count = d.body.data?.count;
+    if (!Number.isSafeInteger(count)) gaps++;
+    else if (down) held.add(count);
+    else taken.push(count);
+    void d.answer(down ? "fail" : "ok");
+  });
   await control(s.port, "allow_callback_origin", { origin: ends.base });
   await control(s.port, "webhook_retry", { op: "configure", url: `${ends.base}/b`, maxAttempts: 1000, maxElapsedMs: 60_000, retryGapMs: 200 });
   await subscribe(s.port, `${ends.base}/b`, secretOf(1));
-  // Keep both observation windows. Ordered journal writes on a busy disk can
-  // take longer, so allow progress up to a deadline within the retry policy.
+  // Keep the in-memory stress run at 5 ms and its original observation windows.
+  // The slower journal fixture must fill the same outbox within the retry window.
   await pause(3000);
-  await until(() => held.size >= 100, 15_000);
+  if (slower) await until(() => held.size >= 100, 15_000);
   down = false;
   const first = Math.min(...held);
   await pause(4000);
-  await until(() => taken.length > 400 && Math.max(...taken) - first > 400, 25_000);
+  if (slower) {
+    await until(() => taken.length > 400 && Math.max(...taken) - first > 400, 25_000);
+  }
   const seen = new Set(taken);
   const last = Math.max(...taken);
   // The newest may still be on their way.
   const missing = Array.from({ length: Math.max(0, last - 100 - first) }, (_, i) => first + i).filter((n) => !seen.has(n));
-  console.log(`backlog: ${held.size} piled up, then ${taken.length} came, ${taken.length - seen.size} of them twice, ${missing.length} never, counts ${first} to ${last}`);
+  const lost = [...held].filter((n) => !seen.has(n));
+  console.log(`backlog: ${held.size} piled up, then ${taken.length} came, ${taken.length - seen.size} of them twice, ${missing.length} never, ${gaps} gaps, ${lost.length} held but lost, counts ${first} to ${last}`);
   ends.close();
   const code = await s.stop();
-  return code === 0 && held.size >= 100 && last - first > 400 && taken.length === seen.size && missing.length === 0;
+  return code === 0 && held.size >= 100 && last - first > 400 && taken.length === seen.size && missing.length === 0 && gaps === 0 && lost.length === 0;
 }
 
 /** Endpoints that never answer their challenge hold requests up, but not the server, and only so many. */
