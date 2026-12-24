@@ -21,6 +21,8 @@ flowchart LR
 
 Both transports do only this much, so a feature that works over one works over the other.
 
+A stdio client can reuse a request ID as soon as it reads the answer. Each job gets a fresh internal key before a worker sees it. The resumer queues that key for removal before sending the final frame, even if the original worker has yet to record the wait. A late worker can only touch its own key. Over HTTP, each call has its own output channel and the keeper reads it when the key arrives, so the resumer sends the frame first.
+
 ## Threads
 
 A handler blocks its thread, and a process has a few hundred at most. So threads go to requests that are running, and to nothing else.

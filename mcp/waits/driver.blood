@@ -387,9 +387,12 @@ priv fn resume_calls(options: Options, p: Parking)
         let out = std.sync.Sink.share(cx.out)
         let end = conclude(call, options, p, move cx, .Some(key))
         if !(end is .Held(_)) {
+            // A stdio client may reuse its ID the instant it sees the answer.
+            // The HTTP keeper, on the other hand, reads the frame when it gets the key.
+            if p.shared_output { let _ = p.settled.send(key) }
             if move end is .Answered(a) { let _ = out.send(.Final(a)) }
             leave(p, key)
-            let _ = p.settled.send(key)
+            if !p.shared_output { let _ = p.settled.send(key) }
             ring(p.bell)
         }
         std.sync.Sink.release(move out)

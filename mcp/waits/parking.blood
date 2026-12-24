@@ -16,6 +16,7 @@ priv const MAX_PARKED: u64 = 20_000
 /// The calls of one transport that are waiting.
 pub struct Parking {
     priv fetch_sockets: u64,
+    priv shared_output: bool,
     priv inbox: std.sync.Channel<Order>,
     /// Calls whose wait is over.
     priv ready: std.sync.Channel<Parked>,
@@ -55,9 +56,11 @@ priv linear struct Parked {
     timeout_ns: u64,
 }
 
-pub fn Parking.new(fetch_sockets: u64 = std.u64.MAX) -> Parking {
+/// With one shared output stream, publish the settled key before the answer.
+/// With one output per call, the key tells the transport that an answer is ready to read.
+pub fn Parking.new(fetch_sockets: u64 = std.u64.MAX, shared_output: bool = false) -> Parking {
     Parking {
-        fetch_sockets,
+        fetch_sockets, shared_output,
         inbox: std.sync.Channel.unbounded<Order>(),
         ready: std.sync.Channel.unbounded<Parked>(),
         settled: std.sync.Channel.unbounded<u64>(),
@@ -142,14 +145,18 @@ priv fn drop_errands(move errands: Vec<Errand>) {
     }
 }
 
+/// Obtain a fresh key in advance when a transport needs to track the request
+/// before the handler can start. Pass it to `answer` once, on this same Parking.
+pub fn Parking.fresh_key(p: Parking) -> u64 { p.next_key.fetch_add(1, .Relaxed) }
+
 /// Makes room for a call, or keeps the room it has. Nothing if there is none.
-priv fn reserve(p: Parking, held: Option<u64>) -> Option<u64> {
-    let key = held ?? p.next_key.fetch_add(1, .Relaxed)
+priv fn reserve(p: Parking, held: Option<u64>, fresh: Option<u64> = .None) -> Option<u64> {
+    let key = held ?? (fresh ?? p.fresh_key())
     p.live.with { mut l =>
         if l.closing { return .None }
         if held is .None {
             if l.keys.len() >= MAX_PARKED { return .None }
-            let _ = l.keys.insert(key)
+            if !l.keys.insert(key) { return .None }
         }
         .Some(key)
     }

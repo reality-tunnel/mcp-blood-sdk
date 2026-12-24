@@ -66,6 +66,7 @@ e2e-http: build
 
 e2e-stdio: build
     python3 scripts/e2e.py {{server}} stdio
+    python3 scripts/stdio_reuse.py {{server}} 1000
 
 e2e-client: build
     python3 scripts/client_e2e.py {{client}} {{server}}
