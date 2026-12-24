@@ -1,0 +1,356 @@
+namespace crashcheck
+
+/// What a store promises about changes it has confirmed.
+@derive(Copy, Eq)
+pub enum Promise {
+    /// A confirmed change survives everything.
+    Confirmed,
+    /// A power cut may take the newest confirmed changes, but only the newest, in order.
+    /// Survives a kill like `Confirmed`.
+    InOrder,
+}
+
+@derive(Copy)
+pub struct Options {
+    pub promise: Promise = Promise.Confirmed,
+    /// Power cuts tried at each point, each leaving other sectors and names behind.
+    pub seeds: u64 = 8,
+    /// Feeds clock and randomness of the program.
+    pub world_seed: u64 = 1,
+    /// A sync only orders writes and does not make them last, like `F_BARRIERFSYNC` on macOS.
+    pub weak_ordered_sync: bool = false,
+    /// A 512-byte sector may be half written.
+    pub half_sectors: bool = false,
+    /// Also cut the power while the program recovers from the first cut.
+    pub cut_recovery: bool = true,
+    /// Also fail single writes and syncs, and fill the disk.
+    pub bad_disk: bool = true,
+    /// What a restart after a kill has shown must also survive a later power cut, confirmed or not.
+    /// Few stores promise this: SQLite does not.
+    pub seen_lasts: bool = false,
+    /// Try only each `shards`th place, from `shard` on. `test "..." (seed: u64)` with
+    /// `shard: seed, shards: 8` spreads the work over eight tests.
+    pub shard: u64 = 0,
+    pub shards: u64 = 1,
+    /// Stop after this many broken worlds.
+    pub enough: u64 = 200,
+}
+
+@derive(Copy, Eq)
+pub enum Fault {
+    /// Power is lost before or after change number `at` of the disk, or after the end if 0.
+    Cut { at: u64, before: bool },
+    /// The process is killed there. The disk keeps everything.
+    Kill { at: u64, before: bool },
+    /// Write, sync or truncate number `at` fails. `lost`: a failed sync drops what it had to write.
+    Error { at: u64, lost: bool },
+    /// Write number `at` stores a part and fails.
+    Short { at: u64 },
+    /// The disk holds no more than this.
+    Full { bytes: u64 },
+}
+
+/// One world. The same world always ends the same way.
+@derive(Copy)
+pub struct Case {
+    pub fault: Fault,
+    pub seed: u64,
+    /// Cut the power again before change number `again` of the recovery, if not 0.
+    pub again: u64 = 0,
+}
+
+pub fn Case.name(c: Case) -> str {
+    let fault = match c.fault {
+        .Cut { at, before } => "cut-$at-${if before { "before" } else { "after" }}",
+        .Kill { at, before } => "kill-$at-${if before { "before" } else { "after" }}",
+        .Error { at, lost } => "error-$at-${if lost { "lost" } else { "kept" }}",
+        .Short { at } => "short-$at-0",
+        .Full { bytes } => "full-$bytes-0",
+    }
+    "$fault-${c.seed}-${c.again}"
+}
+
+/// Reads what `Case.name` wrote.
+pub fn Case.parse(s: str) -> Option<Case> {
+    let p = s.split("-")
+    if p.len() != 5 { return .None }
+    let at = (try std.num.parse_u64(p[1])).ok()?
+    let seed = (try std.num.parse_u64(p[3])).ok()?
+    let again = (try std.num.parse_u64(p[4])).ok()?
+    let before = p[2] == "before"
+    let fault: Fault = if p[0] == "cut" { .Cut { at, before } }
+        else if p[0] == "kill" { .Kill { at, before } }
+        else if p[0] == "error" { .Error { at, lost: p[2] == "lost" } }
+        else if p[0] == "short" { .Short { at } }
+        else if p[0] == "full" { .Full { bytes: at } }
+        else { return .None }
+    .Some(Case { fault, seed, again })
+}
+
+pub struct Broken {
+    pub case: Case,
+    pub why: str,
+    pub got: str,
+    /// Every state the program began, the first being the empty store's.
+    pub states: Vec<str>,
+    pub acked: u64,
+    /// What reached the disk until then.
+    pub ops: Vec<str>,
+}
+
+pub struct Report {
+    /// Changes of the disk in an undisturbed run.
+    pub changes: u64,
+    pub worlds: u64,
+    /// States confirmed in an undisturbed run, without the first.
+    pub confirmed: u64,
+    pub broken: Vec<Broken>,
+}
+
+priv fn disk(op: std.sim.SimOp) needs { std.sim.Disk } { let _ = try std.sim.Disk.run(op) }
+
+priv fn seen_changes() -> (u64, bool) needs { std.sim.Disk } {
+    match (try std.sim.Disk.run(.CutState)) {
+        .Ok(.Cut { edges, hit }) => (edges, hit),
+        _ => (0, false),
+    }
+}
+
+priv fn standing(o: Options) -> std.sim.SimFsFaults {
+    std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: o.weak_ordered_sync, subsector_tear: o.half_sectors }
+}
+
+priv fn start(o: Options, first: str) needs { std.sim.Disk, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, Notes } {
+    disk(.Reset)
+    std.sim.Env.seed(o.world_seed)
+    Notes.reset(first)
+    std.sim.Disk.faults(standing(o))
+}
+
+/// A program that exits while it starts has not opened its store.
+priv fn restart() -> Result<str, Refused> needs { Notes, Subject } {
+    Notes.rise()
+    let found = try Subject.recover()
+    if !Notes.alive() { return .Err(Refused { why: "it exits" }) }
+    move found
+}
+
+/// Runs one world. Returns whether its fault struck, and what broke.
+priv fn play(c: Case, o: Options, first: str, changes: u64) -> (bool, Option<Broken>) needs {
+    std.sim.Disk, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, Notes, Subject,
+} {
+    start(o, first)
+    let faults = standing(o)
+    match c.fault {
+        .Cut { at, before } | .Kill { at, before } => disk(.Cut { at, before }),
+        .Error { at, lost } => { faults.eio_at = at; faults.drop_dirty_on_sync_eio = lost },
+        .Short { at } => faults.short_write_at = at,
+        .Full { bytes } => faults.space = bytes,
+    }
+    std.sim.Disk.faults(faults)
+    Subject.work()
+    let struck = match c.fault {
+        .Cut { at, .. } | .Kill { at, .. } => at == 0 || seen_changes().1,
+        _ => Notes.ops().any({ l => l.ends_with(" FAILED") }),
+    }
+    let killed = c.fault is .Kill { .. }
+    if killed { disk(.Cut { at: 0, before: false }) } else { disk(.CutCrash { seed: c.seed }) }
+    std.sim.Disk.faults(standing(o))
+    let states = Notes.states()
+    let acked = Notes.acked()
+    Notes.op(if killed { "--- killed ---" } else { "--- power cut ---" })
+    if c.again != 0 {
+        disk(.Cut { at: c.again, before: true })
+        let _ = restart()
+        if !seen_changes().1 { return (false, .None) }
+        disk(.CutCrash { seed: c.seed + 1 })
+        Notes.op("--- power cut while it recovers ---")
+    }
+    let found = restart()
+    let ops = Notes.ops()
+    let got: str = ""
+    match move found {
+        .Ok(s) => got = move s,
+        .Err(e) => return (struck, .Some(Broken { case: c, why: "the store does not open: ${e.why}", got: "", states, acked, ops })),
+    }
+    let from = if o.promise is .InOrder && !killed { 0 } else { acked }
+    let known = false
+    for i in from..states.len() { if states[i] == got { known = true } }
+    if !known {
+        let why = "a state that never was"
+        for i in 0..from { if states[i] == got { why = "a confirmed change is gone" } }
+        return (struck, .Some(Broken { case: c, why, got, states, acked, ops }))
+    }
+    // What a restart has shown to somebody may not vanish afterwards.
+    disk(.CutCrash { seed: c.seed + 2 })
+    let later = restart()
+    let same = if later is .Ok(s) { s == got } else { false }
+    if !same && o.seen_lasts && !(o.promise is .InOrder) {
+        let now = match later { .Ok(s) => s.clone(), .Err(e) => "does not open: ${e.why}" }
+        return (struck, .Some(Broken { case: c, why: "seen after the restart, gone after a power cut", got: now, states, acked, ops }))
+    }
+    if c.seed > 3 || c.again != 0 { return (struck, .None) }
+    // The restarted program has to work as well as a new one.
+    let base: str = ""
+    match move later {
+        .Ok(s) => base = move s,
+        .Err(e) => return (struck, .Some(Broken { case: c, why: "the store does not open again: ${e.why}", got: "", states, acked, ops })),
+    }
+    Notes.reset(base)
+    for l in ops { Notes.op(l) }
+    Notes.op("--- restart ---")
+    // Somewhere in the middle, or a later cleanup could hide the damage.
+    let place = std.hash.mix64(c.seed * 1_000 + (match c.fault { .Cut { at, .. } | .Kill { at, .. } | .Error { at, .. } | .Short { at } => at, .Full { bytes } => bytes }))
+    if c.seed != 0 { disk(.Cut { at: 1 + place % std.num.max(changes, 1), before: true }) }
+    Subject.work()
+    disk(.CutCrash { seed: c.seed + 3 })
+    let states2 = Notes.states()
+    let acked2 = Notes.acked()
+    let ops2 = Notes.ops()
+    let last = restart()
+    let end = match last { .Ok(s) => s.clone(), .Err(e) => "does not open: ${e.why}" }
+    let floor = if o.promise is .InOrder { 0 } else { acked2 }
+    for i in floor..states2.len() { if states2[i] == end { return (struck, .None) } }
+    (struck, .Some(Broken { case: c, why: "lost in the second life", got: end, states: states2, acked: acked2, ops: ops2 }))
+}
+
+/// Changes of the disk while recovering from `c`.
+priv fn recovery_changes(c: Case, o: Options, first: str) -> u64 needs {
+    std.sim.Disk, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, Notes, Subject,
+} {
+    start(o, first)
+    if c.fault is .Cut { at, before } { disk(.Cut { at, before }) }
+    Subject.work()
+    disk(.CutCrash { seed: c.seed })
+    std.sim.Disk.faults(standing(o))
+    disk(.Cut { at: 0, before: false })
+    let _ = restart()
+    seen_changes().0
+}
+
+priv fn note(mut r: Report, move result: (bool, Option<Broken>)) -> bool {
+    let (struck, broken) = move result
+    if struck { r.worlds += 1 }
+    if move broken is .Some(b) { r.broken.push(move b) }
+    struck
+}
+
+/// Every world there is with `o`.
+pub fn run(o: Options) -> Report needs {
+    std.sim.Disk, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, Notes, Subject,
+} {
+    let r = Report { changes: 0, worlds: 0, confirmed: 0, broken: [] }
+    start(o, "")
+    let opened = restart()
+    let first: str = ""
+    if move opened is .Ok(s) { first = move s } else {
+        r.broken.push(Broken { case: Case { fault: .Cut { at: 0, before: false }, seed: 0 }, why: "the store does not open on an empty disk", got: "", states: [], acked: 0, ops: Notes.ops() })
+        return r
+    }
+    start(o, first)
+    disk(.Cut { at: 0, before: false })
+    Subject.work()
+    r.changes = seen_changes().0
+    r.confirmed = Notes.acked()
+    for at in 0..=r.changes {
+        for before in [true, false] {
+            if (at == 0 && before) || (at * 2 + (if before { 1 } else { 0 })) % o.shards != o.shard { continue }
+            if r.broken.len() >= o.enough { return r }
+            for seed in 0..o.seeds {
+                // The power goes later, after somebody has seen what the restart found.
+                let _ = note(mut r, play(Case { fault: .Kill { at, before }, seed }, o, first, r.changes))
+                let c = Case { fault: .Cut { at, before }, seed }
+                let _ = note(mut r, play(c, o, first, r.changes))
+                if o.cut_recovery && seed < 2 {
+                    for again in 1..=recovery_changes(c, o, first) {
+                        let _ = note(mut r, play(Case { again, ..c }, o, first, r.changes))
+                    }
+                }
+            }
+        }
+    }
+    if o.bad_disk {
+        for at in 1..=r.changes {
+            if r.broken.len() >= o.enough { return r }
+            if at % o.shards != o.shard { continue }
+            for seed in 0..2 {
+                let _ = note(mut r, play(Case { fault: .Error { at, lost: false }, seed }, o, first, r.changes))
+                let _ = note(mut r, play(Case { fault: .Error { at, lost: true }, seed }, o, first, r.changes))
+                let _ = note(mut r, play(Case { fault: .Short { at }, seed }, o, first, r.changes))
+            }
+        }
+        start(o, first)
+        Subject.work()
+        let size: u64 = 0
+        if (try std.sim.Disk.run(.Dump)) is .Ok(.Files { files }) { for f in files { size += f.1.len() } }
+        for i in 1..=32 {
+            if i % o.shards != o.shard { continue }
+            let _ = note(mut r, play(Case { fault: .Full { bytes: std.num.max(size * i / 32, 1) }, seed: i }, o, first, r.changes))
+        }
+    }
+    r
+}
+
+/// Runs a single world again, by the name in the report.
+pub fn replay(name: str, o: Options) -> Option<Broken> needs {
+    std.sim.Disk, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, Notes, Subject,
+} {
+    let c = Case.parse(name)?
+    start(o, "")
+    let first = restart().ok()?
+    start(o, first)
+    disk(.Cut { at: 0, before: false })
+    Subject.work()
+    let changes = seen_changes().0
+    let (_struck, broken) = play(c, o, first, changes)
+    broken
+}
+
+priv fn short(s: str) -> str { if s.len() > 300 { "${s[..200]}... (${s.len()} bytes)" } else { s.clone() } }
+
+pub fn Broken.render(b: Broken) -> str {
+    let out = "${b.case.name()}: ${b.why}\n"
+    for i in 0..b.states.len() {
+        let mark = if i <= b.acked { "confirmed" } else { "begun    " }
+        out.push("    $mark ${short(b.states[i])}\n")
+    }
+    if !b.why.starts_with("the store does not open") { out.push("    found     ${if b.got.is_empty() { "(nothing)" } else { short(b.got) }}\n") }
+    let n = b.ops.len()
+    out.push("    last on the disk:\n")
+    for i in (if n > 14 { n - 14 } else { 0 })..n { out.push("      ${b.ops[i]}\n") }
+    out
+}
+
+/// One line of numbers, then the shortest history of each kind of failure.
+pub fn Report.render(r: Report) -> str {
+    let out = "${r.worlds} worlds, ${r.changes} changes of the disk, ${r.confirmed} confirmed states, ${r.broken.len()} broken\n"
+    let kinds: Vec<str> = []
+    for b in r.broken { if !kinds.contains(b.why) { kinds.push(b.why.clone()) } }
+    for k in kinds {
+        let n: u64 = 0
+        let best: u64 = 0
+        let found = false
+        for i in 0..r.broken.len() {
+            if r.broken[i].why != k { continue }
+            n += 1
+            if !found || r.broken[i].states.len() < r.broken[best].states.len() { best = i; found = true }
+        }
+        out.push("$n times ${r.broken[best].render()}")
+        let names = [b.case.name() for b in r.broken if b.why == k]
+        names.truncate(12)
+        out.push("    worlds: ${std.text.join(names, " ")}\n")
+    }
+    out
+}
+
+/// Fails the test with the report unless every world kept the promise, and something was confirmed.
+pub fn Report.assert_ok(r: Report) needs { std.test.Asserts } {
+    if r.confirmed == 0 { std.test.fail_msg("nothing was confirmed, so nothing was checked") }
+    if !r.broken.is_empty() { std.test.fail_msg(r.render()) }
+}
+
+/// Like `assert_ok`, but lets failures pass whose `why` is one of `known`. Everything else still fails the test.
+pub fn Report.assert_only(move r: Report, known: [str]) needs { std.test.Asserts } {
+    r.broken.retain { b => !known.any({ k => k == b.why }) }
+    r.assert_ok()
+}

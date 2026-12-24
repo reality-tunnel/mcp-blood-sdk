@@ -1,0 +1,11 @@
+namespace crash
+
+/// Blood's kv refuses to open after a power cut that left a hole in a record nobody had confirmed. That is
+/// known, and journaling file systems hide it. Everything else has to hold.
+priv const KNOWN: str = "the store does not open: CannotOpen"
+
+test "a server keeps what it confirmed, whatever happens to the machine" (seed: u64) {
+    provide { crashcheck.World, Ids.Kept, Server(40) } {
+        crashcheck.run(.{ shard: seed, shards: 8, seeds: 4, seen_lasts: true }).assert_only([KNOWN])
+    }
+}

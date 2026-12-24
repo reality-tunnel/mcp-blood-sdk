@@ -1,0 +1,28 @@
+/// What a client holds must stay true after a power cut that takes the newest events.
+namespace crash
+
+priv fn emit(id: str) needs { mcp.EventLog } { mcp.EventLog.append(mcp.Event { name: "alert", data: "{}", id: id.clone() }) }
+
+/// The client has read up to `e1`. The power goes, `e1` may be gone, and `new` happens.
+/// Returns whether `e1` was lost, and whether the client then learns of `new` or of a gap.
+pub fn after_cut(seed: u64) -> (bool, bool) needs {
+    std.sim.Disk, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random,
+} fails { durable.OpenError } {
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true })
+    let held: str = ""
+    provide { durable.Store("/srv"), mcp.EventLog.Stored } {
+        emit("e0")
+        emit("e1")
+        held = mcp.EventLog.head()
+        // The power goes while the server runs, so closing the store no longer syncs.
+        let _ = try std.sim.Disk.run(.Cut { at: 1, before: true })
+    }
+    let _ = try std.sim.Disk.run(.CutCrash { seed })
+    provide { durable.Store("/srv"), mcp.EventLog.Stored } {
+        let start = "${held.split(".")[0]}.0"
+        let lost = !mcp.EventLog.read(start, 10).items.any({ l => l.event.id == "e1" })
+        emit("new")
+        let page = mcp.EventLog.read(held, 10)
+        (lost, page.lost || page.items.any({ l => l.event.id == "new" }))
+    }
+}

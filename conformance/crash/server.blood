@@ -1,0 +1,160 @@
+/// Tasks, events and owed webhooks after power cuts, kills and disk failures at every write.
+namespace crash
+
+/// What a client may count on, in words. `tasks` has the label of each task and what became of it.
+priv struct Seen {
+    tasks: Vec<(str, str)>,
+    log: Vec<str>,
+    owed: Vec<str>,
+}
+
+priv fn Seen.text(s: Seen) -> str {
+    let tasks = [("${t.0}=${t.1}") for t in s.tasks]
+    "tasks[${std.text.join(tasks, " ")}] log[${std.text.join(s.log, " ")}] owed[${std.text.join(s.owed, " ")}]"
+}
+
+priv fn Seen.set(mut s: Seen, label: str, state: str) {
+    for i in 0..s.tasks.len() { if s.tasks[i].0 == label { s.tasks[i].1 = state.clone(); return } }
+    s.tasks.push((label.clone(), state.clone()))
+}
+
+/// The ids of the tasks a client was given, by its label.
+pub shareable service Ids {
+    fn add(label: str, id: str);
+    fn all() -> Vec<(str, str)>;
+    fn clear();
+}
+
+priv fn no_ids() -> std.sync.Mutex<Vec<(str, str)>> { let v: Vec<(str, str)> = []; std.sync.Mutex.new(move v) }
+priv fn drop_ids(move m: std.sync.Mutex<Vec<(str, str)>>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+pub layer Ids.Kept(): Ids {
+    let ids: std.sync.Mutex<Vec<(str, str)>> = no_ids()
+    defer drop_ids(move ids)
+    fn add(label: str, id: str) { ids.with { mut v => v.push((label.clone(), id.clone())) } }
+    fn all() -> Vec<(str, str)> { ids.with { mut v => v.clone() } }
+    fn clear() { ids.with { mut v => v.clear() } }
+}
+
+/// A task that was running becomes `failed` on a restart, so both read the same.
+priv fn state_name(s: mcp.TaskState) -> str {
+    match s {
+        .Working => "running",
+        .Failed(json) => if json.contains("restarted") { "running" } else { "failed" },
+        .InputRequired(open) => "asks:${std.text.join([q.0.clone() for q in open], "+")}",
+        .Completed(json) => "done:${json.len()}",
+        .Cancelled => "cancelled",
+    }
+}
+
+/// Moves what the log has into the outboxes, as the server's background worker does.
+priv fn feed() needs { mcp.EventLog, mcp.Events } {
+    loop {
+        let moved = false
+        for sub in mcp.Events.behind(mcp.EventLog.head()) {
+            let page = mcp.EventLog.read(sub.cursor, 1)
+            let item: Option<mcp.Logged> = if page.items.is_empty() { .None } else { .Some(page.items[0].clone()) }
+            if mcp.Events.deliver(sub.key, item, page.cursor, page.lost) { moved = true }
+        }
+        if !moved { break }
+    }
+}
+
+priv fn event_of(body: str) -> str {
+    for i in 0..50 { if body.contains("\"e$i\"") { return "e$i" } }
+    "?$body"
+}
+
+priv fn look() -> Seen needs { Ids, mcp.TaskStore, mcp.EventLog, mcp.Events } {
+    let s = Seen { tasks: [], log: [], owed: [] }
+    for t in Ids.all() { if mcp.TaskStore.get(t.1, t.0) is .Some(v) { s.set(t.0, state_name(v.state)) } }
+    let epoch = mcp.EventLog.head().split(".")[0].clone()
+    for l in mcp.EventLog.read("$epoch.0", 100).items { s.log.push(l.event.id.clone()) }
+    feed()
+    for d in mcp.Events.due(100) { s.owed.push(event_of(d.body)) }
+    s
+}
+
+priv fn begin(s: Seen) needs { crashcheck.Notes } { crashcheck.Notes.begin(s.text()) }
+priv fn ack() needs { crashcheck.Notes } { crashcheck.Notes.ack() }
+
+priv fn new_task(owner: str) -> mcp.NewTask {
+    mcp.NewTask {
+        call: mcp.Call { id: "5", principal: owner.clone(), method: "tools/call", params: std.json.Value.parse(r#"{"name":"ask"}"#) ?? .Null },
+        inputs: .Null, state: .None, ttl: std.time.seconds(3_600), poll: std.time.millis(100),
+    }
+}
+
+priv fn hook(cursor: str) -> mcp.NewWebhook {
+    mcp.NewWebhook {
+        interest: mcp.Interest { principal: "alice", name: "alert", args: .Null, replay: true },
+        url: "https://example.com", secret: "first", cursor: cursor.clone(), ttl: std.time.seconds(3_000), limit: 8,
+    }
+}
+
+/// One life of a server: a task that asks twice, one with a long result, three events and their webhook.
+priv fn live(big: u64) needs { Ids, mcp.TaskStore, mcp.EventLog, mcp.Events, crashcheck.Notes } {
+    let s = look()
+    if s.tasks.is_empty() && s.log.is_empty() { Ids.clear() }
+    let n = Ids.all().len()
+    let asks = "asks$n"
+    let long = "long$n"
+    s.set(asks, "running")
+    begin(s)
+    let .Some(a) = mcp.TaskStore.create(new_task(asks)) else { return }
+    Ids.add(asks, a.id)
+    ack()
+    let _ = mcp.Events.put_webhook(hook(mcp.EventLog.head()))
+    let hooked = crashcheck.Notes.alive()
+    let questions: Vec<(str, str)> = [("one", "{}"), ("two", "{}")]
+    s.set(asks, "asks:one+two")
+    begin(s)
+    let _ = mcp.TaskStore.finish(a.id, .Waiting { requests: questions, state: .Some("second") })
+    ack()
+    for _i in 0..2 {
+        let e = "e${s.log.len()}"
+        s.log.push(e.clone())
+        if hooked { s.owed.push(e.clone()) }
+        begin(s)
+        mcp.Events.emit(mcp.Event { name: "alert", data: "{}", id: e.clone() })
+        ack()
+        feed()
+    }
+    s.set(asks, "asks:two")
+    begin(s)
+    let _ = mcp.TaskStore.respond(a.id, asks, std.json.Value.parse(r#"{"one":1}"#) ?? .Null)
+    ack()
+    s.set(long, "running")
+    begin(s)
+    let .Some(b) = mcp.TaskStore.create(new_task(long)) else { return }
+    Ids.add(long, b.id)
+    ack()
+    s.set(long, "done:${big + 2}")
+    begin(s)
+    let _ = mcp.TaskStore.finish(b.id, .Done("\"${"r".repeat(big)}\""))
+    ack()
+    let due = mcp.Events.due(1)
+    if due.is_empty() { return }
+    let gone = event_of(due[0].body)
+    s.owed.retain { e => e != gone }
+    begin(s)
+    mcp.Events.settle(due[0], "", .None)
+    ack()
+}
+
+pub layer Server(big: u64): crashcheck.Subject needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, crashcheck.Notes, Ids,
+} {
+    fn work() {
+        let _ = try { provide { durable.Store("/srv"), mcp.TaskStore.Stored, mcp.EventLog.Stored, mcp.Events.Stored } { live(big) } }
+    }
+    fn recover() -> str fails { crashcheck.Refused } {
+        try {
+            provide { durable.Store("/srv"), mcp.TaskStore.Stored, mcp.EventLog.Stored, mcp.Events.Stored } { look().text() }
+        } catch {
+            durable.OpenError.CannotOpen => fail crashcheck.Refused { why: "CannotOpen" },
+            durable.OpenError.WrongVersion => fail crashcheck.Refused { why: "WrongVersion" },
+            durable.OpenError.PrivateDirectoryRequired => fail crashcheck.Refused { why: "PrivateDirectoryRequired" },
+        }
+    }
+}

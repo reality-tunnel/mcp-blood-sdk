@@ -1,0 +1,240 @@
+/// The real server and the real client in one process, over a loopback that loses connections.
+/// Real threads and a real clock, so a seed chooses the faults but does not repeat a run exactly.
+namespace crash
+
+pub shareable service Dice {
+    /// 0 for no fault, or which one.
+    fn roll() -> u64;
+    fn enable(on: bool);
+    fn cuts() -> u64;
+}
+
+priv fn zero(n: u64) -> std.sync.Atomic<u64> { std.sync.Atomic.new(n) }
+priv fn off() -> std.sync.Atomic<bool> { std.sync.Atomic.new(false) }
+
+pub layer Dice.Seeded(seed: u64, one_in: u64): Dice {
+    let count: std.sync.Atomic<u64> = zero(0)
+    let hits: std.sync.Atomic<u64> = zero(0)
+    let on: std.sync.Atomic<bool> = off()
+    fn roll() -> u64 {
+        if !on.load(.Acquire) { return 0 }
+        let r = std.hash.mix64(seed * 1_000_003 + count.fetch_add(1, .AcqRel))
+        if r % one_in != 0 { return 0 }
+        let _ = hits.fetch_add(1, .AcqRel)
+        1 + (r / one_in) % 4
+    }
+    fn enable(yes: bool) { on.store(yes, .Release) }
+    fn cuts() -> u64 { hits.load(.Acquire) }
+}
+
+priv fn cut(fd: std.os.Fd) -> std.sys.IoError needs { std.sys.Net } {
+    let _ = try std.sys.Net.shutdown_write(fd)
+    std.sys.io_of(std.os.ECONNRESET, "cut")
+}
+
+/// Connections break before a message, in the middle, or after it arrived but before the sender knows.
+pub layer Net.Flaky: std.sys.Net needs { std.sys.Net, Dice } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        match Dice.roll() {
+            1 => fail cut(fd),
+            2 => {
+                let half = std.slice.to_vec(tx.view_of()[from..from + (tx.len() - from + 1) / 2])
+                let _ = try std.sys.Net.send(fd, half)
+                fail cut(fd)
+            }
+            3 => {
+                let _ = try std.sys.Net.send_from(fd, tx, from)
+                fail cut(fd)
+            }
+            _ => std.sys.Net.send_from(fd, tx, from)?,
+        }
+    }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        match Dice.roll() {
+            1 => fail cut(fd),
+            2 | 3 => {
+                let _ = try std.sys.Net.send(fd, bytes)
+                fail cut(fd)
+            }
+            _ => std.sys.Net.send(fd, bytes)?,
+        }
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        match Dice.roll() {
+            1 | 2 => fail cut(fd),
+            3 => 0,
+            _ => std.sys.Net.recv_upto(fd, mut into, max_bytes)?,
+        }
+    }
+    ..
+}
+
+/// How often the server ran the tool for each number.
+pub shareable service Runs {
+    fn add(n: u64);
+    fn of(n: u64) -> u64;
+}
+
+priv fn none_yet() -> std.sync.Mutex<Vec<u64>> { std.sync.Mutex.new(Vec.filled<u64>(10_000, 0)) }
+priv fn drop_runs(move m: std.sync.Mutex<Vec<u64>>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+pub layer Runs.Counted(): Runs {
+    let runs: std.sync.Mutex<Vec<u64>> = none_yet()
+    defer drop_runs(move runs)
+    fn add(n: u64) { runs.with { mut r => r[n] = r[n] + 1 } }
+    fn of(n: u64) -> u64 { runs.with { mut r => r[n] } }
+}
+
+pub layer Counting: mcp.Handler needs { Runs } {
+    fn info() -> mcp.Implementation { mcp.Implementation { name: "crash", version: "1.0.0" } }
+    fn capabilities() -> mcp.Capabilities { mcp.Capabilities { tools: true, events: true } }
+    fn tools(_cx: mcp.Context) -> Vec<mcp.Tool> {
+        [mcp.Tool { name: "count", description: "Counts its runs", input_schema: r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"# }]
+    }
+    fn call_tool(_cx: mcp.Context, _name: str, args: std.json.Value) -> mcp.ToolReply fails { mcp.RpcError } {
+        let n: u64 = if args.get_view("n") is .Some(v) { (v.as_i64() ?? 0).to_u64() } else { 0 }
+        Runs.add(n)
+        .Done(mcp.ToolResult.text("$n"))
+    }
+    fn events(_principal: str) -> Vec<mcp.EventType> { [mcp.EventType { name: "alert", description: "Numbers" }] }
+}
+
+priv fn serve(port: std.sync.Atomic<u64>, stop: mcp.http.Stop)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, mcp.http.Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let .Ok(server) = try mcp.http.Server.bind(mcp.http.Config { port: 0 }) else { return }
+    port.store(server.port().to_u64(), .Release)
+    let _ = try mcp.http.Server.run(move server, stop.share())
+}
+
+/// Emits `total` numbered events, a few milliseconds apart.
+priv fn emit_all(total: u64) needs { mcp.Events, std.tasks.Tasks, std.sys.Clock } {
+    for i in 0..total {
+        mcp.Events.emit(mcp.Event { name: "alert", data: "{}", id: "$i" })
+        let _ = try std.tasks.sleep(std.time.millis(3))
+    }
+}
+
+pub struct NetReport {
+    pub calls: u64 = 0, pub answered: u64 = 0, pub lost: u64 = 0,
+    pub ran_twice: Vec<u64> = [], pub answered_wrong: Vec<u64> = [], pub answered_without_run: Vec<u64> = [],
+    pub events: u64 = 0, pub reconnects: u64 = 0, pub gaps: u64 = 0, pub repeated: u64 = 0,
+    pub missed: Vec<u64> = [], pub cuts: u64 = 0, pub notes: Vec<str> = [],
+}
+
+/// Calls the tool once for each number. Never again, whatever happens.
+priv fn call_all(c: mcp.client.Client, total: u64, mut r: NetReport)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, Runs }
+{
+    for n in 0..total {
+        r.calls += 1
+        let got = try c.call_tool("count", std.json.Value.parse("{\"n\":$n}") ?? .Null)
+        match got {
+            .Ok(result) => {
+                r.answered += 1
+                let text = if result.content[0].kind is .Text(t) { t.clone() } else { "?" }
+                if text != "$n" { r.answered_wrong.push(n) }
+                if Runs.of(n) == 0 { r.answered_without_run.push(n) }
+            }
+            .Err(e) => {
+                r.lost += 1
+                let m = e.message()
+                if r.notes.len() < 12 && !r.notes.contains(m) { r.notes.push(m) }
+            }
+        }
+        if Runs.of(n) > 1 { r.ran_twice.push(n) }
+    }
+}
+
+/// Follows the stream to event `total - 1`, going on from the last cursor whenever it breaks.
+/// `forget` plants a mistake: it goes on without one.
+priv fn follow(c: mcp.client.Client, start: str, total: u64, forget: bool, mut r: NetReport)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let cursor = start.clone()
+    let next: u64 = 0
+    let seen: u64 = 0
+    let tries: u64 = 0
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while next < total && std.sys.Clock.now() < until {
+        let ended = try c.stream_events("alert", std.json.Value.parse("{}") ?? .Null, mcp.client.Since { cursor: if forget { .None } else { .Some(cursor.clone()) } }, 1_000) { a =>
+            match a {
+                .Active { cursor: at, gap } => { if gap { r.gaps += 1 }; if at is .Some(s) { cursor = s.clone() } }
+                .Event { event, cursor: at } => {
+                    let id = std.num.parse_u64(event.id) ?? 0
+                    r.events += 1
+                    if id < next { r.repeated += 1 }
+                    if id > next { for i in next..id { r.missed.push(i) } }
+                    if id >= next { next = id + 1 }
+                    if at is .Some(s) { cursor = s.clone() }
+                }
+                .Quiet { cursor: at } => if at is .Some(s) { cursor = s.clone() },
+                .Trouble(_) => (),
+            }
+            next < total
+        }
+        if ended is .Err(e) {
+            let m = "stream: ${e.message()}"
+            if r.notes.len() < 20 && !r.notes.contains(m) { r.notes.push(m) }
+        }
+        tries = if next > seen { 0 } else { tries + 1 }
+        seen = next
+        if tries > 200 { break }
+        if ended is .Err(_) { r.reconnects += 1; let _ = try std.tasks.sleep(std.time.millis(2)) }
+    }
+    for i in next..total { r.missed.push(i) }
+}
+
+pub fn NetReport.text(r: NetReport) -> str {
+    let out = "${r.cuts} cuts. ${r.calls} calls: ${r.answered} answered, ${r.lost} failed, ${r.ran_twice.len()} ran twice, ${r.answered_wrong.len()} with a wrong answer, ${r.answered_without_run.len()} answered without a run. "
+    out.push("${r.events} events, ${r.reconnects} reconnects, ${r.repeated} repeated, ${r.gaps} gaps told, ${r.missed.len()} missed.\n")
+    if !r.ran_twice.is_empty() { out.push("  ran twice: ${std.text.join([("$n") for n in r.ran_twice], " ")}\n") }
+    if !r.missed.is_empty() { out.push("  missed from ${r.missed[0]} on\n") }
+    for n in r.notes { out.push("  $n\n") }
+    out
+}
+
+pub fn NetReport.is_fine(r: NetReport) -> bool {
+    r.ran_twice.is_empty() && r.answered_wrong.is_empty() && r.answered_without_run.is_empty() && (r.missed.is_empty() || r.gaps > 0)
+}
+
+pub fn over_flaky_net(calls: u64, events: u64, forget: bool) -> NetReport
+    needs {
+        mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, mcp.http.Auth, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Random, std.sys.Process, std.tasks.Tasks, http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, Runs, Dice,
+    }
+{
+    let r = NetReport {}
+    let stop = mcp.http.Stop.new()
+    let start = mcp.EventLog.head()
+    let port: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    scope {
+        let serving = fork { serve(port, stop) }
+        while port.load(.Acquire) == 0 { let _ = try std.tasks.sleep(std.time.millis(1)) }
+        let url = "http://127.0.0.1:${port.load(.Acquire)}/mcp"
+        let c = mcp.client.Client.new(mcp.client.Config { url: url.clone(), info: mcp.Implementation { name: "crash", version: "1.0.0" }, quiet: std.time.seconds(5) })
+        let _ = try c.list_tools()
+        let _ = try c.list_events()
+        Dice.enable(true)
+        call_all(c, calls, mut r)
+        let emitting = fork { emit_all(events) }
+        follow(c, start, events, forget, mut r)
+        emitting.join_ok()
+        Dice.enable(false)
+        r.cuts = Dice.cuts()
+        mcp.client.Client.close(move c)
+        stop.request()
+        serving.join_ok()
+    }
+    mcp.http.Stop.release(move stop)
+    r
+}
+
+/// A planted mistake: sends every request that failed again, though the server may have run it.
+pub layer SendAgain: http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if move (try http.Client.open(req)) is .Ok(r) { return move r }
+        http.Client.open(req)?
+    }
+    ..
+}
