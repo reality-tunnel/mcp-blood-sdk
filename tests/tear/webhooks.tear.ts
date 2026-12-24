@@ -12,17 +12,21 @@ import { post } from "./rpc";
 import { pause, startHttp } from "./server";
 
 const SLOTS = 3, ATTEMPTS = 3, GAP = 40;
+/** How long after the pause an event may still come, in ms. A busy disk can delay the durable store by a second. Tear ends a step after 10 s. */
+const PATIENCE = 6000;
 const MODES: Mode[] = ["ok", "slow", "fail", "cut", "gone"];
 type Act = { op: "sub"; slot: number } | { op: "unsub"; slot: number } | { op: "rotate"; slot: number } | { op: "mode"; slot: number; mode: Mode } | { op: "gap"; slot: number } | { op: "settle" };
 
 /** What became of one message. */
 interface Sent { count: number; tries: number; last: number; done: boolean }
 interface Sub {
-  id: string; secret: string; before: string; changed: number; ended: number; sent: Map<string, Sent>;
+  id: string; secret: string; ended: number; sent: Map<string, Sent>;
+  /** Earlier secrets, and the second in which the server confirmed the next one. */
+  old: { secret: string; until: number }[];
   /** The cursors handed out, and the events that were on their way then. */
   places: { cursor: string; owed: number[] }[];
-  /** Counts that a gap may have swallowed. */
-  excused: [number, number][];
+  /** What each gap may have swallowed: counts after `from`, up to the cursor that its message names. */
+  gaps: { from: number; cursor?: string; upto?: number }[];
 }
 interface App { server: Awaited<ReturnType<typeof startHttp>>; ends: Awaited<ReturnType<typeof receiver>>; subs: (Sub | undefined)[]; turns: Promise<unknown>[]; modes: Mode[]; n: number; top: number; problems: string[]; tally: Record<string, number> }
 interface Snap { problems: string[]; tally: Record<string, number>; alive: boolean }
@@ -37,8 +41,11 @@ function take(app: App, d: Delivery) {
   if (!sub) { void d.answer("ok"); return; }
   if (sub.ended && d.at > sub.ended + 100) bad("sent after the subscription ended");
   if (sub.id && d.subscription !== sub.id) bad(`for subscription ${d.subscription}`);
-  if (!d.signed(sub.secret) && !(d.at < sub.changed + 100 && d.signed(sub.before))) bad("signed with another secret");
-  if (d.body.type) { void d.answer("ok"); return; }
+  // The secret is picked just before the time is written, so by the server's own clock and not by when it arrives.
+  if (!d.signed(sub.secret) && !sub.old.some((o) => d.stamp <= o.until + 1 && d.signed(o.secret))) bad("signed with another secret");
+  if (d.body.type) {
+    const gap = d.body.type === "gap" && sub.gaps.find((g) => g.cursor === undefined);
+    if (gap) gap.cursor = d.body.cursor; void d.answer("ok"); return; }
   const count: number = d.body.data.count;
   app.top = Math.max(app.top, count);
   const known = sub.sent.get(d.id);
@@ -61,6 +68,33 @@ function take(app: App, d: Delivery) {
   if (mode === "slow") { void d.answer(mode).then(finish); m.last = performance.now(); } else { finish(); void d.answer(mode); }
 }
 
+const newest = (s: Sub) => Math.max(0, ...[...s.sent.values()].map((m) => m.count));
+
+/** Counts below `upto` that were never tried, though no gap covers them. */
+async function untried(port: number, s: Sub, upto: number): Promise<number[]> {
+  for (const g of s.gaps) {
+    if (g.cursor === undefined || g.upto !== undefined) continue;
+    // The first event after the gap says which was the last one in it.
+    const r = await post(port, "events/poll", { name: "clock.tick", arguments: {}, cursor: g.cursor, maxEvents: 1 }, "clock.tick");
+    const next = r.result?.events?.[0];
+    if (next) g.upto = next.data.count - 1;
+  }
+  const seen = new Set([...s.sent.values()].map((m) => m.count));
+  const out: number[] = [];
+  for (let n = Math.min(...seen); n < upto; n++) if (!seen.has(n) && !s.gaps.some((g) => g.upto !== undefined && n > g.from && n <= g.upto)) out.push(n);
+  return out;
+}
+
+/** Whether the server made every attempt at this event, some of which may have broken off before they got here. */
+async function gaveUp(app: App, slot: number, s: Sub, count: number): Promise<boolean> {
+  const [id, m] = [...s.sent].find(([, x]) => x.count === count)!;
+  if (m.done) return false;
+  const tool = "events_conformance_webhook_retry";
+  const r = await post(app.server.port, "tools/call", { name: tool, arguments: { op: "status", url: url(app, slot), webhookId: id } }, tool);
+  const fate = JSON.parse(r.result?.content?.[0]?.text ?? "{}");
+  return fate.reason === "attempts" && fate.attempts === ATTEMPTS;
+}
+
 async function act(app: App, a: Act): Promise<string> {
   const { port } = app.server;
   if (a.op === "mode") { app.modes[a.slot] = a.mode; await pause(60); }
@@ -68,16 +102,17 @@ async function act(app: App, a: Act): Promise<string> {
   // The one before it in the same step may have done it already.
   if (a.op === "sub" && !live) {
     const secret = secretOf(app.n++);
-    const sub: Sub = { id: "", secret, before: secret, changed: 0, ended: 0, sent: new Map(), places: [], excused: [] };
+    const sub: Sub = { id: "", secret, ended: 0, sent: new Map(), old: [], places: [], gaps: [] };
     app.subs[a.slot] = sub;
     const r = await subscribe(port, url(app, a.slot), secret);
     if (r.result) sub.id = r.result.id; else app.problems.push(`subscribe: ${JSON.stringify(r)}`);
   }
   const sub = "slot" in a && live ? app.subs[a.slot] : undefined;
   if (a.op === "rotate" && sub) {
-    sub.before = sub.secret; sub.secret = secretOf(app.n++); sub.changed = Infinity;
+    const old = { secret: sub.secret, until: Infinity };
+    sub.old.push(old); sub.secret = secretOf(app.n++);
     const r = await subscribe(port, url(app, a.slot), sub.secret);
-    sub.changed = performance.now();
+    old.until = Math.floor(Date.now() / 1000);
     if (r.result?.id !== sub.id) app.problems.push(`renewing: ${JSON.stringify(r)}`);
   }
   if (a.op === "unsub" && sub) {
@@ -90,24 +125,29 @@ async function act(app: App, a: Act): Promise<string> {
     await pause(150);
   }
   if (a.op === "gap" && sub) {
-    const from = app.top;
+    // What was tried before is not in the gap.
+    sub.gaps.push({ from: newest(sub) });
     await control(port, "webhook_gap", { id: sub.id });
     await pause(100);
-    sub.excused.push([from, app.top + 3]);
   }
   if (a.op === "settle") {
     // Long enough for whatever is on its way to be tried as often as it can be.
     const upto = app.top;
     await pause(ATTEMPTS * (GAP + 100) + 150);
+    const end = performance.now() + PATIENCE;
     for (const [slot, s] of app.subs.entries()) {
       if (!s || s.ended) continue;
-      const seen = new Set([...s.sent.values()].map((m) => m.count));
-      const first = Math.min(...seen);
-      for (let n = first; n < upto; n++) if (!seen.has(n) && !s.excused.some(([lo, hi]) => n >= lo && n <= hi)) app.problems.push(`slot ${slot}: count ${n} was never tried`);
+      let missing = await untried(port, s, upto);
+      while (missing.length && !s.ended && performance.now() < end) { await pause(20); missing = await untried(port, s, upto); }
+      // Another action may have ended it meanwhile.
+      if (s.ended) continue;
+      for (const n of missing) app.problems.push(`slot ${slot}: count ${n} was never tried`);
       for (const p of s.places.filter((x) => x.owed.length).slice(-3)) {
         const r = await post(port, "events/poll", { name: "clock.tick", arguments: {}, cursor: p.cursor, maxEvents: 1000 }, "clock.tick");
-        const after = (r.result?.events ?? []).map((e: any) => e.data.count);
-        const missed = p.owed.filter((n) => !after.includes(n));
+        if (!r.result) { app.problems.push(`slot ${slot}: polling: ${JSON.stringify(r)}`); continue; }
+        const after = r.result.events.map((e: any) => e.data.count);
+        const missed: number[] = [];
+        for (const n of p.owed) if (!after.includes(n) && !(await gaveUp(app, slot, s, n))) missed.push(n);
         if (missed.length) app.problems.push(`slot ${slot}: starting again from a cursor it was given misses ${missed}`);
         app.tally.resumed = 1;
       }

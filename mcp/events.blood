@@ -199,8 +199,9 @@ pub shareable service Events {
     fn wait(timeout_ns: u64);
     /// Subscriptions whose cursor is not `head`, and have room for more.
     fn behind(head: str) -> Vec<Reader>;
-    /// Hands one event over and moves the cursor. False when the subscription cannot take it now.
-    fn deliver(key: u64, item: Option<Logged>, cursor: str, lost: bool) -> bool;
+    /// Hands one event over and moves the cursor on from `from`. False when the subscription cannot take it now, or
+    /// is no longer at `from`, because a gap was reported meanwhile.
+    fn deliver(key: u64, from: str, item: Option<Logged>, cursor: str, lost: bool) -> bool;
     /// Sends the heartbeats that are due, and drops what has expired.
     fn tick();
     fn due(max: u64) -> Vec<Delivery>;

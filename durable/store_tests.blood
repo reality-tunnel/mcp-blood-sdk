@@ -77,7 +77,7 @@ test "empty cursors, queued deliveries, rotation, expiry, and a settlement survi
                 mcp.Events.emit(mcp.Event { name: "alert", data: "{}", id: "e" })
                 let page = mcp.EventLog.read(cursor, 1)
                 let sub = mcp.Events.behind(page.cursor)
-                assert mcp.Events.deliver(sub[0].key, .Some(page.items[0].clone()), page.cursor, false)
+                assert mcp.Events.deliver(sub[0].key, sub[0].cursor, .Some(page.items[0].clone()), page.cursor, false)
                 let batch = mcp.Events.due(1)
                 message = batch[0].message.clone()
             }

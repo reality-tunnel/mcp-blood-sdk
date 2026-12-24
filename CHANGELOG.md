@@ -9,6 +9,7 @@
 - **High-concurrency HTTP servers** should [set a file budget](docs/guide.md#open-files). With the default `file_limit`, startup checks up to 2,048 sockets. Even on hosts with a higher limit, that allows about 900 simultaneous connections. Above the cap, new requests receive HTTP 503. On Linux, use `serve_on_host` or `Config.for_host` to read the process limit.
 - The example `tools` client now exits 3 when a tool reports `isError`. Client and RPC failures still exit 1.
 - The hello and dice examples now treat `3.0` as an integer. If you copied their old `int_arg`, use `mcp.read<i64>(value)` and handle out-of-range values.
+- Only for an `Events` layer of your own: `deliver` has a new second argument, `from`. Return false when the subscription is no longer at that cursor. Calls pass the `cursor` of the `Reader`.
 
 ### New
 
@@ -22,6 +23,7 @@
 
 ### Reliability and performance
 
+- `Events.report_gap` and the delivery loop no longer undo each other. A gap reported while events were being handed over could give a webhook a cursor past events that it had yet to accept, so that resuming there missed them, or send events again under new message ids. Streams could be moved back too.
 - `EventLog.read` reports a gap and replays from the oldest retained position for unknown cursors, including after restart. On the wire a truncated poll gives a recovery cursor. Applications may see previously processed events again.
 - The client counts task status retry delays against `Waiting.most`. A lost reply no longer lets a retry start after the wait has expired. A final poll or an in-flight request can still return a result.
 - `subscriptions/listen` registers the listener before acknowledging it. Changes that arrive during the acknowledgment are queued and delivered afterward.

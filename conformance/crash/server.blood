@@ -59,7 +59,7 @@ priv fn feed() needs { mcp.EventLog, mcp.Events } {
         for sub in mcp.Events.behind(mcp.EventLog.head()) {
             let page = mcp.EventLog.read(sub.cursor, 1)
             let item: Option<mcp.Logged> = if page.items.is_empty() { .None } else { .Some(page.items[0].clone()) }
-            if mcp.Events.deliver(sub.key, item, page.cursor, page.lost) { moved = true }
+            if mcp.Events.deliver(sub.key, sub.cursor, item, page.cursor, page.lost) { moved = true }
         }
         if !moved { break }
     }
