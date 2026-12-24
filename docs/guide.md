@@ -298,6 +298,14 @@ The SDK does not check `params`, because it does not know them: `mcp.validate` c
 
 `mcp.http.serve(config)` runs until SIGINT or SIGTERM, then ends subscriptions and waits for running requests. If your program starts a thread before that, for example to emit events, open `std.sys.Signals.open([.Int, .Term])` before the first `fork` and close it at the end. Without it, those signals end the program at once on Linux. Calls that have returned `.Wait` get `Options.drain`. To control it yourself, use `Server.bind`, `Server.run` and `Stop`.
 
+To ask the OS for a free port and keep the signal handling of `serve`, bind once and pass that same server on. This avoids a race between finding a port and opening it.
+
+```blood
+let server = mcp.http.Server.bind(mcp.http.Config { port: 0 })?
+std.sys.Stdio.write_out("Listening on http://127.0.0.1:${server.port()}/mcp\n") ?? ()
+mcp.http.Server.run_on_signals(move server)?
+```
+
 The server listens on `127.0.0.1` and accepts only local `Host` and `Origin` values, which stops web pages from reaching it through DNS rebinding. To serve others, set `address`, and list your public names in `allowed_hosts`.
 
 Clients that run in a browser, such as some hosts of [pages](#pages), are web pages of another origin. List each in `allowed_origins`, like `https://app.example.com`. The server then sends the headers (CORS) without which browsers keep the answers from them. Pages on your own machine need that too: list `http://localhost:8080`, for example.

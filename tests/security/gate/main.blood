@@ -141,6 +141,12 @@ pub fn main() -> u8 {
                 resource: "https://gate.example/mcp", audiences: ["gate"], issuer: args[2].clone(), scopes: ["gate"], scopes_supported: ["gate", "notes:read", "notes:write"], leeway: std.time.seconds(5),
             }
             provide { http.DnsLookup } { provide { http.Client.Reactor(mcp.client.reach(args[2])) } { provide { Gate, mcp.http.Auth.Tokens(rules) } { try mcp.http.serve(config) } } }
+        } else if port == 0 {
+            provide { Gate, NamedAuth } { try {
+                let server = mcp.http.Server.bind(config)?
+                std.sys.Stdio.write_out("${server.port()}\n") ?? ()
+                mcp.http.Server.run_on_signals(move server)?
+            } }
         } else {
             provide { Gate, NamedAuth } { try mcp.http.serve(config) }
         }

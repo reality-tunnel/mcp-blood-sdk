@@ -84,7 +84,7 @@ pub fn Stop.release(move s: Stop) {
 priv const SLICE_NS: u64 = 100_000_000
 priv const MS: u64 = 1_000_000
 
-/// A bound server that is not serving yet. Consume it with `run` or `close`.
+/// A bound server. Consume it with `run`, `run_on_signals` or `close`.
 pub linear struct Server {
     priv listener: std.os.Fd,
     priv config: Config,
@@ -123,6 +123,14 @@ pub fn serve(move config: Config)
     fails { std.sys.IoError }
 {
     let server = Server.bind(move config)?
+    Server.run_on_signals(move server)?
+}
+
+/// Like `serve`, after binding and inspecting `server.port()`. The same Linux signal precautions apply.
+pub fn Server.run_on_signals(move server: Server)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
     let signals = std.sys.Signals.open([.Int, .Term]) catch {
         e => {
             Server.close(move server)
