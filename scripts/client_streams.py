@@ -633,13 +633,31 @@ def test_event_fakes():
     with fake(malformed) as s:
         r = run("events", s.url, name="n")
         check("the stream stops before a malformed event", "broke: the server does not speak MCP" in r.out and "cursor 1" in r.lines and "quiet" not in r.lines, r)
-    with fake(lambda h, m: h.result(m, events=[{"name": "n", "inputSchema": {}, "delivery": {}}])) as s:
-        r = run("poll", s.url, name="n", list=True, times=0)
-        check("an unreadable event type fails the list", r.code == 1 and "events/list" in r.err, r)
-    for events in [{}, [event, {"name": "n"}]]:
-        with fake(lambda h, m: h.result(m, events=events, cursor="c")) as s:
-            r = run("poll", s.url, name="n")
-            check("a poll cannot advance past bad events", r.code == 1 and "event" in r.err, r)
+
+    def bad_beat(h, m):
+        h.stream()
+        h.note(m, "events/active", cursor="1", truncated=False, **beat)
+        h.note(m, "events/heartbeat", cursor=2)
+        h.finish(m)
+    with fake(bad_beat) as s:
+        r = run("events", s.url, name="n")
+        check("a bad heartbeat cursor cannot erase the last good one", "broke: the server does not speak MCP" in r.out and "cursor 1" in r.lines and "quiet" not in r.lines, r)
+
+    for modes in [{}, [], ["poll", "other"]]:
+        descriptor = {"name": "n", "description": "test", "inputSchema": {"type": "object"}, "delivery": modes}
+        with fake(lambda h, m: h.result(m, events=[descriptor])) as s:
+            r = run("poll", s.url, name="n", list=True, times=0)
+            check(f"the list rejects delivery {modes}", r.code == 1 and "events/list" in r.err, r)
+    page = dict(events=[event], cursor="c", truncated=False, hasMore=False, nextPollMs=1000)
+    for bad in [dict(events={}), dict(events=[event, {"name": "n"}]), dict(events=[{**event, "timestamp": "bad"}]),
+                dict(cursor=2), dict(truncated="yes"), dict(hasMore=1)]:
+        with fake(lambda h, m: h.result(m, **{**page, **bad})) as s:
+            r = run("poll", s.url, name="n", times=1)
+            check(f"a poll refuses {bad}", r.code == 1 and "event" in r.err, r)
+
+    with fake(lambda h, m: h.result(m, id="sub_1", refreshBefore=None, cursor=3, truncated=False)) as s:
+        r = run("hook", s.url, name="n", url="https://example.com/h", secret="whsec_" + "A" * 32)
+        check("a bad cursor fails the subscription", r.code == 1 and "cursor" in r.err, r)
 
     def slow(h, m):
         h.stream()

@@ -577,7 +577,7 @@ c.stream_events("note.saved", args, mcp.client.Since { cursor: last.clone() }) {
 }?
 ```
 
-A malformed event fails the poll or stream with `Failure.Protocol`. Keep the last cursor you processed. A stream that breaks is `Failure.Network`. Wait a moment, and call `stream_events` again with the newest cursor. If the server takes your access away, that is `Failure.Rpc`.
+A malformed event, cursor or gap flag fails the poll or stream with `Failure.Protocol`. Keep the last cursor you processed. A null or omitted cursor still means no replay. The client also rejects event types with empty or unknown delivery modes. A stream that breaks is `Failure.Network`. Wait a moment, and call `stream_events` again with the newest cursor. If the server takes your access away, that is `Failure.Rpc`.
 
 ### Webhooks
 
