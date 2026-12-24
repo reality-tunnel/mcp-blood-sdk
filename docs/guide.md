@@ -85,7 +85,7 @@ The same types work elsewhere: `mcp.form<T>(message)` asks the user for one and 
 
 ### Tools by hand
 
-If the tools are only known when the server runs, `Handler.tools` lists them and `Handler.call_tool` runs one. `input_schema` is JSON Schema text. The SDK checks arguments against it first and tells the model what is wrong, so `call_tool` only sees valid arguments. Mind that `1.0` is a valid integer in JSON Schema, and that `Value.as_i64` does not read it.
+If the tools are only known when the server runs, `Handler.tools` lists them and `Handler.call_tool` runs one. `input_schema` is JSON Schema text. The SDK checks arguments against it first and tells the model what is wrong, so `call_tool` only sees valid arguments. Read numbers with `mcp.read<i64>(value)`: `1.0` is a valid integer in JSON Schema, and `Value.as_i64` does not read it.
 
 | To say | Return |
 |---|---|

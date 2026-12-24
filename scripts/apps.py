@@ -69,6 +69,11 @@ def test_dice():
         check("clients without pages get text", rolled["content"][0]["text"].startswith("Rolled "), rolled)
         again = ask(url, "tools/call", name="reroll", arguments={"dice": [6, 0, 5]})["structuredContent"]["dice"]
         check("held dice stay", again[0] == 6 and again[2] == 5 and 1 <= again[1] <= 6, again)
+        # To JSON Schema, 6.0 is an integer.
+        again = ask(url, "tools/call", name="reroll", arguments={"dice": [6.0] * 6})["structuredContent"]["dice"]
+        check("  also when they are written as 6.0", again == [6] * 6, again)
+        three = ask(url, "tools/call", name="roll", arguments={"count": 3.0})["structuredContent"]["dice"]
+        check("  and the number of dice may be 3.0", len(three) == 3, three)
     finally:
         server.kill()
 
