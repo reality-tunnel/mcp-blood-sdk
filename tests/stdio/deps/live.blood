@@ -1,0 +1,9 @@
+namespace dep
+
+/// Asks nobody, and brings the network along itself.
+pub fn go() -> str {
+    provide { std.sys.Net.Live } {
+        if move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})) is .Ok(l) { std.sys.Net.close_quiet(move l) }
+    }
+    "used the network"
+}

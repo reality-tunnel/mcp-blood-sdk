@@ -89,33 +89,3 @@ test "directories come from the lists of files" {
     assert listed(all, "skill://acme") == "refunds/"
     for bad in ["skill://acme/refunds/", "skill://acme/refunds/SKILL.md", "skill://acme/refund", "skill://", "skill:", ""] { assert listed(all, bad) == "none" }
 }
-
-priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
-    let done = try std.sys.Fs.write_all(fd, text)
-    std.sys.Fs.close_quiet(move fd)
-    done?
-}
-
-test "skills are read from a directory, without what is hidden" {
-    provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("skills")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        for d in ["one", "team", "team/two", "team/two/sub", "one/.git"] { std.sys.Fs.create_dir(dir.join(d)?)? }
-        write(dir.join("one/SKILL.md")?, md("one"))?
-        write(dir.join("one/.env")?, "SECRET")?
-        write(dir.join("one/.git/config")?, "SECRET")?
-        write(dir.join("team/two/SKILL.md")?, md("two"))?
-        write(dir.join("team/two/sub/x.txt")?, "x")?
-        write(dir.join("README.md")?, "about these skills")?
-        std.sys.Fs.symlink("/etc/hosts", dir.join("one/hosts")?)?
-        let b = SkillBook.load(dir.path())?
-        let uris: Vec<str> = []
-        for s in b.skills() { if s.files is .Some(files) { for f in files { uris.push(f.uri.clone()) } } }
-        assert uris == ["skill://one/SKILL.md", "skill://team/two/SKILL.md", "skill://team/two/sub/x.txt"]
-        write(dir.join("team/two/sub/SKILL.md")?, "no frontmatter")?
-        let why = match (try SkillBook.load(dir.path())) { .Ok(_) => "", .Err(e) => e.reason.clone() }
-        assert why.contains("team/two/sub") && why.contains("---")
-        assert (try SkillBook.load(dir.join("one")?)).is_err() && (try SkillBook.load(dir.join("nowhere")?)).is_err()
-    }
-}

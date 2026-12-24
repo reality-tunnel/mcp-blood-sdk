@@ -1,0 +1,7 @@
+namespace dep
+
+/// Uses nothing.
+pub fn go() -> str { "used nothing" }
+
+/// Nobody calls this. `blood check` finds it all the same, `blood build` does not.
+pub fn later(host: str) -> bool needs { std.sys.Dns } { (try std.sys.Dns.resolve(host)).is_ok() }

@@ -14,4 +14,6 @@ Package {
         // Already underneath `http`. Used directly for the client's signatures.
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
+    // What stands in for the network in the edition for stdio. See docs/architecture.md.
+    unloaded: ["mcp/stdio_only/*.blood"]
 }

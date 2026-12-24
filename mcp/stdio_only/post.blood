@@ -1,0 +1,7 @@
+/// Webhooks in the edition for stdio, which has no network. This stands in for `events/post.blood`.
+namespace mcp
+
+/// No address can be delivered to, whatever a `Webhooks` layer allows.
+priv fn check_callback(_url: str, _rule: CallbackRule) -> str fails { RpcError } {
+    fail RpcError.invalid_params("This server does not send webhooks")
+}

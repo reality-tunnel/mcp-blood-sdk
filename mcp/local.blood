@@ -4,9 +4,6 @@ namespace mcp
 /// Everything the SDK keeps in this process, without webhooks.
 pub bundle Local = { Hub.Memory, TaskStore.Memory, EventLog.Memory, Events.Memory, Waits.Memory, Webhooks.Off }
 
-/// `Local`, sending webhooks to any endpoint that proves it wants them.
-pub bundle LocalWithWebhooks = { Hub.Memory, TaskStore.Memory, EventLog.Memory, Events.Memory, Waits.Memory, http.DnsLookup, Webhooks.Send }
-
 /// A request that stays open after `answer` returns.
 @derive(Copy)
 pub enum Held {
@@ -27,7 +24,7 @@ pub fn Held.release(h: Held, parking: Parking) needs { Hub, Events } {
 
 /// Runs tasks, holds calls that wait, and delivers events until `stop`. Transports run this beside their requests.
 pub fn background(options: Options, parking: Parking, stop: std.sync.Atomic<bool>)
-    needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, Waits, Wires, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let caps = Handler.capabilities()
     scope {

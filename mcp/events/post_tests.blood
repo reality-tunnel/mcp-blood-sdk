@@ -1,0 +1,12 @@
+namespace mcp
+
+test "callbacks must be public https" {
+    let strict = CallbackRule { trust: .Verify }
+    assert (try check_callback("https://hooks.example/a", strict)).is_ok()
+    for url in [
+        "http://hooks.example/a", "https://127.0.0.1/a", "https://10.1.2.3/", "https://169.254.169.254/latest", "https://[::1]/",
+        "https://[fd00::1]/", "https://localhost/", "https://LOCALHOST:8443/", "https://a.localhost/", "https://user@hooks.example/", "ftp://hooks.example/", "",
+    ] {
+        assert (try check_callback(url, strict)).is_err()
+    }
+}

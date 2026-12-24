@@ -80,17 +80,6 @@ test "deliveries are signed as Standard Webhooks asks" {
     assert webhook_key("whsec_c2hvcnQ=") is .None && webhook_key("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw") is .None
 }
 
-test "callbacks must be public https" {
-    let strict = CallbackRule { trust: .Verify }
-    assert (try check_callback("https://hooks.example/a", strict)).is_ok()
-    for url in [
-        "http://hooks.example/a", "https://127.0.0.1/a", "https://10.1.2.3/", "https://169.254.169.254/latest", "https://[::1]/",
-        "https://[fd00::1]/", "https://localhost/", "https://LOCALHOST:8443/", "https://a.localhost/", "https://user@hooks.example/", "ftp://hooks.example/", "",
-    ] {
-        assert (try check_callback(url, strict)).is_err()
-    }
-}
-
 test "webhooks need a caller, and somewhere to send" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
         let p = r#""name":"n","delivery":{"mode":"webhook","url":"https://hooks.example/a","secret":"whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"}"#

@@ -1,4 +1,7 @@
 /// The one thread that waits for everybody: timers, fetches and signals.
+///
+/// The fetches themselves, and how the thread sleeps, are `Fetches`: in `flights.blood`, or without a network in
+/// `stdio_only/waits.blood`.
 namespace mcp
 
 /// A parked call in the driver's hands.
@@ -13,20 +16,8 @@ priv linear struct Spot {
     deadline: u64,
 }
 
-/// A request under way.
-priv linear struct Flight {
-    ticket: http.ReactorTicket,
-    key: u64,
-    errand: u64,
-    limit: u64,
-    status: u16,
-    headers: http.ClientHeaders,
-    data: std.bytes.Bytes,
-    body: Option<http.BodyHandle>,
-}
-
 priv struct Lot {
-    core: http.ClientReactorCore,
+    fetches: Fetches,
     heap: std.sys.TimerHeap,
     spots: Vec<Option<Spot>>,
     free: Vec<u64>,
@@ -34,26 +25,15 @@ priv struct Lot {
     places: Map<u64, u64>,
     /// The call and errand waiting for each signal.
     names: std.SecureMap<str, (u64, u64)>,
-    /// By the slot `core` gave them.
-    flights: Vec<Option<Flight>>,
 }
 
 /// Holds parked calls until `stop`, and then until the last one is answered.
 priv fn drive_waits(options: Options, p: Parking, stop: std.sync.Atomic<bool>)
-    needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, Waits, Wires, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
-    let core = http.ClientReactorCore.open(Waits.fetch_config()) catch { std.sys.IoError { .. } => return refuse_waits(p, stop) }
+    let .Some(fetches) = move open_fetches(p) else { return refuse_waits(p, stop) }
     let lot = Lot {
-        core: move core, heap: std.sys.TimerHeap.new(), spots: Vec.new_linear<Option<Spot>>(), free: [],
-        places: Map.new(), names: by_name(), flights: Vec.new_linear<Option<Flight>>(),
-    }
-    match move (try lot.core.waker(std.sys.WAKE_TOKEN)) {
-        .Ok(w) => {
-            Waits.watch(p.names.sink(), w.share())
-            set_waker(p.driver, move w)
-        }
-        // Everything still works, up to `TICK_NS` late.
-        .Err(_) => (),
+        fetches: move fetches, heap: std.sys.TimerHeap.new(), spots: Vec.new_linear<Option<Spot>>(), free: [], places: Map.new(), names: by_name(),
     }
     let most = std.num.max(options.wait_workers, 1)
     scope {
@@ -64,7 +44,10 @@ priv fn drive_waits(options: Options, p: Parking, stop: std.sync.Atomic<bool>)
             take_orders(p, mut lot, now)
             while move p.names.try_recv() is .Ok(name) { take_name(p, mut lot, name) }
             while lot.heap.pop_due(now) is .Some(at) { ring_timer(p, mut lot, at, now) }
-            take_events(p, mut lot, now)
+            for e in move ended_fetches(mut lot.fetches, now) {
+                let Ended { key, errand, how } = move e
+                end_errand(p, mut lot, key, errand, how)
+            }
             let ending = stop.load(.Acquire)
             if ending || now >= swept + SWEEP_NS {
                 swept = now
@@ -81,8 +64,7 @@ priv fn drive_waits(options: Options, p: Parking, stop: std.sync.Atomic<bool>)
             if ending && p.live.with({ mut l => l.keys.is_empty() }) { break }
             let after = std.sys.Clock.now()
             let due = std.num.min(lot.heap.next() ?? std.u64.MAX, after + if ending { 5 * MS } else { TICK_NS })
-            let pause = if lot.core.has_events() || p.inbox.len() > 0 || due <= after { 0 } else { due - after }
-            let _ = try lot.core.poll_once(.Some(pause))
+            await_fetches(mut lot.fetches, if p.inbox.len() > 0 || due <= after { 0 } else { due - after })
         }
         p.ready.close()
         for r in move resumers { r.join_ok() }
@@ -94,18 +76,15 @@ priv const TICK_NS: u64 = 100_000_000
 /// How often parked calls are checked for clients that gave up.
 priv const SWEEP_NS: u64 = 250_000_000
 
-priv fn close_lot(move lot: Lot) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let Lot { core, spots, flights, .. } = move lot
+priv fn close_lot(move lot: Lot) needs { Wires, std.sys.Clock, std.sys.Random } {
+    let Lot { fetches, spots, .. } = move lot
     for s in move spots {
         if move s is .Some(it) {
             let Spot { parked, .. } = move it
             close_parked(move parked)
         }
     }
-    for f in move flights {
-        if move f is .Some(it) { stop_flight(mut core, move it) }
-    }
-    http.ClientReactorCore.shutdown(move core)
+    close_fetches(move fetches)
 }
 
 /// Without a poller nothing can wait, so calls that try get an error.
@@ -120,7 +99,7 @@ priv fn refuse_waits(p: Parking, stop: std.sync.Atomic<bool>) needs { std.sys.Cl
     }
 }
 
-priv fn take_orders(p: Parking, mut lot: Lot, now: u64) needs { Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn take_orders(p: Parking, mut lot: Lot, now: u64) needs { Waits, Wires, std.sys.Clock, std.sys.Random } {
     for _i in 0..256 {
         let .Ok(o) = move p.inbox.try_recv() else { return }
         match move o {
@@ -131,7 +110,7 @@ priv fn take_orders(p: Parking, mut lot: Lot, now: u64) needs { Waits, std.sys.N
 }
 
 /// Starts everything a call waits for.
-priv fn settle_in(p: Parking, mut lot: Lot, move c: Parked, now: u64) needs { Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn settle_in(p: Parking, mut lot: Lot, move c: Parked, now: u64) needs { Waits, Wires, std.sys.Clock, std.sys.Random } {
     let key = c.key
     let errands = std.mem.replace(mut c.errands, Vec.new_linear<Errand>())
     let spot = Spot { found: [], left: errands.len(), sleeps: [], names: [], flights: [], deadline: now + c.timeout_ns, parked: move c }
@@ -150,14 +129,10 @@ priv fn settle_in(p: Parking, mut lot: Lot, move c: Parked, now: u64) needs { Wa
                     spot.names.push(name)
                 }
             }
-            .Fetch { open, limit } => {
-                let t = lot.core.submit_open(move open, now)
-                if t.gen == 0 { found = .Some(.Failed("The request could not be started")) } else {
-                    let f = Flight { ticket: t, key, errand: i, limit, status: 0, headers: http.ClientHeaders.new(), data: std.bytes.Bytes.new(), body: .None }
-                    put_flight(mut lot, move f)
-                    spot.flights.push(t.slot.to_u64())
-                }
-            }
+            .Fetch(trip) => match begin_fetch(mut lot.fetches, move trip, key, i, now) {
+                .Some(slot) => spot.flights.push(slot),
+                .None => found = .Some(.Failed("The request could not be started")),
+            },
         }
         if found is .Some(_) { spot.left -= 1 }
         spot.found.push(found)
@@ -187,20 +162,8 @@ priv fn put_spot(mut lot: Lot, at: u64, move s: Spot) {
     }
 }
 
-priv fn put_flight(mut lot: Lot, move f: Flight) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let at = f.ticket.slot.to_u64()
-    while lot.flights.len_linear() <= at { lot.flights.push_linear(.None) }
-    if move std.mem.replace(mut lot.flights[at], .Some(move f)) is .Some(old) { stop_flight(mut lot.core, move old) }
-}
-
-priv fn stop_flight(mut core: http.ClientReactorCore, move f: Flight) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let Flight { ticket, body, .. } = move f
-    let now = std.sys.Clock.now()
-    if move body is .Some(b) { let _ = core.submit_close(move b, true, now) } else { let _ = core.submit_cancel(ticket, now) }
-}
-
 /// Takes a call out of the lot, along with all it was waiting for.
-priv fn vacate(mut lot: Lot, at: u64) -> Option<Spot> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn vacate(mut lot: Lot, at: u64) -> Option<Spot> needs { Wires, std.sys.Clock, std.sys.Random } {
     if at >= lot.spots.len_linear() { return .None }
     match move std.mem.replace(mut lot.spots[at], .None) {
         .None => .None,
@@ -214,19 +177,14 @@ priv fn vacate(mut lot: Lot, at: u64) -> Option<Spot> needs { std.sys.Net, std.s
                 let mine = if lot.names.get_cloned(n) is .Some(who) { who.0 == key } else { false }
                 if mine { let _ = lot.names.remove(n) }
             }
-            for i in s.flights {
-                let mine = if lot.flights[i] is .Some(f) { f.key == key } else { false }
-                if mine {
-                    if move std.mem.replace(mut lot.flights[i], .None) is .Some(f) { stop_flight(mut lot.core, move f) }
-                }
-            }
+            for slot in s.flights { stop_fetch(mut lot.fetches, slot, key) }
             .Some(move s)
         }
     }
 }
 
 /// Sends a call on to a resumer. What has not ended has failed.
-priv fn release_spot(p: Parking, mut lot: Lot, at: u64, why: str = "Timed out") needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn release_spot(p: Parking, mut lot: Lot, at: u64, why: str = "Timed out") needs { Wires, std.sys.Clock, std.sys.Random } {
     let .Some(s) = move vacate(mut lot, at) else { return }
     let Spot { parked, found, .. } = move s
     let all: Vec<Woken> = []
@@ -242,7 +200,7 @@ priv fn release_spot(p: Parking, mut lot: Lot, at: u64, why: str = "Timed out") 
 }
 
 /// Drops a call whose client is gone.
-priv fn abandon(p: Parking, mut lot: Lot, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn abandon(p: Parking, mut lot: Lot, at: u64) needs { Wires, std.sys.Clock, std.sys.Random } {
     let .Some(s) = move vacate(mut lot, at) else { return }
     let Spot { parked, .. } = move s
     leave(p, parked.key)
@@ -250,7 +208,7 @@ priv fn abandon(p: Parking, mut lot: Lot, at: u64) needs { std.sys.Net, std.sys.
 }
 
 /// Records how an errand ended, and releases the call if it was the last.
-priv fn end_errand(p: Parking, mut lot: Lot, key: u64, errand: u64, move how: Woken) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn end_errand(p: Parking, mut lot: Lot, key: u64, errand: u64, move how: Woken) needs { Wires, std.sys.Clock, std.sys.Random } {
     let .Some(at) = lot.places.lookup(key) else { return }
     let .Some(s) = move std.mem.replace(mut lot.spots[at], .None) else { return }
     if s.found[errand] is .None {
@@ -264,12 +222,12 @@ priv fn end_errand(p: Parking, mut lot: Lot, key: u64, errand: u64, move how: Wo
 
 /// Lets go of the call that waits for signal `name` if it was cancelled, so that it does not keep the
 /// signal from the next one.
-priv fn drop_if_gone(p: Parking, mut lot: Lot, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn drop_if_gone(p: Parking, mut lot: Lot, name: str) needs { Wires, std.sys.Clock, std.sys.Random } {
     let .Some(who) = lot.names.get_cloned(name) else { return }
     if lot.places.lookup(who.0) is .Some(at) { look_at(p, mut lot, at, false) }
 }
 
-priv fn take_name(p: Parking, mut lot: Lot, name: str) needs { Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn take_name(p: Parking, mut lot: Lot, name: str) needs { Waits, Wires, std.sys.Clock, std.sys.Random } {
     drop_if_gone(p, mut lot, name)
     let .Some(who) = lot.names.get_cloned(name) else { return }
     // Another transport may have been quicker.
@@ -278,7 +236,7 @@ priv fn take_name(p: Parking, mut lot: Lot, name: str) needs { Waits, std.sys.Ne
     end_errand(p, mut lot, who.0, who.1, .Signaled(value))
 }
 
-priv fn ring_timer(p: Parking, mut lot: Lot, at: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn ring_timer(p: Parking, mut lot: Lot, at: u64, now: u64) needs { Wires, std.sys.Clock, std.sys.Random } {
     let .Some(s) = move std.mem.replace(mut lot.spots[at], .None) else { return }
     let later: Vec<(u64, u64)> = []
     for z in s.sleeps {
@@ -295,67 +253,9 @@ priv fn ring_timer(p: Parking, mut lot: Lot, at: u64, now: u64) needs { std.sys.
 }
 
 /// Lets go of a call whose client gave up, or of any call when the server is ending.
-priv fn look_at(p: Parking, mut lot: Lot, at: u64, ending: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn look_at(p: Parking, mut lot: Lot, at: u64, ending: bool) needs { Wires, std.sys.Clock, std.sys.Random } {
     let (held, gone) = if lot.spots[at] is .Some(s) { (true, s.parked.cx.cancelled()) } else { (false, false) }
     if gone { abandon(p, mut lot, at) } else if held && ending { release_spot(p, mut lot, at, "The server is stopping") }
-}
-
-/// Takes the flight a completion belongs to, unless it was given up meanwhile.
-priv fn take_flight(mut lot: Lot, slot: u32, gen: u32) -> Option<Flight> {
-    let at = slot.to_u64()
-    if at >= lot.flights.len_linear() { return .None }
-    let mine = if lot.flights[at] is .Some(f) { f.ticket.gen == gen } else { false }
-    if mine { std.mem.replace(mut lot.flights[at], .None) } else { .None }
-}
-
-priv fn take_events(p: Parking, mut lot: Lot, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    for ev in move lot.core.take_events() {
-        match move ev {
-            .Opened { slot, gen, response } => {
-                let (status, headers, body) = http.OpenedResponse.into_parts(move response)
-                if move take_flight(mut lot, slot, gen) is .Some(f) {
-                    f.status = status
-                    f.headers = headers
-                    read_on(p, mut lot, move f, move body, now)
-                } else { let _ = lot.core.submit_close(move body, true, now) }
-            }
-            .ReadDone { slot, gen, chunk } => {
-                if move take_flight(mut lot, slot, gen) is .Some(f) { take_chunk(p, mut lot, move f, chunk, now) }
-            }
-            .OpenFailed { slot, gen, err, .. } | .ReadFailed { slot, gen, err } => {
-                if move take_flight(mut lot, slot, gen) is .Some(f) { fail_flight(p, mut lot, move f, err.describe()) }
-            }
-            .Closed { .. } => (),
-        }
-    }
-}
-
-priv fn fail_flight(p: Parking, mut lot: Lot, move f: Flight, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let (key, errand) = (f.key, f.errand)
-    stop_flight(mut lot.core, move f)
-    end_errand(p, mut lot, key, errand, .Failed(why.clone()))
-}
-
-priv const FETCH_CHUNK: u64 = 65_536
-
-priv fn read_on(p: Parking, mut lot: Lot, move f: Flight, move body: http.BodyHandle, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let started = lot.core.submit_read(body, FETCH_CHUNK, now).is_ok()
-    if move std.mem.replace(mut f.body, .Some(move body)) is .Some(old) { let _ = lot.core.submit_close(move old, true, now) }
-    if started { put_flight(mut lot, move f) } else { fail_flight(p, mut lot, move f, "The response could not be read") }
-}
-
-priv fn take_chunk(p: Parking, mut lot: Lot, move f: Flight, chunk: http.ClientBodyChunk, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    if f.data.len() + chunk.data.len() > f.limit { return fail_flight(p, mut lot, move f, "The response is too large") }
-    f.data.push_bytes(chunk.data)
-    let .Some(body) = move std.mem.replace(mut f.body, .None) else { return fail_flight(p, mut lot, move f, "The response could not be read") }
-    if !chunk.done { return read_on(p, mut lot, move f, move body, now) }
-    // Closing an ended body returns its connection to the pool.
-    let _ = lot.core.submit_close(move body, false, now)
-    let (key, errand) = (f.key, f.errand)
-    let got = Fetched { status: f.status, headers: f.headers.clone(), body: f.data.view_of().to_vec() }
-    let Flight { body: none, .. } = move f
-    if move none is .Some(b) { let _ = lot.core.submit_close(move b, true, now) }
-    end_errand(p, mut lot, key, errand, .Fetched(got))
 }
 
 /// Runs handlers whose wait is over.

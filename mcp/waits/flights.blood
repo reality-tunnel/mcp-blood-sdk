@@ -1,0 +1,178 @@
+/// The requests of calls that wait, on the driver's thread. This and what else reaches the network is left out of
+/// the edition for stdio, which has `stdio_only/waits.blood` instead.
+namespace mcp
+
+/// What waiting needs from the system.
+pub bundle Wires = { std.sys.Net, std.sys.Poll }
+
+/// Wakes a thread that sits in a `Poll`.
+priv linear struct Bell { raw: std.sys.Waker }
+
+priv fn wake_bell(b: Bell) { b.raw.wake() }
+priv fn share_bell(b: Bell) -> Bell { Bell { raw: b.raw.share() } }
+priv fn release_bell(move b: Bell) {
+    let Bell { raw } = move b
+    raw.release()
+}
+
+/// Sets what to wake when calls have been answered. See `settled`.
+pub fn Parking.set_bell(p: Parking, move w: std.sys.Waker) { set_waker(p.bell, Bell { raw: move w }) }
+
+/// A request that is ready to be sent.
+priv linear struct Trip { open: http.PreparedOpen, limit: u64 }
+
+priv fn close_trip(move t: Trip) {
+    let Trip { open, .. } = move t
+    http.PreparedOpen.zeroize(move open)
+}
+
+priv fn errand_of(move item: WaitFor) -> Errand needs { Waits } {
+    match move item {
+        .Sleep(d) => sleep_for(d),
+        .Signal(name) => .Signal(name),
+        .Fetch(request) => {
+            let limit = request.max_response_bytes
+            match move (try Waits.prepare(move request)) {
+                .Ok(open) => .Fetch(Trip { open: move open, limit }),
+                .Err(e) => .Over(.Failed(e.describe())),
+            }
+        }
+    }
+}
+
+/// A request under way.
+priv linear struct Flight {
+    ticket: http.ReactorTicket,
+    key: u64,
+    errand: u64,
+    limit: u64,
+    status: u16,
+    headers: http.ClientHeaders,
+    data: std.bytes.Bytes,
+    body: Option<http.BodyHandle>,
+}
+
+/// How a request of call `key` ended.
+priv struct Ended { key: u64, errand: u64, how: Woken }
+
+priv struct Fetches {
+    core: http.ClientReactorCore,
+    /// By the slot `core` gave them.
+    flights: Vec<Option<Flight>>,
+}
+
+/// Nothing if the system has no poller left.
+priv fn open_fetches(p: Parking) -> Option<Fetches> needs { Waits, Wires } {
+    let core = http.ClientReactorCore.open(Waits.fetch_config()) catch { std.sys.IoError { .. } => return .None }
+    match move (try core.waker(std.sys.WAKE_TOKEN)) {
+        .Ok(w) => {
+            Waits.watch(p.names.sink(), w.share())
+            set_waker(p.driver, Bell { raw: move w })
+        }
+        // Everything still works, up to `TICK_NS` late.
+        .Err(_) => (),
+    }
+    .Some(Fetches { core: move core, flights: Vec.new_linear<Option<Flight>>() })
+}
+
+priv fn close_fetches(move f: Fetches) needs { Wires, std.sys.Clock, std.sys.Random } {
+    let Fetches { core, flights } = move f
+    for one in move flights {
+        if move one is .Some(it) { stop_flight(mut core, move it) }
+    }
+    http.ClientReactorCore.shutdown(move core)
+}
+
+/// Sleeps until something happens, or for `pause_ns`.
+priv fn await_fetches(mut f: Fetches, pause_ns: u64) needs { Wires, std.sys.Clock, std.sys.Random } {
+    let _ = try f.core.poll_once(.Some(if f.core.has_events() { 0 } else { pause_ns }))
+}
+
+/// Sends a request, and returns where to find it. Nothing if it cannot be sent.
+priv fn begin_fetch(mut f: Fetches, move trip: Trip, key: u64, errand: u64, now: u64) -> Option<u64> needs { Wires, std.sys.Clock, std.sys.Random } {
+    let Trip { open, limit } = move trip
+    let ticket = f.core.submit_open(move open, now)
+    if ticket.gen == 0 { return .None }
+    let slot = ticket.slot.to_u64()
+    put_flight(mut f, Flight { ticket, key, errand, limit, status: 0, headers: http.ClientHeaders.new(), data: std.bytes.Bytes.new(), body: .None })
+    .Some(slot)
+}
+
+/// Gives up the request in `slot`, if it still belongs to the call `key`.
+priv fn stop_fetch(mut f: Fetches, slot: u64, key: u64) needs { Wires, std.sys.Clock, std.sys.Random } {
+    let mine = if f.flights[slot] is .Some(it) { it.key == key } else { false }
+    if mine {
+        if move std.mem.replace(mut f.flights[slot], .None) is .Some(it) { stop_flight(mut f.core, move it) }
+    }
+}
+
+priv fn put_flight(mut f: Fetches, move it: Flight) needs { Wires, std.sys.Clock, std.sys.Random } {
+    let at = it.ticket.slot.to_u64()
+    while f.flights.len_linear() <= at { f.flights.push_linear(.None) }
+    if move std.mem.replace(mut f.flights[at], .Some(move it)) is .Some(old) { stop_flight(mut f.core, move old) }
+}
+
+priv fn stop_flight(mut core: http.ClientReactorCore, move it: Flight) needs { Wires, std.sys.Clock, std.sys.Random } {
+    let Flight { ticket, body, .. } = move it
+    let now = std.sys.Clock.now()
+    if move body is .Some(b) { let _ = core.submit_close(move b, true, now) } else { let _ = core.submit_cancel(ticket, now) }
+}
+
+/// Takes the flight a completion belongs to, unless it was given up meanwhile.
+priv fn take_flight(mut f: Fetches, slot: u32, gen: u32) -> Option<Flight> {
+    let at = slot.to_u64()
+    if at >= f.flights.len_linear() { return .None }
+    let mine = if f.flights[at] is .Some(it) { it.ticket.gen == gen } else { false }
+    if mine { std.mem.replace(mut f.flights[at], .None) } else { .None }
+}
+
+/// The requests that have ended since the last look.
+priv fn ended_fetches(mut f: Fetches, now: u64) -> Vec<Ended> needs { Wires, std.sys.Clock, std.sys.Random } {
+    let out: Vec<Ended> = []
+    for ev in move f.core.take_events() {
+        match move ev {
+            .Opened { slot, gen, response } => {
+                let (status, headers, body) = http.OpenedResponse.into_parts(move response)
+                if move take_flight(mut f, slot, gen) is .Some(it) {
+                    it.status = status
+                    it.headers = headers
+                    read_on(mut f, mut out, move it, move body, now)
+                } else { let _ = f.core.submit_close(move body, true, now) }
+            }
+            .ReadDone { slot, gen, chunk } => {
+                if move take_flight(mut f, slot, gen) is .Some(it) { take_chunk(mut f, mut out, move it, chunk, now) }
+            }
+            .OpenFailed { slot, gen, err, .. } | .ReadFailed { slot, gen, err } => {
+                if move take_flight(mut f, slot, gen) is .Some(it) { fail_flight(mut f, mut out, move it, err.describe()) }
+            }
+            .Closed { .. } => (),
+        }
+    }
+    out
+}
+
+priv fn fail_flight(mut f: Fetches, mut out: Vec<Ended>, move it: Flight, why: str) needs { Wires, std.sys.Clock, std.sys.Random } {
+    out.push(Ended { key: it.key, errand: it.errand, how: .Failed(why.clone()) })
+    stop_flight(mut f.core, move it)
+}
+
+priv const FETCH_CHUNK: u64 = 65_536
+
+priv fn read_on(mut f: Fetches, mut out: Vec<Ended>, move it: Flight, move body: http.BodyHandle, now: u64) needs { Wires, std.sys.Clock, std.sys.Random } {
+    let started = f.core.submit_read(body, FETCH_CHUNK, now).is_ok()
+    if move std.mem.replace(mut it.body, .Some(move body)) is .Some(old) { let _ = f.core.submit_close(move old, true, now) }
+    if started { put_flight(mut f, move it) } else { fail_flight(mut f, mut out, move it, "The response could not be read") }
+}
+
+priv fn take_chunk(mut f: Fetches, mut out: Vec<Ended>, move it: Flight, chunk: http.ClientBodyChunk, now: u64) needs { Wires, std.sys.Clock, std.sys.Random } {
+    if it.data.len() + chunk.data.len() > it.limit { return fail_flight(mut f, mut out, move it, "The response is too large") }
+    it.data.push_bytes(chunk.data)
+    let .Some(body) = move std.mem.replace(mut it.body, .None) else { return fail_flight(mut f, mut out, move it, "The response could not be read") }
+    if !chunk.done { return read_on(mut f, mut out, move it, move body, now) }
+    // Closing an ended body returns its connection to the pool.
+    let _ = f.core.submit_close(move body, false, now)
+    let got = Fetched { status: it.status, headers: it.headers.clone(), body: it.data.view_of().to_vec() }
+    out.push(Ended { key: it.key, errand: it.errand, how: .Fetched(got) })
+    let Flight { body: none, .. } = move it
+    if move none is .Some(b) { let _ = f.core.submit_close(move b, true, now) }
+}

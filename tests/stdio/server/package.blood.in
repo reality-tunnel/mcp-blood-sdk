@@ -1,0 +1,11 @@
+Package {
+    name: "quiet"
+    entry: "quiet.main"
+    deps: [
+        Dep {
+            name: "mcp"
+            source: .Git { url: "@SDK@", tag: "v0-stdio", path: "mcp" }
+            caps: [.Clock, .Random, .Scheduler, .Stdio]
+        }
+    ]
+}

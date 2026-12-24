@@ -61,6 +61,8 @@ Package {
 
 Then run `blood pkg lock`.
 
+A server that only uses stdio needs none of that network access. For those, each release after 0.3.0 has a [second tag](docs/guide.md#without-the-network) that needs four permissions and no `grants`, and the compiler refuses the rest.
+
 ## Limits
 
 - Connections are cheap: `Config.max_connections` defaults to 10,000. So are slow tools that return [`.Wait`](docs/guide.md#waiting-without-a-thread) while they sleep or call another service. A handler that blocks is not: it holds a thread, and a process can run about 210 of those at once. The rest wait in line.

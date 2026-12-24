@@ -41,7 +41,7 @@ priv fn Job.close(move j: Job) {
 /// Serves until standard input closes, then waits for running requests. If the task it runs in is cancelled,
 /// it ends when the next message arrives, because reading cannot be interrupted.
 pub fn serve(move config: Config)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, std.sys.Stdio, mcp.Wires, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { std.sys.IoError, std.os.Errno }
 {
     config.options = mcp.Options.ready(move config.options)?

@@ -4,18 +4,10 @@
 /// process has only a few hundred. One that returns `ToolReply.Wait` gives its thread back: the SDK
 /// does the waiting, for thousands of calls on one thread, and then runs the handler again with
 /// what came of it in `Context.woken`.
+///
+/// What there is to wait for, and the service `Waits`, are in `waits/fetches.blood`. The edition of this
+/// package without a network has `stdio_only/waits.blood` instead.
 namespace mcp
-
-/// Something to wait for.
-pub enum WaitFor {
-    /// Milliseconds.
-    Sleep(std.time.Duration),
-    /// Sends a request without following redirects. Only `https` to public addresses unless the
-    /// `Waits` layer says otherwise, so a model cannot steer a tool into your network.
-    Fetch(http.ClientRequest),
-    /// Until `Waits.signal` is called with this name. One wait per name.
-    Signal(str),
-}
 
 /// Ends when everything in `on` has ended.
 pub struct Wait {
@@ -24,43 +16,6 @@ pub struct Wait {
     pub state: Option<str> = .None,
     /// Whatever has not ended by then ends as `Woken.Failed`. At most a day.
     pub timeout: std.time.Duration = std.time.seconds(60),
-}
-
-/// How one `WaitFor` ended.
-pub enum Woken {
-    Slept,
-    /// Any response, whatever its status.
-    Fetched(Fetched),
-    Signaled(str),
-    /// The reason, for logs. It can name the URL, so think before showing it to a model.
-    Failed(str),
-}
-
-pub struct Fetched {
-    pub status: u16,
-    pub headers: http.ClientHeaders,
-    pub body: Vec<u8>,
-}
-
-/// The body as text. Bytes that are not UTF-8 become replacement characters.
-pub fn Fetched.text(f: Fetched) -> str { std.text.from_utf8_lossy(f.body) }
-
-/// What waits need from outside, and how other code ends them.
-pub shareable service Waits {
-    /// Ends the wait for `name`, now or when it starts within the next minute. This is how a
-    /// thread of your own, a webhook or a person completes a call. False if too many signals are
-    /// waiting to be claimed.
-    fn signal(name: str, value: str) -> bool;
-    /// A name nothing else in this process uses. It can be guessed, so do not rely on it as proof.
-    fn ticket() -> str;
-
-    /// The rest is for the SDK.
-    fn fetch_config() -> http.ClientReactorConfig;
-    /// Looks up the address and the trust roots of a request. Blocks.
-    fn prepare(move request: http.ClientRequest) -> http.PreparedOpen fails { http.ClientError };
-    /// Asks to be told the names of later signals.
-    fn watch(move names: std.sync.Sink<str>, move bell: std.sys.Waker);
-    fn take(name: str) -> Option<str>;
 }
 
 priv const MS: u64 = 1_000_000

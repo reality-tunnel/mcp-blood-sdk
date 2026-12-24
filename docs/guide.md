@@ -424,6 +424,46 @@ Whoever goes over it gets a `429` that says when to try again. Callers without a
 
 `mcp.stdio.serve(config)` runs until standard input closes. Never write to standard output yourself: it carries the protocol. Use `std.sys.Stdio.eprintln` for logs.
 
+### Without the network
+
+Each release has a second tag for servers that only use stdio, such as `vX.Y.Z-stdio`. It is the same package without HTTP, TLS and the client, so it needs four permissions instead of eight, and no `grants`:
+
+```blood
+Dep {
+    name: "mcp"
+    source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "vX.Y.Z-stdio", path: "mcp" }
+    caps: [.Clock, .Random, .Scheduler, .Stdio]
+}
+```
+
+| Permission | What for |
+|---|---|
+| `.Stdio` | Messages come and go over standard input and output |
+| `.Clock` | Time-outs, sleeps, and how long state and tasks are kept |
+| `.Random` | The key that signs request state, and names of tasks that nobody can guess |
+| `.Scheduler` | Threads, so that calls run at the same time |
+
+The compiler refuses the build if the SDK or one of its dependencies wants more. Your own code has no such list, so let `main` provide only what is needed, and not `std.sys.Host`:
+
+```blood
+provide { std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, mcp.Local, Hello } {
+    mcp.stdio.serve(mcp.stdio.Config {})?
+}
+```
+
+Now a tool that needs files does not compile until you add `std.sys.SystemFs` here. That makes this line the list of what your server can do. It is also what decides for packages of your own workspace: Blood does not hold those to their `caps` if they say what they need. Packages from outside are held to them, whatever `main` provides.
+
+What is different:
+
+- `mcp.http` and `mcp.client` are missing.
+- `.Wait` can sleep and wait for signals, but there is no `.Fetch`.
+- There are no webhooks. Clients get events by polling or from a stream.
+- `SkillBook.load` is missing, because it reads files. Read them yourself and use `SkillBook.add`.
+
+A program can use only one of the two editions, and so do its dependencies.
+
+`scripts/permissions.py DIR PROGRAM` lists what each package may do, and compares that with what the program imports from the system. None of this is a sandbox: it says what the program was built to do, and C code (`allow_ffi`) may do anything.
+
 # Client
 
 `mcp.client` talks to MCP servers over HTTP, and to [programs on this machine](#local-servers). [`examples/tools`](../examples/tools/main.blood) is a whole program. The heart of it:

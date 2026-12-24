@@ -24,9 +24,9 @@ pub struct Parking {
     priv next_key: std.sync.Atomic<u64>,
     priv idle: std.sync.Atomic<u64>,
     /// Wakes the driver.
-    priv driver: std.sync.Mutex<Option<std.sys.Waker>>,
+    priv driver: std.sync.Mutex<Option<Bell>>,
     /// Wakes the transport.
-    priv bell: std.sync.Mutex<Option<std.sys.Waker>>,
+    priv bell: std.sync.Mutex<Option<Bell>>,
     /// How much of `Options.rate` each caller has used: one limiter, once somebody has used any.
     priv spent: std.sync.Mutex<Vec<ratelimit.KeyedLimiter<str>>>,
 }
@@ -38,7 +38,7 @@ priv linear enum Order { Park(Parked), Cancel(u64) }
 /// A `WaitFor` that is ready to start.
 priv linear enum Errand {
     Sleep(u64),
-    Fetch { open: http.PreparedOpen, limit: u64 },
+    Fetch(Trip),
     Signal(str),
     Over(Woken),
 }
@@ -63,8 +63,8 @@ pub fn Parking.new() -> Parking {
         live: std.sync.Mutex.new(Live { keys: Set.new(), closing: false }),
         next_key: std.sync.Atomic.new<u64>(1),
         idle: std.sync.Atomic.new<u64>(0),
-        driver: std.sync.Mutex.new(Option<std.sys.Waker>.None),
-        bell: std.sync.Mutex.new(Option<std.sys.Waker>.None),
+        driver: std.sync.Mutex.new(Option<Bell>.None),
+        bell: std.sync.Mutex.new(Option<Bell>.None),
         spent: std.sync.Mutex.new(Vec.new<ratelimit.KeyedLimiter<str>>()),
     }
 }
@@ -82,20 +82,17 @@ pub fn Parking.close(move p: Parking) {
     for c in move std.sync.Channel.into_vec(move ready) { close_parked(move c) }
     std.sync.Channel.release(move settled)
     std.sync.Channel.release(move names)
-    if move std.sync.Mutex.into_inner(move driver) is .Some(w) { w.release() }
-    if move std.sync.Mutex.into_inner(move bell) is .Some(w) { w.release() }
+    if move std.sync.Mutex.into_inner(move driver) is .Some(w) { release_bell(move w) }
+    if move std.sync.Mutex.into_inner(move bell) is .Some(w) { release_bell(move w) }
 }
 
-/// Sets what to wake when calls have been answered. See `settled`.
-pub fn Parking.set_bell(p: Parking, move w: std.sys.Waker) { set_waker(p.bell, move w) }
-
-priv fn set_waker(at: std.sync.Mutex<Option<std.sys.Waker>>, move w: std.sys.Waker) {
-    let old = at.with { mut n => std.mem.replace(mut n, .Some(w.share())) }
-    w.release()
-    if move old is .Some(o) { o.release() }
+priv fn set_waker(at: std.sync.Mutex<Option<Bell>>, move w: Bell) {
+    let old = at.with { mut n => std.mem.replace(mut n, .Some(share_bell(w))) }
+    release_bell(move w)
+    if move old is .Some(o) { release_bell(move o) }
 }
 
-priv fn ring(at: std.sync.Mutex<Option<std.sys.Waker>>) { at.with { mut n => if n is .Some(w) { w.wake() } } }
+priv fn ring(at: std.sync.Mutex<Option<Bell>>) { at.with { mut n => if n is .Some(w) { wake_bell(w) } } }
 
 /// The key of a call that has been answered since the last look.
 pub fn Parking.settled(p: Parking) -> Option<u64> { (p.settled.try_recv()).ok() }
@@ -134,7 +131,7 @@ priv fn close_parked(move c: Parked) {
 priv fn drop_errands(move errands: Vec<Errand>) {
     for e in move errands {
         match move e {
-            .Fetch { open, .. } => http.PreparedOpen.zeroize(move open),
+            .Fetch(trip) => close_trip(move trip),
             .Sleep(_) | .Signal(_) | .Over(_) => (),
         }
     }
@@ -158,30 +155,18 @@ priv fn leave(p: Parking, key: u64) { p.live.with { mut l => let _ = l.keys.remo
 
 priv fn too_many() -> RpcError { RpcError.internal("The server is stopping, or too many calls are waiting") }
 
+priv fn sleep_for(d: std.time.Duration) -> Errand { .Sleep(std.num.min(span_ns(d), DAY_NS)) }
+
 /// Hands a call to the driver. `key` comes from `reserve`.
 priv fn park(p: Parking, key: u64, call: Call, move cx: Context, move w: Wait, task: Option<str>) needs { Waits } {
     let Wait { on, state, timeout } = move w
     if state is .Some(s) { cx.state = .Some(s) }
     cx.woken = .None
     let errands = Vec.new_linear<Errand>()
-    for item in move on {
-        errands.push_linear(match move item {
-            .Sleep(d) => .Sleep(std.num.min(span_ns(d), DAY_NS)),
-            .Signal(name) => .Signal(name),
-            .Fetch(request) => begin_fetch(move request),
-        })
-    }
+    for item in move on { errands.push_linear(errand_of(move item)) }
     let c = Parked { key, call: call.clone(), cx: move cx, task: task.clone(), errands: move errands, timeout_ns: std.num.min(span_ns(timeout), DAY_NS) }
     match move p.inbox.send(.Park(move c)) {
         .Ok(_) => ring(p.driver),
         .Err(.Closed { item }) | .Err(.Full { item }) => drop_order(move item),
-    }
-}
-
-priv fn begin_fetch(move request: http.ClientRequest) -> Errand needs { Waits } {
-    let limit = request.max_response_bytes
-    match move (try Waits.prepare(move request)) {
-        .Ok(open) => .Fetch { open: move open, limit },
-        .Err(e) => .Over(.Failed(e.describe())),
     }
 }

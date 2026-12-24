@@ -1,0 +1,7 @@
+namespace dep
+
+/// Asks its caller for the network.
+pub fn go() -> str needs { std.sys.Net } {
+    if move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})) is .Ok(l) { std.sys.Net.close_quiet(move l) }
+    "used the network"
+}

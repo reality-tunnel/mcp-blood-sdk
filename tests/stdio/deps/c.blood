@@ -1,0 +1,6 @@
+namespace dep
+
+extern service Sockets { fn open(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"; }
+
+/// Goes around the services of Blood, straight to C.
+pub fn go() -> str { "opened ${provide { Sockets } { Sockets.open(2, 1, 0) }}" }

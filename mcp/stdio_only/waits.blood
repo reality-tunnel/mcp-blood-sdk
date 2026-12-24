@@ -1,0 +1,102 @@
+/// Waiting in the edition for stdio, which has no network: sleeps and signals, but no requests.
+///
+/// This stands in for `waits/fetches.blood` and `waits/flights.blood`. It holds only what has to differ: the kinds
+/// of wait, and how the driver sleeps. Everything about calls, limits and signals is shared.
+namespace mcp
+
+/// Something to wait for.
+pub enum WaitFor {
+    Sleep(std.time.Duration),
+    /// Until `Waits.signal` is called with this name. One wait per name.
+    Signal(str),
+}
+
+/// How one `WaitFor` ended.
+pub enum Woken {
+    Slept,
+    Signaled(str),
+    /// The reason, for logs.
+    Failed(str),
+}
+
+/// How other code ends waits.
+pub shareable service Waits {
+    /// Ends the wait for `name`, now or when it starts within the next minute. This is how a
+    /// thread of your own or a person completes a call. False if too many signals are waiting to
+    /// be claimed.
+    fn signal(name: str, value: str) -> bool;
+    /// A name nothing else in this process uses. It can be guessed, so do not rely on it as proof.
+    fn ticket() -> str;
+
+    /// The rest is for the SDK.
+    ///
+    /// Asks to be told the names of later signals.
+    fn watch(move names: std.sync.Sink<str>, move bell: std.sync.Sink<()>);
+    fn take(name: str) -> Option<str>;
+}
+
+/// Waits in this process.
+pub layer Waits.Memory: Waits needs { std.sys.Clock, std.sys.Random } {
+    let signals: std.sync.Mutex<Signals> = new_signals()
+    defer drop_signals(move signals)
+
+    fn signal(name: str, value: str) -> bool { put_signal(signals, name, value, std.sys.Clock.now()) }
+    fn ticket() -> str { next_ticket(signals) }
+    fn watch(move names: std.sync.Sink<str>, move bell: std.sync.Sink<()>) { add_watcher(signals, Watcher { names: move names, bell: Bell { raw: move bell } }) }
+    fn take(name: str) -> Option<str> { take_signal(signals, name) }
+}
+
+/// What waiting needs from the system. With a network this is `std.sys.Net` and `std.sys.Poll`.
+pub bundle Wires = { std.sys.Clock }
+
+/// Wakes the driver. A `std.sys.Waker` would need a `Poll`, and that needs one of the permissions `.Net`, `.Fs`,
+/// `.Process` and `.Tty`.
+priv linear struct Bell { raw: std.sync.Sink<()> }
+
+/// One ring is as good as many.
+priv fn wake_bell(b: Bell) { let _ = b.raw.try_send(()) }
+priv fn share_bell(b: Bell) -> Bell { Bell { raw: std.sync.Sink.share(b.raw) } }
+priv fn release_bell(move b: Bell) {
+    let Bell { raw } = move b
+    std.sync.Sink.release(move raw)
+}
+
+/// A request, if there could be any.
+priv linear struct Trip {}
+
+priv fn close_trip(move t: Trip) { let Trip {} = move t }
+
+priv fn errand_of(move item: WaitFor) -> Errand {
+    match move item {
+        .Sleep(d) => sleep_for(d),
+        .Signal(name) => .Signal(name),
+    }
+}
+
+priv struct Ended { key: u64, errand: u64, how: Woken }
+
+priv linear struct Fetches { rung: std.sync.Channel<()> }
+
+priv fn open_fetches(p: Parking) -> Option<Fetches> needs { Waits } {
+    let rung = std.sync.Channel.new<()>(1)
+    Waits.watch(p.names.sink(), rung.sink())
+    set_waker(p.driver, Bell { raw: rung.sink() })
+    .Some(Fetches { rung: move rung })
+}
+
+priv fn close_fetches(move f: Fetches) {
+    let Fetches { rung } = move f
+    std.sync.Channel.release(move rung)
+}
+
+/// Sleeps until the bell rings, or for `pause_ns`.
+priv fn await_fetches(mut f: Fetches, pause_ns: u64) { let _ = f.rung.recv_timeout(pause_ns) }
+
+priv fn begin_fetch(mut _f: Fetches, move trip: Trip, _key: u64, _errand: u64, _now: u64) -> Option<u64> {
+    close_trip(move trip)
+    .None
+}
+
+priv fn stop_fetch(mut _f: Fetches, _slot: u64, _key: u64) {}
+
+priv fn ended_fetches(mut _f: Fetches, _now: u64) -> Vec<Ended> { [] }
