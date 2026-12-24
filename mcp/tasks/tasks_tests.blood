@@ -61,6 +61,8 @@ test "a listener hears nothing older than it already has" {
     }
 }
 
+priv fn pause_ms(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+
 test "a listener hears of what changes while its acknowledgment waits" {
     provide { std.sys.Host, std.tasks.PoolTasks, Hub.Memory } {
         // The queue is full, so the acknowledgment has to wait until the client reads. All changes come before that. A Hub
@@ -76,7 +78,7 @@ test "a listener hears of what changes while its acknowledgment waits" {
                     for _i in 0..round * 5 {
                         // One revision, so that a listener takes it only once.
                         Hub.publish(.TaskChanged { id: "t", task: "{\"n\":7}", revision: 1 })
-                        std.time.sleep(std.time.millis(1))
+                        pause_ms(1)
                     }
                     for _i in 0..8 { let _ = try out.recv() }
                 }
