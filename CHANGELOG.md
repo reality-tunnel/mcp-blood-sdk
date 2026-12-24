@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+New:
+
+- An edition for servers that only use stdio, as a second tag of each release: `vX.Y.Z-stdio`. It builds without `.Net`, `.Fs`, `.Process` and `.Env`, and without `grants`. See [Without the network](docs/guide.md#without-the-network).
+- `scripts/permissions.py` shows what a server and its dependencies may do, and whether the program fits that.
+
 ## 0.3.0 (2026-12-23)
 
 New:

@@ -62,7 +62,7 @@ priv struct Fetches {
 }
 
 /// Nothing if the system has no poller left.
-priv fn open_fetches(p: Parking) -> Option<Fetches> needs { Waits, Wires, std.sys.Clock, std.sys.Random } {
+priv fn open_fetches(p: Parking) -> Option<Fetches> needs { Waits, Wires } {
     let core = http.ClientReactorCore.open(Waits.fetch_config()) catch { std.sys.IoError { .. } => return .None }
     match move (try core.waker(std.sys.WAKE_TOKEN)) {
         .Ok(w) => {

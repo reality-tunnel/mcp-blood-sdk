@@ -19,4 +19,5 @@ The SDK depends on Blood's own `http`, `tls`, `jwt`, `ratelimit`, `regex` and `y
 - Blood is pinned to one version. Each new Blood release is tried within two weeks, and adopted once every test passes.
 - A security fix in Blood is adopted as soon as every test passes, in a patch release.
 - The conformance suite is pinned in `scripts/conformance.sh`, and updated in its own change.
+- The edition for stdio depends only on `ratelimit`, `regex` and `yaml`, which get no permissions.
 - A new dependency needs a reason that a small amount of code could not answer.

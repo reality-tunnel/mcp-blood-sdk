@@ -1,0 +1,4 @@
+namespace dep
+
+/// Uses nothing.
+pub fn go() -> str { "used nothing" }

@@ -51,8 +51,27 @@ Files that belong together form a folder, beside a file of the same name that ho
 | `mcp/skills.blood`, `skills/` | Skills: their entries and methods, and the book that makes entries from files |
 | `mcp/http.blood`, `http/`, `stdio.blood` | The transports. `http/tokens.blood` and `keys.blood` check access tokens |
 | `mcp/client.blood`, `client/` | The client. Signing in is in `client/auth/` |
+| `mcp/stdio_only/` | What stands in for the network in the edition for stdio, and that edition's manifest |
 
 What one process keeps is always a service: `TaskStore`, `EventLog`, `Events`, `Hub`, `Waits`. To keep it in a database instead, write another layer for that service. Nothing else has to change.
+
+## Two editions
+
+The tag `vX.Y.Z-stdio` is for servers that use only stdio, and whose compiler should refuse them a network. It has the same files as `vX.Y.Z`, except that `mcp/stdio_only/manifest.txt` has taken the place of `mcp/package.blood`. That manifest leaves out (`unloaded`) everything that needs `http`, `tls`, `jwt`, files or a poller, and loads `stdio_only/` instead:
+
+| With the network | For stdio | What differs |
+|---|---|---|
+| `waits/fetches.blood`, `waits/flights.blood` | `stdio_only/waits.blood` | The kinds of wait, and how the driver sleeps |
+| `events/post.blood` | `stdio_only/post.blood` | Sending webhooks, which the other refuses |
+| `skills/load.blood`, `http/`, `client/` | nothing | |
+
+Both sides declare the same private names, and everything else is shared: there is one dispatcher, one validator and one parser. `mcp.Wires` is the bundle of services that waiting needs, so that signatures are the same in both.
+
+It is done this way because of what Blood 0.0.21 allows. A package from outside may only declare names below its own, and nothing can be exported again under another name, so a package `mcp.core` would have renamed `mcp.Handler` and everything else. And two manifests cannot share files within one commit, because a folder with a `package.blood` is invisible to the package around it.
+
+- **New files** that need the network, files or processes go into the `unloaded` list of `stdio_only/manifest.txt`. `scripts/stdio_edition.sh` fails if one is forgotten.
+- `std.sys.Poll`, and so `std.sys.Waker`, costs one of `.Net`, `.Fs`, `.Process` and `.Tty`. Shared code uses `Bell` instead.
+- **A release** needs both tags. `scripts/stdio_tag.sh vX.Y.Z` makes the second from the first, and refuses if more than the manifest would differ.
 
 ## Rules that are easy to break
 
@@ -74,6 +93,7 @@ What one process keeps is always a service: `TaskStore`, `EventLog`, `Events`, `
 | `tests/tear/*.tear.ts` | Races: random orders of overlapping actions |
 | `tests/tear/properties.test.ts` | Mistakes in parsers and the schema validator, with random input and a reference to compare with |
 | `just memory` | Uses of memory after it was released, in the real programs, with Blood's `--asan` |
+| `scripts/stdio_edition.sh` | A dependency or tool that gets more than its server was granted, and whatever only breaks the edition for stdio |
 | `tests/outside/` | Types that programs outside can no longer copy, drop or share |
 | `scripts/previous.sh` | Changes that break the example programs of the last release |
 

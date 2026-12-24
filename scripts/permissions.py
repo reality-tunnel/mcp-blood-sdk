@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Shows what a server and its dependencies may do, and whether the program fits that.
+
+usage: permissions.py DIR [PROGRAM] [--only Clock,Stdio,...]
+
+DIR holds `package.blood`, and `package.lock` from `blood pkg lock`. What the lock says is what the compiler holds each
+package from outside to. The server's own code has no such list: it may use what its `main` provides, so that is shown.
+
+With PROGRAM, compares both with the functions of the system that the program imports. An import that no permission
+explains is an error, and with --only so is any permission that is not listed. This is a second look and no proof: an
+import says what a program could call, and `dlsym`, system calls of its own or C code can get around it.
+"""
+
+import argparse
+import pathlib
+import re
+import subprocess
+import sys
+
+IMPORTS = {
+    "Net": "socket socketpair connect bind listen accept accept4 getaddrinfo getnameinfo gethostbyname res_query sendto recvfrom sendmsg recvmsg",
+    "Process": "fork vfork posix_spawn posix_spawnp execv execve execvp execvpe fexecve system popen waitpid wait4 waitid kill killpg",
+    "Fs": "open openat open64 openat64 creat fopen opendir fdopendir unlink unlinkat rename renameat renamex_np mkdir mkdirat rmdir symlink link truncate chmod chown",
+}
+KIND = {name: cap for cap, names in IMPORTS.items() for name in names.split()}
+# What Blood's runtime imports for every program, even one that may do nothing. On Linux it reads `/proc/self`.
+RUNTIME = {"open"} if sys.platform.startswith("linux") else set()
+# What each layer of the system gives. `Host` is all of them.
+LAYERS = {
+    "Net": "Net", "Unix": "Net", "Dns": "Net", "Fs": "Fs", "TlsRoots": "Fs", "Process": "Process", "Signals": "Process",
+    "Env": "Env", "Tty": "Tty", "Stdio": "Stdio", "Clock": "Clock", "Random": "Random",
+}
+EVERYTHING = set(LAYERS.values()) | {"Scheduler"}
+
+
+def without_comments(text):
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//"))
+
+
+def listed(text):
+    return set(re.findall(r"\.(\w+)", text))
+
+
+def dependencies(lock):
+    """Name and permissions of each package in the lock."""
+    for block in re.findall(r"LockedDep \{(.*?)\n    \}", lock, re.S):
+        caps = re.search(r"\bcaps: \[(.*?)\]", block)
+        yield re.search(r'name: "(.*?)"', block)[1], listed(caps[1]) if caps else set()
+
+
+def provided(directory):
+    """What the server's own code provides, wherever it does."""
+    found = set()
+    for path in directory.rglob("*.blood"):
+        inside = path.relative_to(directory).parts
+        if not path.is_file() or ".blood" in inside or path.name in ("package.blood", "workspace.blood") or path.name.endswith("_tests.blood"):
+            continue
+        for layers in re.findall(r"provide \{([^{}]*)\}", without_comments(path.read_text())):
+            if "std.sys.Host" in layers:
+                return EVERYTHING
+            for system, live in re.findall(r"std\.sys\.(?:System(\w+)|(\w+)\.Live)", layers):
+                found.add(LAYERS.get(system or live, system or live))
+            if "std.tasks." in layers:
+                found.add("Scheduler")
+    return found
+
+
+def imported(program):
+    dynamic = [] if sys.platform == "darwin" else ["-D"]
+    out = subprocess.run(["nm", *dynamic, "-u", program], capture_output=True, text=True, check=True).stdout
+    names = [line.split()[-1].split("@")[0] for line in out.splitlines() if line.strip()]
+    return {n[1:] if sys.platform == "darwin" else n for n in names}
+
+
+def show(caps):
+    return " ".join(sorted(caps)) or "nothing"
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    args.add_argument("directory", type=pathlib.Path)
+    args.add_argument("program", nargs="?")
+    args.add_argument("--only")
+    args = args.parse_args()
+
+    manifest = without_comments((args.directory / "package.blood").read_text())
+    own = provided(args.directory)
+    rows = [("this server's own code", own)] + sorted(dependencies((args.directory / "package.lock").read_text()))
+    wide = max(len(name) for name, _ in rows)
+    for name, caps in rows:
+        print(f"{name:<{wide}}  {show(caps)}")
+    c_code = "allow_ffi: true" in manifest or re.search(r"\bffi:", manifest)
+    if c_code:
+        print("C code is allowed, and may do anything.")
+
+    wrong = []
+    allowed = set().union(*(caps for _, caps in rows))
+    if args.only is not None:
+        extra = allowed - set(filter(None, args.only.split(",")))
+        if extra:
+            wrong.append(f"more than expected is allowed: {show(extra)}")
+    if args.program:
+        names = imported(args.program)
+        print("\nThe program imports, from the system:")
+        for cap in IMPORTS:
+            these = sorted(n for n in names if KIND.get(n) == cap)
+            print(f"  {cap:<8} {' '.join(n + ' (the runtime)' * (n in RUNTIME) for n in these) or 'nothing'}")
+            extra = [n for n in these if n not in RUNTIME]
+            if extra and cap not in allowed and not c_code:
+                wrong.append(f"nobody may use {cap}, but the program imports {' '.join(extra)}")
+        around = sorted(names & {"dlsym", "syscall"})
+        if around:
+            print(f"  Every Blood program also imports {' and '.join(around)}, which could reach more than this shows.")
+    for w in wrong:
+        print(f"FAIL {w}")
+    sys.exit(1 if wrong else 0)
+
+
+main()
