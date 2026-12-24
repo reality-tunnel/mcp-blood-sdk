@@ -14,15 +14,15 @@ suites: security stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-clie
 [parallel]
 compiled: lint sanitizers previous stdio-edition others
 
-# The same in two halves for small machines. What measures time runs alone
-ci-scripts: build steady hostile stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-client-streams apps
+# The same in two halves for small machines. What measures time runs alone, and few compilers at once
+ci-scripts: build steady sanitizers previous hostile stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-client-streams apps
 
 ci-memory: memory
 
 ci-models: build tear-server tear-tasks tear-webhooks tear-client
 
 [parallel]
-steady: lint sanitizers previous stdio-edition security properties conformance conformance-client events e2e-client-auth inspector
+steady: lint stdio-edition security properties conformance conformance-client events e2e-client-auth inspector
 
 # What `package.lock` pins. Quick once it is there
 packages:
