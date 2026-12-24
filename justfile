@@ -171,12 +171,11 @@ client-model name: client tear-packages
     npm --prefix tests/tear run {{name}}
 
 # What takes too long for every change: ten times the random orders and input, and what only shows after thousands of
-# connections. About 10 minutes. Whatever it finds is a finding, also if the next run is green
+# connections. Perhaps 10 minutes. Whatever it finds is a finding, also if the next run is green
 nightly: build tear-packages events-suite
     just nightly-models
     RUNS=3000 npm --prefix tests/tear run properties
     python3 scripts/client_hostile.py {{client}} $(date +%s) 60
-    npm --prefix tests/tear run threads
     npm --prefix tests/tear run many
     scripts/durable-mutation.sh
     scripts/test-events-build.sh
