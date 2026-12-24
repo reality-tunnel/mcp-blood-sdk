@@ -540,6 +540,15 @@ def test_stdio():
     r = read()
     check("stdio: a cancelled subscription is silent", r.get("id") == 3, r)
 
+    # Cancelled before the server has opened them, most of them. None may stay open unseen.
+    send(*[m for i in range(300) for m in (message(f"early{i}", "subscriptions/listen", notifications={"toolsListChanged": True}), {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": f"early{i}"}})])
+    time.sleep(0.5)
+    send(message("change", "tools/call", name="test_trigger_tool_change", arguments={}), message("after", "tools/call", name="wait_for", arguments={"ms": 200}))
+    told = []
+    while (m := read()).get("id") != "after":
+        told += [m["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"]] if m.get("method") == "notifications/tools/list_changed" else []
+    check("stdio: a subscription that is cancelled at once is not left open", not told, told[:5])
+
     send(message(4, "tools/call", name="test_tool_with_progress", arguments={}, meta={"progressToken": 4}))
     read()
     send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 4}})
