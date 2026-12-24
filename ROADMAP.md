@@ -17,13 +17,13 @@ The goal is to meet the [Tier 1 SDK requirements](https://modelcontextprotocol.i
 | Stable release | Blocked: Blood is pre-alpha |
 | Issue triage and fix times | Starts when the repository is public |
 
-## In the checkout since v0.3.0
+## New in v0.4.0
 
 - [Derived tools and schemas](docs/guide.md#tools) cover typed arguments, results and forms. The handwritten handler API remains available.
-- The [stdio edition](docs/guide.md#without-the-network) builds with four permissions. Its release tag is still pending.
+- The [stdio edition](docs/guide.md#without-the-network) builds with four permissions, from the tag `v0.4.0-stdio`.
 - [Other HTTP paths](docs/guide.md#other-http-paths) share the MCP listener and admission checks. A bound server can report its port before it handles signals.
 - The optional [durable package](docs/guide.md#durable-storage) recovers tasks, events and webhook subscriptions after a single process restarts. Power loss and multiple writers remain outside its guarantees.
-- [Typed clients](docs/guide.md#client) report incomplete results and unknown content blocks. See the [upgrade notes](CHANGELOG.md#unreleased).
+- [Typed clients](docs/guide.md#client) report incomplete results and unknown content blocks. See the [upgrade notes](CHANGELOG.md#before-upgrading-from-v030).
 
 ## Not planned
 

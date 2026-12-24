@@ -2,7 +2,7 @@
 /// and stdio.
 Package {
     name: "mcp"
-    version: "0.3.0"
+    version: "0.4.0"
     deps: [
         Dep { name: "regex", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

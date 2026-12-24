@@ -1,6 +1,6 @@
 # Guide
 
-This guide follows the checkout. The [installation examples](../README.md#install) pin the previous release. See [what changed](../CHANGELOG.md#unreleased) for upgrade notes.
+This guide follows the checkout. The [installation examples](../README.md#install) pin the latest release, v0.4.0. The [changelog](../CHANGELOG.md) has upgrade notes.
 
 ## A complete server
 
@@ -621,12 +621,12 @@ Whoever goes over it gets a `429` that says when to try again. Callers without a
 
 The stdio edition omits HTTP, TLS, file loading and the client. It uses four permissions and no `grants`. In this checkout, run `just stdio-edition` to build and test a [derived server](../tests/stdio/server/main.blood) against a temporary local release.
 
-The example below shows the tag format. Replace `vX.Y.Z-stdio` with a published stdio tag when one is available. There is no stdio tag for v0.3.0.
+From v0.4.0 on, each release has a second tag for this edition:
 
 ```blood
 Dep {
     name: "mcp"
-    source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "vX.Y.Z-stdio", path: "mcp" }
+    source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "v0.4.0-stdio", path: "mcp" }
     caps: [.Clock, .Random, .Scheduler, .Stdio]
 }
 ```

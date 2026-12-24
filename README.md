@@ -11,7 +11,7 @@ It implements protocol revision `2026-07-28`: servers and [clients](docs/guide.m
 
 ## A server
 
-This example uses the unreleased SDK in this checkout. With Blood 0.0.21, run `blood pkg fetch` and `blood run hello.main` from the repository root. The server reads MCP messages on standard input. To use the published SDK in a separate project, see [Install](#install).
+This is the hello example from this checkout. With Blood 0.0.21, run `blood pkg fetch` and `blood run hello.main` from the repository root. The server reads MCP messages on standard input. To use the published SDK in a separate project, see [Install](#install).
 
 ```blood
 namespace hello
@@ -39,11 +39,11 @@ The [guide](docs/guide.md) covers both transports. Start with [hello](examples/h
 
 ## Install
 
-The standalone manifests below pin **v0.3.0** and use Blood 0.0.21. That release predates derived tools, the stdio edition, durable storage and the HTTP helpers above. See the [unreleased changes](CHANGELOG.md#unreleased) before upgrading, especially the stricter checks on client results and generated schemas.
+The standalone manifests below pin **v0.4.0** and use Blood 0.0.21. Coming from v0.3.0? Read the [upgrade notes](CHANGELOG.md#before-upgrading-from-v030) first, especially the stricter checks on client results and generated schemas.
 
 ### Standalone server
 
-Copy [the v0.3.0 hello server](https://github.com/reality-tunnel/mcp-blood-sdk/blob/v0.3.0/examples/hello/main.blood) to `main.blood` in a new directory. Save this as `package.blood` beside it.
+Copy [the v0.4.0 hello server](https://github.com/reality-tunnel/mcp-blood-sdk/blob/v0.4.0/examples/hello/main.blood) to `main.blood` in a new directory. Save this as `package.blood` beside it.
 
 ```blood
 Package {
@@ -52,7 +52,7 @@ Package {
     deps: [
         Dep {
             name: "mcp"
-            source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "v0.3.0", path: "mcp" }
+            source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "v0.4.0", path: "mcp" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
@@ -65,7 +65,7 @@ Package {
 }
 ```
 
-Run `blood pkg lock` and `blood build hello.main -o hello`. The [stdio edition](docs/guide.md#without-the-network) in this checkout uses four permissions and no grants. The manifests on this page use the full package.
+Run `blood pkg lock` and `blood build hello.main -o hello`. For a server without the network, the [stdio edition](docs/guide.md#without-the-network) at tag `v0.4.0-stdio` needs four permissions and no grants. The manifests on this page use the full package.
 
 ### Standalone client
 
@@ -79,7 +79,7 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep {
             name: "mcp"
-            source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "v0.3.0", path: "mcp" }
+            source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "v0.4.0", path: "mcp" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
