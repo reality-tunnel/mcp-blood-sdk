@@ -20,7 +20,8 @@ import threading
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts"))
-from e2e import Http, free_port, message  # noqa: E402
+from e2e import Http, message  # noqa: E402
+from servers import free_port  # noqa: E402
 
 LIMIT = 64
 META = {"io.modelcontextprotocol/clientCapabilities": {"extensions": {"io.modelcontextprotocol/tasks": {}}}}

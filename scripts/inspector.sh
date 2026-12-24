@@ -2,9 +2,12 @@
 # Uses our servers through the command line of the official MCP Inspector, as an independent client.
 # usage: inspector.sh path/to/conformance-server path/to/hello path/to/dice
 set -eu
+# shellcheck source=scripts/server.sh
+. "$(dirname "$0")/server.sh"
 server=$(realpath "$1")
 hello=$(realpath "$2")
 dice=$(realpath "$3")
+scripts=$(realpath "$(dirname "$0")")
 version=2.20.0
 
 dir=$(mktemp -d)
@@ -18,7 +21,7 @@ npm install --ignore-scripts --no-audit --no-fund --silent "@modelcontextprotoco
 export MCP_INSPECTOR_SECRET_STORE=memory MCP_AUTO_OPEN_ENABLED=false MCP_STORAGE_DIR="$dir/storage"
 export MCP_CATALOG_PATH="$dir/catalog.json" MCP_CLIENT_CONFIG_PATH="$dir/storage/client.json"
 
-free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+free_port() { PYTHONPATH="$scripts" python3 -c 'from servers import free_port; print(free_port())'; }
 wait_for() {
   i=0
   until curl -s -o /dev/null "$1"; do
@@ -27,11 +30,9 @@ wait_for() {
     sleep 0.1
   done
 }
-port=$(free_port)
-"$server" "$port" 2>/dev/null &
-pids="$pids $!"
+start_server "$server" server.log
+pids="$pids $pid"
 everything="http://127.0.0.1:$port/mcp"
-wait_for "$everything"
 port=$(free_port)
 PORT=$port "$dice" 2>/dev/null &
 pids="$pids $!"

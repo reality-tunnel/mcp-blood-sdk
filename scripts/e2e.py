@@ -13,6 +13,8 @@ import sys
 import threading
 import time
 
+from servers import start
+
 VERSION = "2026-07-28"
 META = {
     "io.modelcontextprotocol/protocolVersion": VERSION,
@@ -25,12 +27,6 @@ def check(name, ok, detail=""):
     print(("ok   " if ok else "FAIL ") + name + ("" if ok else f": {detail!r}"))
     if not ok:
         failures.append(name)
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def message(id, method, **params):
@@ -290,14 +286,15 @@ class Upstream:
     """A slow service for tools to call. `/PATH?ms=N` answers after N ms. Counts clients that hang up."""
 
     def __init__(self):
-        self.port = free_port()
+        self.port = 0
         self.calls = self.hangups = self.connections = 0
         started = threading.Event()
         threading.Thread(target=lambda: asyncio.run(self.serve(started)), daemon=True).start()
         started.wait()
 
     async def serve(self, started):
-        server = await asyncio.start_server(self.client, "127.0.0.1", self.port, backlog=2048)
+        server = await asyncio.start_server(self.client, "127.0.0.1", 0, backlog=2048)
+        self.port = server.sockets[0].getsockname()[1]
         started.set()
         await server.serve_forever()
 
@@ -356,7 +353,10 @@ def test_waits(port):
     check("waiting for nothing answers at once", text(r) == "", r)
     _, r = c.ask(wait_for(4, urls=[up.url("late", 3000), up.url("a")], timeout=200))
     check("a timeout keeps what did arrive", text(r) == "failed: Timed out\n200 /a", r)
-    _, r = c.ask(wait_for(5, urls=[f"http://127.0.0.1:{free_port()}/", "nonsense", up.url("huge")]))
+    # Bound and not listening, so it refuses everybody and nobody else can have it.
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        _, r = c.ask(wait_for(5, urls=[f"http://127.0.0.1:{closed.getsockname()[1]}/", "nonsense", up.url("huge")]))
     lines = text(r).split("\n")
     check("requests that fail say so", len(lines) == 3 and all(l.startswith("failed: ") for l in lines) and "large" in lines[2], r)
     _, r = c.ask(message(6, "resources/read", uri="test://waited"), **{"Mcp-Name": "test://waited"})
@@ -593,15 +593,8 @@ def test_stdio():
 
 
 def run_http():
-    port = free_port()
-    server = subprocess.Popen([SERVER, str(port)], stderr=subprocess.DEVNULL)
+    server, port = start(SERVER)
     try:
-        for _ in range(50):
-            try:
-                Http(port).close()
-                break
-            except ConnectionRefusedError:
-                time.sleep(0.05)
         test_http(port)
         streams = test_subscriptions(port)
         beats = test_events(port)

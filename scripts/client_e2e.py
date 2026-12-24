@@ -11,10 +11,10 @@ import os
 import subprocess
 import sys
 import threading
-import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from socket import create_connection, socket
+
+from servers import start
 
 CLIENT, SERVER = sys.argv[1:3]
 failures = []
@@ -31,22 +31,9 @@ def run(scenario, url):
     return subprocess.run([CLIENT, url], env=env, capture_output=True, text=True, timeout=60)
 
 
-def free_port():
-    with socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def test_tour():
-    port = free_port()
-    server = subprocess.Popen([SERVER, str(port)], stderr=subprocess.DEVNULL)
+    server, port = start(SERVER)
     try:
-        for _ in range(50):
-            try:
-                create_connection(("127.0.0.1", port)).close()
-                break
-            except ConnectionRefusedError:
-                time.sleep(0.05)
         r = run("self", f"http://127.0.0.1:{port}/mcp")
     finally:
         server.kill()

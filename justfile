@@ -139,7 +139,7 @@ security: build
 
 # A client that stops reading for a while is told what it missed
 stalled: build
-    python3 scripts/stalled_stream.py {{server}} 47401 25
+    python3 scripts/stalled_stream.py {{server}} 25
 
 # The official MCP Inspector as a client. It is built on the TypeScript SDK
 inspector: build

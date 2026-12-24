@@ -13,7 +13,8 @@ import tempfile
 import threading
 import time
 
-from e2e import Http, free_port, message
+from e2e import Http, message
+from servers import free_port
 
 META = {"io.modelcontextprotocol/clientCapabilities": {
     "elicitation": {"form": {}},

@@ -10,9 +10,9 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from socket import create_connection, socket
+
+from servers import start
 
 CLIENT, SERVER, LIBRARY = sys.argv[1:4]
 failures = []
@@ -31,17 +31,8 @@ def go(url, *steps, trace="", **context):
 
 
 def test_ours():
-    with socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    server = subprocess.Popen([SERVER, str(port)], stderr=subprocess.DEVNULL)
+    server, port = start(SERVER)
     try:
-        for _ in range(100):
-            try:
-                create_connection(("127.0.0.1", port)).close()
-                break
-            except ConnectionRefusedError:
-                time.sleep(0.05)
         root = "skill://acme/billing/refunds"
         said, _ = go(f"http://127.0.0.1:{port}/mcp", "skills", f"skill {root}/SKILL.md", f"load {root}/SKILL.md letters/yes.md", f"load {root}/SKILL.md ./logo.png", f"dir {root}", f"dir {root}/letters", f"dir {root}/SKILL.md", f"load {root}/SKILL.md ../git-workflow/SKILL.md", f"load {root}/SKILL.md letters/maybe.md", "skill skill://nobody/SKILL.md")
         check("skills are listed", said["skills"] == "3", said)

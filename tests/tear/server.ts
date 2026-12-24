@@ -1,6 +1,6 @@
 // Runs the real conformance server, and speaks to it over HTTP or stdio.
 import { spawn, type ChildProcess } from "node:child_process";
-import { connect, createServer, type Socket } from "node:net";
+import { connect, type Socket } from "node:net";
 import { fileURLToPath } from "node:url";
 
 const SERVER = process.env.MCP_SERVER ?? fileURLToPath(new URL("../../build/conformance-server", import.meta.url));
@@ -34,13 +34,6 @@ export interface Server {
 }
 
 export const said = (answer: any): string => answer.result?.content?.[0]?.text ?? JSON.stringify(answer.error);
-
-const freePort = () => new Promise<number>((done) => {
-  const s = createServer().listen(0, "127.0.0.1", () => {
-    const { port } = s.address() as { port: number };
-    s.close(() => done(port));
-  });
-});
 
 export const ended = (p: ChildProcess) => new Promise<number | null>((done) => (p.exitCode !== null || p.signalCode !== null ? done(p.exitCode) : p.once("exit", (code) => done(code))));
 
@@ -95,15 +88,19 @@ export class Responses {
 }
 
 export async function startHttp(): Promise<Server & { port: number; pid: number }> {
-  const port = await freePort();
-  const p = spawn(SERVER, [String(port)], { stdio: ["ignore", "ignore", "pipe"] });
-  await new Promise((r) => p.stderr!.once("data", r));
+  // It says which port it got once it is bound, so no other program can take that before.
+  const p = spawn(SERVER, ["0"], { stdio: ["ignore", "ignore", "pipe"] });
+  const port = await new Promise<number>((done, fail) => {
+    let said = "";
+    p.stderr!.on("data", (d) => {
+      said += d;
+      const at = /listening on http:\/\/127\.0\.0\.1:(\d+)\//.exec(said);
+      if (at) done(Number(at[1]));
+    });
+    p.once("exit", (code) => fail(new Error(`the server ended with ${code}: ${said}`)));
+  });
   const answers = new Map<string, any[]>();
   const sockets = new Map<string, Socket>();
-  const open = () => new Promise<Socket>((done, fail) => { const s = connect(port, "127.0.0.1", () => done(s)); s.once("error", fail); });
-  for (let i = 0; ; i++) {
-    try { (await open()).destroy(); break; } catch (e) { if (i > 100) throw e; await pause(5); }
-  }
   return {
     port, pid: p.pid!, answers,
     get alive() { return p.exitCode === null && p.signalCode === null; },

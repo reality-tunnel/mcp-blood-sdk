@@ -13,7 +13,9 @@ import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from socket import create_connection, socket
+from socket import create_connection
+
+from servers import free_port
 
 DICE, CLIENT = sys.argv[1:3]
 PAGE = "text/html;profile=mcp-app"
@@ -24,12 +26,6 @@ def check(name, ok, detail=""):
     print(("ok   " if ok else "FAIL ") + name + ("" if ok else f": {detail!r}"))
     if not ok:
         failures.append(name)
-
-
-def free_port():
-    with socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def show_page(url):

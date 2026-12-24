@@ -3,6 +3,8 @@
 /// with nothing loosened.
 ///
 ///   gate PORT [ORIGIN ...]
+///
+/// The first line of its output is the port, once it is bound. With 0 the system chooses one.
 namespace gate
 
 const ANY: str = r#"{"type": "object"}"#
@@ -151,24 +153,25 @@ pub fn main() -> u8 {
         } else if how == "--rate" {
             config.options.rate = .Some(mcp.Rate { count: std.num.parse_u64(args[2]) ?? 0, per: std.time.seconds(1) })
         } else if how.is_empty() && args.len() > 1 { config.allowed_origins = args[1..].to_vec() }
+        let server = mcp.http.Server.bind(config) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("gate: ${kind.message()}")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out("${server.port()}\n") ?? ()
         let ended = if how == "--tokens" {
             let rules = mcp.http.TokenRules {
                 resource: "https://gate.example/mcp", audiences: ["gate"], issuer: args[2].clone(), scopes: ["gate"], scopes_supported: ["gate", "notes:read", "notes:write"], leeway: std.time.seconds(5),
             }
-            provide { http.DnsLookup } { provide { http.Client.Reactor(mcp.client.reach(args[2])) } { provide { Gate, mcp.http.Auth.Tokens(rules) } { try mcp.http.serve(config) } } }
+            provide { http.DnsLookup } { provide { http.Client.Reactor(mcp.client.reach(args[2])) } { provide { Gate, mcp.http.Auth.Tokens(rules) } { try mcp.http.Server.run_on_signals(move server) } } }
         } else if how == "--fallback" {
-            provide { Gate, NamedAuth, Extras } { try mcp.http.serve_with(config) }
-        } else if port == 0 {
-            let fetch = if how == "--budget" || how == "--measured" {
-                http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_total: 1024 }
-            } else { mcp.FETCH_DEFAULTS }
-            provide { Gate, NamedAuth, mcp.Waits.With(fetch) } { try {
-                let server = mcp.http.Server.bind(config)?
-                std.sys.Stdio.write_out("${server.port()}\n") ?? ()
-                mcp.http.Server.run_on_signals(move server)?
-            } }
+            provide { Gate, NamedAuth, Extras } { try mcp.http.Server.run_on_signals_with(move server) }
+        } else if how == "--budget" || how == "--measured" {
+            let fetch = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_total: 1024 }
+            provide { Gate, NamedAuth, mcp.Waits.With(fetch) } { try mcp.http.Server.run_on_signals(move server) }
         } else {
-            provide { Gate, NamedAuth } { try mcp.http.serve(config) }
+            provide { Gate, NamedAuth } { try mcp.http.Server.run_on_signals(move server) }
         }
         if ended is .Err(e) {
             std.sys.Stdio.eprintln("gate: ${e.kind.message()}")

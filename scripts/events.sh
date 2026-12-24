@@ -5,31 +5,22 @@
 # The scenarios are not in a released suite yet. They come from
 # https://github.com/modelcontextprotocol/conformance/pull/521
 set -eu
+# shellcheck source=scripts/server.sh
+. "$(dirname "$0")/server.sh"
 server=$1
 suite=$2
 results=${3:-results-events}
-port=${PORT:-3940}
 rm -rf "$results"
 mkdir -p "$results"
 
 one() {
-  # The parent can poll before the background shell opens its redirection.
-  : >"$results/$1.server.log"
-  "$server" "$2" 2>>"$results/$1.server.log" &
-  pid=$!
-  i=0
-  until grep -q listening "$results/$1.server.log" || [ "$i" -ge 50 ]; do i=$((i + 1)); sleep 0.1; done
-  sleep 0.2
-  node "$suite" server --url "http://127.0.0.1:$2/mcp" --scenario "$1" --timeout 60000 -o "$results" >"$results/$1.log" 2>&1 || :
+  start_server "$server" "$results/$1.server.log" || return 1
+  node "$suite" server --url "http://127.0.0.1:$port/mcp" --scenario "$1" --timeout 60000 -o "$results" >"$results/$1.log" 2>&1 || :
   kill "$pid" 2>/dev/null || :
   wait "$pid" || :
 }
 
-n=0
-for s in events-discovery events-poll events-push events-webhook events-webhook-delivery; do
-  one "$s" $((port + n)) &
-  n=$((n + 1))
-done
+for s in events-discovery events-poll events-push events-webhook events-webhook-delivery; do one "$s" & done
 wait
 
 code=0

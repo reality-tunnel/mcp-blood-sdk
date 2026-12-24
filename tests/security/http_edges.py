@@ -7,7 +7,7 @@ usage: http_edges.py path/to/gate
 import json
 import sys
 
-from probe import Server, body_of, json_of, post, raw, status_of
+from probe import Server, body_of, post, raw, status_of
 
 failures = []
 

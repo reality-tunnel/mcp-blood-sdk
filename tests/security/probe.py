@@ -5,9 +5,16 @@ Every server gets a time limit and is stopped by pid.
 """
 
 import json
+import re
+import select
 import socket
 import subprocess
+import sys
 import time
+from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+from together import together  # noqa: E402,F401
 
 VERSION = "2026-07-28"
 META = {
@@ -16,26 +23,15 @@ META = {
 }
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 class Server:
-    def __init__(self, binary, args=None, env=None, extra=()):
-        self.port = free_port()
-        argv = [binary] + (args if args is not None else [str(self.port), *extra])
-        self.proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            try:
-                socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
-                return
-            except OSError:
-                time.sleep(0.05)
-        self.stop()
-        raise RuntimeError("server did not start")
+    """`gate` on a port that the system chose. It says which one as soon as it is bound, so nobody can take it before."""
+
+    def __init__(self, binary, extra=()):
+        self.proc = subprocess.Popen([binary, "0", *extra], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        said = self.proc.stdout.readline() if select.select([self.proc.stdout], [], [], 10)[0] else b""
+        if not re.fullmatch(rb"[1-9]\d*\n", said):
+            raise RuntimeError(f"the server did not start: {self.stop()}")
+        self.port = int(said)
 
     def alive(self):
         return self.proc.poll() is None
@@ -54,6 +50,7 @@ class Server:
                 self.proc.wait(5)
         err = self.proc.stderr.read().decode(errors="replace")
         self.proc.stderr.close()
+        self.proc.stdout.close()
         return self.proc.returncode, err
 
 

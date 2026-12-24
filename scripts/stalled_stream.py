@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """A stream whose client stops reading while events pour in, and then reads again.
 
-usage: stalled_stream.py path/to/conformance-server PORT SECONDS
+usage: stalled_stream.py path/to/conformance-server SECONDS
 
 The server is made to emit fast enough to fill the stream's queue and to push its place out of the
 log (8192 events) within SECONDS: 25 are enough everywhere. Fails if a hole in what was read was not announced
 with `truncated`.
 """
-import json, os, socket, subprocess, sys, time
-server, port, stall = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
-p = subprocess.Popen([server, str(port)], stderr=subprocess.PIPE, env={**os.environ, "MCP_TICK_MS": "1"})
-p.stderr.readline()
-time.sleep(0.3)
+import json, socket, subprocess, sys, time
+
+from servers import start
+
+stall = float(sys.argv[2])
+p, port = start(sys.argv[1], MCP_TICK_MS="1")
 ok = False
 try:
     s = socket.socket()

@@ -499,10 +499,13 @@ fn serve_as(first: str) -> u8
             mcp.stdio.serve(mcp.stdio.Config { options })?
         } else {
             let port = std.num.parse_u64(first)?.to_u16()
-            std.sys.Stdio.eprintln("listening on http://127.0.0.1:$port/mcp")
             // A wrong limit on open files, for tests of what happens when the server runs out of them all the same.
             let file_limit = std.num.parse_u64(std.os.env("MCP_FILE_LIMIT") ?? "") ?? 0
-            mcp.http.serve_on_host(mcp.http.Config { port, options, file_limit })?
+            // Like `serve_on_host`, but it says where it listens once that is true. Tests ask for port 0, so that no other
+            // program can take a port between their choice and this server's start.
+            let server = mcp.http.Server.bind(mcp.http.Config.for_host(mcp.http.Config { port, options, file_limit }))?
+            std.sys.Stdio.eprintln("listening on http://127.0.0.1:${server.port()}/mcp")
+            mcp.http.Server.run_on_signals(move server)?
         }
         0
     } catch {

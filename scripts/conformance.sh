@@ -5,26 +5,17 @@
 # Every scenario must pass, including those that 2026-07-28 does not require: the Tasks extension
 # and the pending ones. Warnings count as failures.
 set -eu
+# shellcheck source=scripts/server.sh
+. "$(dirname "$0")/server.sh"
 server=$1
 results=${2:-results}
-port=${PORT:-3917}
 version=0.2.0
 
 rm -rf "$results"
 mkdir -p "$results"
-"$server" "$port" 2>"$results/server.log" &
-pid=$!
-trap 'kill "$pid" 2>/dev/null && wait "$pid" || :' EXIT
-i=0
-# Something else may hold the port: only this server's own greeting counts.
-until grep -q listening "$results/server.log" && kill -0 "$pid" 2>/dev/null && curl -s -o /dev/null "http://127.0.0.1:$port/"; do
-  i=$((i + 1))
-  if [ "$i" -ge 50 ] || ! kill -0 "$pid" 2>/dev/null; then
-    echo "the server did not start" >&2
-    exit 1
-  fi
-  sleep 0.1
-done
+pid=
+trap '[ -z "$pid" ] || { kill "$pid" 2>/dev/null && wait "$pid"; } || :' EXIT
+start_server "$server" "$results/server.log"
 
 code=0
 npx --yes "@modelcontextprotocol/conformance@$version" server \
