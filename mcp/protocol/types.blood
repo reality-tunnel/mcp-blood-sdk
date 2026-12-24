@@ -38,6 +38,8 @@ pub struct Capabilities {
     pub events_changed: bool = false,
     /// Tools may have pages. See `Tool.ui`. Pages are resources, so this turns on `resources` as well.
     pub apps: bool = false,
+    /// See `Handler.skills`. The files of skills are resources, so this turns on `resources` as well.
+    pub skills: bool = false,
 }
 
 @derive(Copy)

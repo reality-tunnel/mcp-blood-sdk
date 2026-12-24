@@ -1,0 +1,44 @@
+/// Serves every skill in a directory, over stdio. It has no tools: a skill is text for a model.
+///
+///   library DIRECTORY
+namespace library
+
+layer Library(book: mcp.SkillBook): mcp.Handler {
+    fn info() -> mcp.Implementation { mcp.Implementation { name: "library", version: "1.0.0" } }
+
+    fn capabilities() -> mcp.Capabilities { mcp.Capabilities { skills: true } }
+
+    fn skills(_cx: mcp.Context) -> Vec<mcp.Skill> { book.skills() }
+
+    fn resources(_cx: mcp.Context) -> Vec<mcp.Resource> { book.resources() }
+
+    fn read_resource(_cx: mcp.Context, uri: str) -> mcp.ReadReply fails { mcp.RpcError } {
+        let .Some(file) = book.read(uri) else { fail mcp.RpcError.resource_not_found(uri) }
+        .Done(file)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, mcp.Local } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: library DIRECTORY")
+            return 2
+        }
+        let book = mcp.SkillBook.load(args[0]) catch {
+            mcp.BadSkill { reason } => {
+                std.sys.Stdio.eprintln("library: $reason")
+                return 1
+            }
+        }
+        provide { Library(book) } {
+            mcp.stdio.serve(mcp.stdio.Config {}) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("library: could not go on")
+                    return 1
+                }
+            }
+        }
+        0
+    }
+}

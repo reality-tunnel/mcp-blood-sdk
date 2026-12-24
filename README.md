@@ -4,7 +4,7 @@
 
 A [Model Context Protocol](https://modelcontextprotocol.io) SDK written in [Blood](https://blood-lang.org).
 
-It implements protocol revision `2026-07-28`: servers and [clients](docs/guide.md#client) over Streamable HTTP and stdio, with the [Tasks](https://github.com/modelcontextprotocol/ext-tasks) and [Events](https://github.com/modelcontextprotocol/ext-events) extensions on both sides, tools with [pages](docs/guide.md#pages) ([MCP Apps](https://github.com/modelcontextprotocol/ext-apps)), and OAuth. It passes every required server and client scenario of the [official conformance suite](https://github.com/modelcontextprotocol/conformance) 0.2.0 for that revision, and the [proposed Events scenarios](https://github.com/modelcontextprotocol/conformance/pull/521). See the [roadmap](ROADMAP.md).
+It implements protocol revision `2026-07-28`: servers and [clients](docs/guide.md#client) over Streamable HTTP and stdio, with the [Tasks](https://github.com/modelcontextprotocol/ext-tasks) and [Events](https://github.com/modelcontextprotocol/ext-events) extensions on both sides, tools with [pages](docs/guide.md#pages) ([MCP Apps](https://github.com/modelcontextprotocol/ext-apps)), [skills](docs/guide.md#skills), and OAuth. It passes every required server and client scenario of the [official conformance suite](https://github.com/modelcontextprotocol/conformance) 0.2.0 for that revision, and the [proposed Events scenarios](https://github.com/modelcontextprotocol/conformance/pull/521). See the [roadmap](ROADMAP.md).
 
 > [!WARNING]
 > Not for production. Blood itself is early pre-alpha, and its cryptography and TLS, which this SDK uses for signing in, for request state and for webhooks, are unaudited.
@@ -50,7 +50,7 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
 
 To serve HTTP instead, provide `mcp.http.Auth.Open` as well and call `mcp.http.serve(mcp.http.Config { port: 3000 })`.
 
-The [guide](docs/guide.md) covers every feature. [`examples/hello`](examples/hello/main.blood) is the server above, and [`examples/notes`](examples/notes/main.blood) uses most of the server side. [`examples/dice`](examples/dice/main.blood) has a page to roll its dice on. [`examples/tools`](examples/tools/main.blood) is a client.
+The [guide](docs/guide.md) covers every feature. [`examples/hello`](examples/hello/main.blood) is the server above, and [`examples/notes`](examples/notes/main.blood) uses most of the server side. [`examples/dice`](examples/dice/main.blood) has a page to roll its dice on, and [`examples/library`](examples/library/main.blood) serves skills. [`examples/tools`](examples/tools/main.blood) is a client.
 
 ## Install
 

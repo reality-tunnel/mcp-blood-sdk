@@ -1,0 +1,121 @@
+/// Skills that are made of files, in memory or on a disk.
+namespace mcp
+
+/// A file for `SkillBook.add`. The path is relative to the skill's directory.
+pub struct SkillPage { pub path: str, pub data: Vec<u8> }
+
+pub fn SkillPage.text(path: str, text: str) -> SkillPage { SkillPage { path: path.clone(), data: std.bytes.of_str(text) } }
+
+/// Skills and the content of their files. Fill it before the server starts, and answer from it:
+///
+/// - `Handler.skills` returns `book.skills()`,
+/// - `Handler.read_resource` tries `book.read(uri)` first.
+pub struct SkillBook {
+    priv entries: Vec<Skill>,
+    priv contents: Map<str, Vec<u8>>,
+}
+
+pub fn SkillBook.new() -> SkillBook { SkillBook { entries: [], contents: Map.new() } }
+
+/// Adds a skill. `path` is where it is found under `skill://`, and ends in the skill's name: `refunds`, or
+/// `acme/billing/refunds`. One of the files must be `SKILL.md`.
+pub fn SkillBook.add(mut b: SkillBook, path: str, files: Vec<SkillPage>) fails { BadSkill } {
+    let root = "skill://${encoded_path(path)?}"
+    let entry = Skill { uri: "$root$MANIFEST", frontmatter: "", files: .None }
+    if b.entries.any({ s => s.uri == entry.uri }) { fail no_skill("there is already a skill at $path") }
+    let listed: Vec<SkillFile> = []
+    for f in files {
+        let uri = "$root/${encoded_path(f.path)?}"
+        if uri == entry.uri {
+            let text = std.text.from_utf8(f.data) catch { std.Malformed { .. } => fail no_skill("its SKILL.md is not UTF-8") }
+            entry.frontmatter = read_frontmatter(text)?
+        }
+        listed.push(SkillFile { uri, digest: skill_digest(f.data), size: f.data.len(), mime_type: mime_of(f.path) })
+    }
+    if entry.frontmatter.is_empty() { fail no_skill("it has no SKILL.md") }
+    listed.sort_by_key { f => f.uri.clone() }
+    entry.files = .Some(listed.clone())
+    if entry.problem() is .Some(why) { fail no_skill(why) }
+    // Only now, so that a skill that is refused leaves nothing behind.
+    for f in files { let _ = b.contents.insert("$root/${encoded_path(f.path)?}", f.data.clone()) }
+    b.entries.push(entry)
+}
+
+/// The path as part of a URI.
+priv fn encoded_path(path: str) -> str fails { BadSkill } {
+    let out: str = ""
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part.contains("\\") { fail no_skill("$path is not a path inside a skill") }
+        if !out.is_empty() { out.push("/") }
+        std.url.encode_component(mut out, part)
+    }
+    out
+}
+
+/// Reads every skill below the directory `dir`: each directory that has a `SKILL.md`. A skill inside another is
+/// both a skill of its own and part of the other. Hidden files and symbolic links are left out, so that nothing
+/// is published by accident. Fails at the first skill that is not valid, and names it.
+pub fn SkillBook.load(dir: str) -> SkillBook needs { std.sys.Fs } fails { BadSkill } {
+    let b = SkillBook.new()
+    let found: Vec<str> = []
+    let all: Vec<str> = []
+    walk_files(dir, "", 0, mut all)?
+    for f in all { if f == "SKILL.md" { fail no_skill("$dir is itself a skill. Name the directory that it is in") } }
+    for f in all { if f.ends_with(MANIFEST) { found.push(f[..f.len() - MANIFEST.len()].clone()) } }
+    for path in found {
+        let files: Vec<SkillPage> = []
+        let total: u64 = 0
+        for f in all {
+            if !f.starts_with("$path/") { continue }
+            let data = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, f), MAX_SKILL_BYTES) catch {
+                std.sys.IoError { kind, .. } => fail no_skill("could not read $f: ${kind.message()}"),
+            }
+            total += data.len()
+            if total > MAX_SKILL_BYTES { fail no_skill("the skill $path is larger than $MAX_SKILL_BYTES bytes") }
+            files.push(SkillPage { path: f[path.len() + 1..].clone(), data: data.view_of().to_vec() })
+        }
+        b.add(path, files) catch { BadSkill { reason } => fail no_skill("the skill $path is not valid: $reason") }
+    }
+    b
+}
+
+/// Deeper than any skill needs, and what keeps a strange file system from going on forever.
+priv const MAX_DEPTH: u64 = 32
+priv const MAX_FOUND: u64 = 100_000
+
+priv fn walk_files(dir: str, at: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } fails { BadSkill } {
+    if depth > MAX_DEPTH { fail no_skill("$at is too deep") }
+    let here = if at.is_empty() { dir.clone() } else { std.path.join(dir, at) }
+    let entries = std.sys.Fs.list(here) catch { std.sys.IoError { kind, .. } => fail no_skill("could not read $here: ${kind.message()}") }
+    // The order in which a file system lists its files means nothing, and differs from one to the next.
+    entries.sort_by_key { e => e.name.clone() }
+    for e in entries {
+        if e.hidden || e.name.starts_with(".") { continue }
+        let path = if at.is_empty() { e.name.clone() } else { "$at/${e.name}" }
+        match e.kind {
+            .Dir => walk_files(dir, path, depth + 1, mut out)?,
+            .File => out.push(path),
+            .Symlink | .Other => (),
+        }
+        if out.len() > MAX_FOUND { fail no_skill("$dir has too many files") }
+    }
+}
+
+/// For `Handler.skills`.
+pub fn SkillBook.skills(b: SkillBook) -> Vec<Skill> { b.entries.clone() }
+
+/// A file of one of the skills, for `Handler.read_resource`.
+pub fn SkillBook.read(b: SkillBook, uri: str) -> Option<ReadResult> {
+    let .Some(data) = b.contents.get_cloned(uri) else { return .None }
+    let mime_type = mime_of(uri)
+    // Text is sent as text if it comes back as the same bytes, because clients check them.
+    let body: Body = if (try std.text.from_utf8(data)).ok() is .Some(text) { .Text(text) } else { .Blob(data) }
+    .Some(ReadResult { contents: [ResourceContents { uri: uri.clone(), mime_type, body }] })
+}
+
+/// The `SKILL.md` of each skill, for servers that want them in `Handler.resources` as well.
+pub fn SkillBook.resources(b: SkillBook) -> Vec<Resource> {
+    let out: Vec<Resource> = []
+    for s in b.entries { out.push(Resource { uri: s.uri.clone(), name: s.name(), description: s.description(), mime_type: "text/markdown" }) }
+    out
+}

@@ -21,7 +21,10 @@ priv const MAX_KEPT: u64 = 256
 priv const MAX_FRESH_MS: u64 = 86_400_000
 
 /// Forgets every answer that is kept, so that the next calls ask the server again.
-pub fn Client.forget(c: Client) { forget_if(c.memo, "") }
+pub fn Client.forget(c: Client) {
+    c.extensions.with { mut e => e = .None }
+    forget_if(c.memo, "")
+}
 
 /// Forgets the answers to methods that start with `method`.
 priv fn forget_if(memo: std.sync.Mutex<Memo>, method: str) {
@@ -77,6 +80,8 @@ priv fn forget_changed(c: Client, change: Change) {
         .Prompts => forget_if(c.memo, "prompts/"),
         .Resources => {
             forget_if(c.memo, "resources/list")
+            forget_if(c.memo, "resources/directory/")
+            forget_if(c.memo, "skills/")
             forget_if(c.memo, "resources/templates/")
         }
         // It may be part of another resource, and only the server knows of which.

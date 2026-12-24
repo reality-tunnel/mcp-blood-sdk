@@ -52,7 +52,7 @@ def test_tour():
         server.kill()
     lines = r.stdout.splitlines()
     check("the tour ends well", r.returncode == 0, r.stderr + r.stdout)
-    for want in ["greet Hello, Ada!", "header True", "failed True", "asked True", "missing -32602", "resources 3 templates 1", "complete 4"]:
+    for want in ["greet Hello, Ada!", "header True", "failed True", "asked True", "missing -32602", "resources 6 templates 1", "complete 4"]:
         check(f"tour: {want}", want.lower() in r.stdout.lower(), lines)
     check("progress arrives before the answer", lines.count("notified notifications/progress") == 3 and any(l.startswith("progress ") for l in lines), lines)
 

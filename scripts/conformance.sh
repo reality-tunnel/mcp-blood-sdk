@@ -31,6 +31,17 @@ npx --yes "@modelcontextprotocol/conformance@$version" server \
   --url "http://127.0.0.1:$port/mcp" --requirements 2026-07-28 -o "$results" >"$results/log.txt" 2>&1 || code=$?
 sed -n '/=== SUMMARY ===/,$p' "$results/log.txt"
 
+# Skills are an extension that the suite leaves out.
+for name in enumeration manifest directory; do
+  npx --yes "@modelcontextprotocol/conformance@$version" server \
+    --url "http://127.0.0.1:$port/mcp" --scenario "sep-2640-skills-$name" -o "$results" >"$results/skills-$name.txt" 2>&1 || code=$?
+done
+skills=$(jq -s 'add | length' "$results"/server-sep-2640-*/checks.json)
+[ "${skills:-0}" -ge 30 ] || { echo "only ${skills:-0} checks of skills" >&2; code=1; }
+echo "Skills: $skills checks"
+skipped=$(jq -r '.[] | select(.status == "SKIPPED") | .id' "$results"/server-sep-2640-*/checks.json)
+[ -z "$skipped" ] || { echo "skipped: $skipped" >&2; code=1; }
+
 failures=$(jq -r '.[] | select(.status == "FAILURE") | .id' "$results"/server-*/checks.json)
 [ -z "$failures" ] || { echo "failures: $failures" >&2; code=1; }
 warnings=$(jq -r '.[] | select(.status == "WARNING") | .id' "$results"/server-*/checks.json)

@@ -64,7 +64,7 @@ pub fn put_capabilities(mut o: std.json.Writer, c: Capabilities) {
     if c.prompts {
         o.field_object("prompts") { mut w => if c.prompts_changed { w.field_bool("listChanged", true) } }
     }
-    if c.resources || c.apps {
+    if c.resources || c.apps || c.skills {
         o.field_object("resources") { mut w =>
             if c.resources_changed { w.field_bool("listChanged", true) }
             if c.resources_subscribe { w.field_bool("subscribe", true) }
@@ -72,12 +72,13 @@ pub fn put_capabilities(mut o: std.json.Writer, c: Capabilities) {
     }
     if c.completions { o.field_object("completions") { mut _w => () } }
     if c.logging { o.field_object("logging") { mut _w => () } }
-    if c.tasks || c.events || c.apps {
+    if c.tasks || c.events || c.apps || c.skills {
         o.field_object("extensions") { mut x =>
             if c.tasks { x.field_object(TASKS_EXTENSION) { mut _w => () } }
             if c.events {
                 x.field_object(EVENTS_EXTENSION) { mut w => if c.events_changed { w.field_bool("listChanged", true) } }
             }
+            if c.skills { x.field_object(SKILLS_EXTENSION) { mut w => w.field_bool("directoryRead", true) } }
             if c.apps { x.field_object(APPS_EXTENSION) { mut w => w.field_array("mimeTypes") { mut a => a.str(PAGE_TYPE) } } }
         }
     }

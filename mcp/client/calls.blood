@@ -228,27 +228,35 @@ pub fn Client.complete(c: Client, target: mcp.CompletionRef, argument: str, valu
     out
 }
 
-/// `Client.list` for the other files.
-priv fn list_all(c: Client, method: str, member: str) -> Vec<std.json.Value>
+/// `Client.request` for the other files.
+priv fn request_one(c: Client, method: str, params: str, limits: Limits) -> std.json.Value
     needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
     fails { Failure }
 {
-    c.list(method, member, Limits {})?
+    c.request(method, params, limits)?
+}
+
+/// `Client.list` for the other files.
+priv fn list_all(c: Client, method: str, member: str, limits: Limits = Limits {}, asked: str = "{}") -> Vec<std.json.Value>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    c.list(method, member, limits, asked)?
 }
 
 /// Every entry of a list, across its pages.
-priv fn Client.list(c: Client, method: str, member: str, limits: Limits) -> Vec<std.json.Value>
+priv fn Client.list(c: Client, method: str, member: str, limits: Limits, asked: str = "{}") -> Vec<std.json.Value>
     needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
     fails { Failure }
 {
-    let age = match recall(c, method, "{}") {
+    let age = match recall(c, method, asked) {
         .Ok(known) => return known.clone(),
         .Err(n) => n,
     }
     let out: Vec<std.json.Value> = []
     // A list is as fresh as its least fresh page.
     let fresh = MAX_FRESH_MS
-    let params: str = "{}"
+    let params = asked.clone()
     let last: str = ""
     let size: u64 = 0
     for _page in 0..MAX_PAGES {
@@ -261,13 +269,14 @@ priv fn Client.list(c: Client, method: str, member: str, limits: Limits) -> Vec<
             if all.at_view(i) is .Some(v) { out.push(v.to_owned()) }
         }
         let .Some(next) = mcp.text_field(r, "nextCursor") else {
-            keep(c, method, "{}", out, fresh, age)
+            keep(c, method, asked, out, fresh, age)
             return out
         }
         if next == last { fail .Protocol("$method repeats a page forever") }
         let w = std.json.Writer.new()
         w.object { mut o => o.field_str("cursor", next) }
-        params = w.finish()
+        let page = w.finish()
+        params = if asked == "{}" { page } else { "${asked[..asked.len() - 1]},${page[1..]}" }
         last = next
     }
     fail .Protocol("$method has too many pages")

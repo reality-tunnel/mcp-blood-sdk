@@ -23,4 +23,13 @@ warned=$(echo "$summary" | grep -E '^. .*[1-9][0-9]* warnings' || :)
 for name in client-credentials-jwt client-credentials-basic enterprise-managed-authorization dpop dpop-nonce wif-jwt-bearer; do
   echo "$summary" | grep -qE "^✓ auth/$name: [1-9][0-9]* passed, 0 failed" || { echo "failed: auth/$name" >&2; code=1; }
 done
+
+# Skills are an extension, so the suite leaves them out too.
+for name in no-prefetch verify-digest verify-size verify-frontmatter; do
+  out=$(npx --yes "@modelcontextprotocol/conformance@$version" client --command "$client" --scenario "sep-2640-client-$name" -o "$results" 2>&1) || :
+  if echo "$out" | grep -qE "Passed: [1-9][0-9]*/[1-9][0-9]*, 0 failed, 0 warnings"; then echo "✓ sep-2640-client-$name"; else
+    echo "$out"
+    code=1
+  fi
+done
 exit "$code"

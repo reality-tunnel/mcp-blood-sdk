@@ -108,6 +108,8 @@ pub struct Client {
     /// The output schema of each tool seen so far that has one.
     priv promises: std.sync.Mutex<Vec<(str, str)>>,
     priv memo: std.sync.Mutex<Memo>,
+    /// The extensions that the server named, once it was asked.
+    priv extensions: std.sync.Mutex<Option<std.json.Value>>,
     /// The mirrored arguments of each event type seen so far.
     priv event_mirrors: std.sync.Mutex<Vec<Mirrored>>,
     priv grant: std.sync.Mutex<Option<Grant>>,
@@ -131,7 +133,7 @@ pub fn Client.new(move config: Config) -> Client {
     let _ = turn.send(true)
     Client {
         config: move config, next_id: std.sync.Atomic.new<u64>(1), mirrors: std.sync.Mutex.new(Vec.new<Mirrored>()),
-        promises: std.sync.Mutex.new(Vec.new<(str, str)>()), memo: std.sync.Mutex.new(Memo {}),
+        promises: std.sync.Mutex.new(Vec.new<(str, str)>()), memo: std.sync.Mutex.new(Memo {}), extensions: std.sync.Mutex.new(Option<std.json.Value>.None),
         event_mirrors: std.sync.Mutex.new(Vec.new<Mirrored>()),
         grant: std.sync.Mutex.new(Option<Grant>.None), vaulted: std.sync.Mutex.new(""), known: std.sync.Mutex.new(Option<Identity>.None), turn: move turn,
         refused: std.sync.Mutex.new((0, "")), nonces: std.sync.Mutex.new(Map.new<str, str>()), local: false, pipe: pipe_new(),
@@ -140,10 +142,11 @@ pub fn Client.new(move config: Config) -> Client {
 
 /// Ends a program that `start` started: closes its input, waits, and then insists.
 pub fn Client.close(move c: Client) needs { std.sys.Process, std.sys.Clock } {
-    let Client { mirrors, promises, memo, event_mirrors, grant, vaulted, known, turn, refused, nonces, pipe, .. } = move c
+    let Client { mirrors, promises, memo, extensions, event_mirrors, grant, vaulted, known, turn, refused, nonces, pipe, .. } = move c
     let _ = std.sync.Mutex.into_inner(move mirrors)
     let _ = std.sync.Mutex.into_inner(move promises)
     let _ = std.sync.Mutex.into_inner(move memo)
+    let _ = std.sync.Mutex.into_inner(move extensions)
     let _ = std.sync.Mutex.into_inner(move event_mirrors)
     let _ = std.sync.Mutex.into_inner(move grant)
     let _ = std.sync.Mutex.into_inner(move vaulted)

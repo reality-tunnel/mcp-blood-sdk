@@ -1,0 +1,139 @@
+/// The skills of a server, and their files, checked against what the server said about them.
+///
+/// A skill is text from the server that tells a model what to do. So ask the user before you load one, say
+/// which server it is from, and give it no permission because it asks for some (`allowed-tools`).
+namespace mcp.client
+
+/// Every skill that the server lists. It may serve others too, which `get_skill` finds by their URI. Entries
+/// that break the rules are left out, with a warning.
+pub fn Client.list_skills(c: Client, limits: Limits = Limits {}) -> Vec<mcp.Skill>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    need_skills(c, limits)?
+    let out: Vec<mcp.Skill> = []
+    for v in list_all(c, "skills/list", "skills", limits)? {
+        let .Some(s) = mcp.read_skill(v) else {
+            App.warn("ignored a skill that lacks something")
+            continue
+        }
+        if s.problem() is .Some(why) {
+            App.warn(printable("ignored the skill ${s.uri}: $why"))
+            continue
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// One skill, by the URI of its `SKILL.md`. Also gets the current entry of a skill that has changed.
+pub fn Client.get_skill(c: Client, uri: str, limits: Limits = Limits {}) -> mcp.Skill
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    need_skills(c, limits)?
+    let w = std.json.Writer.new()
+    w.object { mut o => o.field_str("uri", uri) }
+    let r = request_one(c, "skills/get", w.finish(), limits)?
+    let got: Option<mcp.Skill> = if r.get_view("skill") is .Some(v) { mcp.read_skill(v) } else { .None }
+    let .Some(s) = got else { fail .Protocol("the answer to skills/get is not a skill") }
+    if s.uri != uri { fail .Protocol("the answer to skills/get is about another skill") }
+    if s.problem() is .Some(why) { fail .Protocol("the skill $uri is not valid: $why") }
+    s
+}
+
+/// The text of a skill's `SKILL.md`, for the model. Fails if it is not what the entry describes: then the skill
+/// has changed or was tampered with. Get the entry again, and ask the user again.
+pub fn Client.load_skill(c: Client, skill: mcp.Skill, limits: Limits = Limits {}) -> str
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let data = c.skill_file(skill, "SKILL.md", limits)?
+    let text = std.text.from_utf8(data) catch { std.Malformed { .. } => fail changed(skill, "SKILL.md is not text") }
+    let front = mcp.read_frontmatter(text) catch { mcp.BadSkill { reason } => fail changed(skill, reason) }
+    if !mcp.same_json(std.json.Value.parse(front) ?? .Null, std.json.Value.parse(skill.frontmatter) ?? .Null) {
+        fail changed(skill, "the frontmatter of SKILL.md is not that of the entry")
+    }
+    text
+}
+
+/// A file of a skill. `path` is relative to the skill's directory, as the text of a skill refers to its files. Only
+/// files that the entry lists can be read, and only as it describes them. If the entry lists none because the
+/// server makes them up, there is nothing to check.
+pub fn Client.skill_file(c: Client, skill: mcp.Skill, path: str, limits: Limits = Limits {}) -> Vec<u8>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    if skill.problem() is .Some(why) { fail .Invalid("the skill is not valid: $why") }
+    let uri = file_uri(skill, path)?
+    let want: Option<mcp.SkillFile> = .None
+    if skill.files is .Some(files) {
+        let .Some(at) = files.find_index({ f => f.uri == uri }) else { fail changed(skill, "$path is not one of its files") }
+        want = .Some(files[at].clone())
+    }
+    let got = c.read(uri, limits)?
+    let .Some(at) = got.contents.find_index({ p => p.uri == uri }) else { fail .Protocol("the answer is not about $uri") }
+    let data: Vec<u8> = match got.contents[at].body {
+        .Text(t) => std.bytes.of_str(t),
+        .Blob(b) => b.clone(),
+    }
+    if want is .Some(f) {
+        if data.len() != f.size { fail changed(skill, "$path has another size") }
+        if mcp.skill_digest(data) != f.digest { fail changed(skill, "$path has other content") }
+    } else if data.len() > mcp.MAX_SKILL_BYTES { fail .Protocol("$path is too large") }
+    data
+}
+
+/// What is directly inside a directory of the server, such as `Skill.root`. The entry of a skill already has all its
+/// files, so this is for skills without such a list, and for other directories.
+pub fn Client.read_directory(c: Client, uri: str, limits: Limits = Limits {}) -> Vec<mcp.Resource>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let .Some(settings) = c.extension(mcp.SKILLS_EXTENSION, limits)? else { fail .Invalid("the server has no skills") }
+    if !is_true(settings, "directoryRead") { fail .Invalid("the server does not list directories") }
+    let out: Vec<mcp.Resource> = []
+    let w = std.json.Writer.new()
+    w.object { mut o => o.field_str("uri", uri) }
+    for v in list_all(c, "resources/directory/read", "resources", limits, w.finish())? {
+        if mcp.read_resource(v) is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+/// What the server says about an extension that it supports.
+pub fn Client.extension(c: Client, name: str, limits: Limits = Limits {}) -> Option<std.json.Value>
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    let known = c.extensions.with { mut e => e.clone() }
+    let all: std.json.Value = if known is .Some(v) { v.clone() } else {
+        let d = c.discover(limits)?
+        let found: std.json.Value = if d.capabilities.get_view("extensions") is .Some(v) { v.to_owned() } else { .Null }
+        c.extensions.with { mut e => e = .Some(found.clone()) }
+        found
+    }
+    let .Some(v) = all.get_view(name) else { return .None }
+    if v.is_object() { .Some(v.to_owned()) } else { .None }
+}
+
+priv fn need_skills(c: Client, limits: Limits)
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    if c.extension(mcp.SKILLS_EXTENSION, limits)? is .None { fail .Invalid("the server has no skills") }
+}
+
+priv fn changed(s: mcp.Skill, why: str) -> Failure { .Protocol("the skill ${s.uri} is not what its entry describes: $why") }
+
+/// The URI of a file, given as a path from the skill's directory. It cannot lead out of there.
+priv fn file_uri(s: mcp.Skill, path: str) -> str fails { Failure } {
+    let out = s.root()
+    for part in path.split("/") {
+        if part == "." { continue }
+        if part.is_empty() || part == ".." { fail .Invalid("$path is not a path inside the skill") }
+        out.push("/")
+        std.url.encode_component(mut out, part)
+    }
+    out
+}

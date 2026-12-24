@@ -37,6 +37,7 @@ build: packages
     blood build notes.main -o build/notes
     blood build tools.main -o build/tools
     blood build dice.main -o build/dice
+    blood build library.main -o build/library
     blood build gate.main -o build/gate
     scripts/probe.sh build/probe
 
@@ -60,6 +61,7 @@ e2e-client: build
     python3 scripts/client_e2e.py {{client}} {{server}}
     python3 scripts/client_browser.py {{client}}
     python3 scripts/client_memo.py {{client}}
+    python3 scripts/client_skills.py {{client}} {{server}} build/library
 
 e2e-client-stdio: build
     python3 scripts/client_stdio.py {{client}} {{server}} build/tools

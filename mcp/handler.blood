@@ -40,6 +40,15 @@ pub shareable service Handler {
     /// check that here as `read_resource` does: otherwise anyone who knows a URI can watch it.
     fn authorize_resource(_cx: Context, _uri: str) fails { RpcError } {}
 
+    /// Every skill, in a stable order. Turn on `Capabilities.skills`. `SkillBook` makes them from files. What
+    /// `read_resource` returns for their files must be what these entries describe.
+    fn skills(_cx: Context) -> Vec<Skill> { [] }
+    /// A skill that `skills` leaves out, perhaps because there are too many, by the URI of its `SKILL.md`.
+    fn find_skill(_cx: Context, _uri: str) -> Option<Skill> { .None }
+    /// What is directly inside a directory, if `uri` is one. The SDK answers for skills that list their files, so
+    /// this is for those that do not.
+    fn read_directory(_cx: Context, _uri: str) -> Option<Vec<Resource>> fails { RpcError } { .None }
+
     fn complete(_request: CompletionRequest) -> Completion fails { RpcError } { Completion {} }
 
     /// The event types `principal` may know about, in a stable order. Turn on

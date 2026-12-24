@@ -50,6 +50,20 @@ fn show_page(c: mcp.client.Client)
     }
 }
 
+/// What a host does with skills: it lists them, and reads a file only when it is needed.
+fn use_skills(c: mcp.client.Client, scenario: str)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { mcp.client.Failure }
+{
+    for s in c.list_skills()? {
+        say("skill ${s.uri}: ${s.description()}")
+        if scenario == "sep-2640-client-no-prefetch" { continue }
+        say("loaded ${c.load_skill(s)?.len()}")
+        let .Some(files) = s.files else { continue }
+        for f in files { say("file ${f.uri} ${c.skill_file(s, f.uri[s.root().len() + 1..].clone())?.len()}") }
+    }
+}
+
 /// Does what the context's `steps` say, one after the other, and prints how each went.
 fn steps(c: mcp.client.Client, context: std.json.Value)
     needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
@@ -60,6 +74,10 @@ fn steps(c: mcp.client.Client, context: std.json.Value)
         let ended: Result<str, mcp.client.Failure> = match w[0] {
             "tools" => match (try c.list_tools()) { .Ok(all) => .Ok("${all.len()}"), .Err(e) => .Err(e) },
             "prompts" => match (try c.list_prompts()) { .Ok(all) => .Ok("${all.len()}"), .Err(e) => .Err(e) },
+            "skills" => match (try c.list_skills()) { .Ok(all) => .Ok("${all.len()}"), .Err(e) => .Err(e) },
+            "skill" => match (try c.get_skill(what)) { .Ok(s) => .Ok(s.name()), .Err(e) => .Err(e) },
+            "load" => match (try load_and_read(c, what, if w.len() > 2 { w[2].clone() } else { "SKILL.md" })) { .Ok(n) => .Ok("$n"), .Err(e) => .Err(e) },
+            "dir" => match (try c.read_directory(what)) { .Ok(all) => .Ok(std.text.join(names_of(all), " ")), .Err(e) => .Err(e) },
             "discover" => match (try c.discover()) { .Ok(d) => .Ok(d.info.name), .Err(e) => .Err(e) },
             "read" => match (try c.read(what)) { .Ok(r) => .Ok("${r.contents.len()}"), .Err(e) => .Err(e) },
             "call" => match (try c.call_tool(what, object("{}"))) { .Ok(r) => .Ok(first_text(r)), .Err(e) => .Err(e) },
@@ -182,4 +200,20 @@ fn greet_all(c: mcp.client.Client, next: std.sync.Atomic<u64>, right: std.sync.A
             .Err(e) => std.sys.Stdio.eprintln(e.message()),
         }
     }
+}
+
+fn names_of(all: Vec<mcp.Resource>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in all { out.push(r.name.clone()) }
+    out
+}
+
+/// Loads the skill at `uri`, and then reads one of its files. Returns the size of the file.
+fn load_and_read(c: mcp.client.Client, uri: str, path: str) -> u64
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random }
+    fails { mcp.client.Failure }
+{
+    let s = c.get_skill(uri)?
+    let _ = c.load_skill(s)?
+    c.skill_file(s, path)?.len()
 }

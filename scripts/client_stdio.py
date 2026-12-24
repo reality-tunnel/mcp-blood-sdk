@@ -214,7 +214,7 @@ def fails(name, want, count=8, **env):
 def test_own_server():
     r = run("local/tour", [SERVER, "--stdio"])
     check("the tour ends well", r.returncode == 0, r.stderr + r.stdout)
-    for want in ["greet Hello, Ada!", "header True", "failed True", "asked True", "missing -32602", "resources 3 templates 1", "complete 4"]:
+    for want in ["greet Hello, Ada!", "header True", "failed True", "asked True", "missing -32602", "resources 6 templates 1", "complete 4"]:
         check(f"tour: {want}", want.lower() in r.stdout.lower(), r.lines)
     check("progress arrives before the answer", r.lines.count("notified notifications/progress") == 3, r.lines)
     r = run("local/calls", [SERVER, "--stdio"])

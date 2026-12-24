@@ -1,0 +1,242 @@
+/// Skills: instructions for a model, with the files that belong to them, which clients can find and load.
+///
+/// A skill is a directory with a `SKILL.md` in it, as https://agentskills.io defines it. Each file is a
+/// resource. `SkillBook` makes the entries from files, and serves both.
+namespace mcp
+
+pub const SKILLS_EXTENSION: str = "io.modelcontextprotocol/skills"
+
+/// The media type of a directory.
+pub const DIRECTORY: str = "inode/directory"
+
+/// What every client accepts in one skill. Larger ones may not load.
+pub const MAX_SKILL_FILES: u64 = 512
+pub const MAX_SKILL_BYTES: u64 = 16_777_216
+
+/// One skill, without the content of its files.
+pub struct Skill {
+    /// The URI of its `SKILL.md`, which says which skill of this server it is. Names can repeat.
+    pub uri: str,
+    /// All that stands between the `---` lines of `SKILL.md`, as a raw JSON object.
+    pub frontmatter: str,
+    /// Every file, `SKILL.md` too. Nothing if the content is made up as it is read, so that nobody can check it.
+    pub files: Option<Vec<SkillFile>>,
+    /// Raw JSON object.
+    pub meta: str = "",
+}
+
+pub struct SkillFile {
+    pub uri: str,
+    /// `sha256:` and 64 hexadecimal digits, for the raw bytes.
+    pub digest: str,
+    pub size: u64,
+    /// Not sent with the skill, but in directories. Guessed from the name if it is empty.
+    pub mime_type: str = "",
+}
+
+/// Why something is no skill.
+pub struct BadSkill { pub reason: str }
+
+priv fn no_skill(reason: str) -> BadSkill { BadSkill { reason: reason.clone() } }
+
+pub fn Skill.name(s: Skill) -> str { text_field(std.json.Value.parse(s.frontmatter) ?? .Null, "name") ?? "" }
+
+pub fn Skill.description(s: Skill) -> str { text_field(std.json.Value.parse(s.frontmatter) ?? .Null, "description") ?? "" }
+
+/// The URI of the skill's directory.
+pub fn Skill.root(s: Skill) -> str { skill_root(s.uri) }
+
+priv const MANIFEST: str = "/SKILL.md"
+
+priv fn skill_root(uri: str) -> str { if uri.ends_with(MANIFEST) { uri[..uri.len() - MANIFEST.len()].clone() } else { "" } }
+
+/// What is wrong with an entry, whoever made it, or nothing.
+pub fn Skill.problem(s: Skill) -> Option<str> {
+    let root = s.root()
+    if root.is_empty() { return .Some("its URI does not end in /SKILL.md") }
+    let front = std.json.Value.parse(s.frontmatter) ?? .Null
+    let name = text_field(front, "name") ?? ""
+    if name_problem(name) is .Some(why) { return .Some(why) }
+    if (text_field(front, "description") ?? "").trim().is_empty() { return .Some("it has no description") }
+    if last_part(root) != name { return .Some("its directory is not called $name") }
+    let .Some(files) = s.files else { return .None }
+    if files.len() > MAX_SKILL_FILES { return .Some("it has more than $MAX_SKILL_FILES files") }
+    let total: u64 = 0
+    let seen: Set<str> = Set.new()
+    for f in files {
+        if !f.uri.starts_with("$root/") || has_dots(f.uri[root.len()..]) { return .Some("a file is outside its directory") }
+        if !is_digest(f.digest) { return .Some("a file has no proper digest") }
+        if !seen.insert(f.uri.clone()) { return .Some("it lists a file twice") }
+        if f.size > MAX_SKILL_BYTES || total + f.size > MAX_SKILL_BYTES { return .Some("its files are larger than $MAX_SKILL_BYTES bytes") }
+        total += f.size
+    }
+    if !seen.contains(s.uri) { return .Some("it does not list its SKILL.md") }
+    .None
+}
+
+/// What https://agentskills.io says about names.
+priv fn name_problem(name: str) -> Option<str> {
+    if name.is_empty() { return .Some("it has no name") }
+    if name.len() > 64 { return .Some("its name is longer than 64 characters") }
+    let last: u8 = '-'
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !plain && (b != '-' || last == '-') { return .Some("its name is not made of small letters, digits and single hyphens") }
+        last = b
+    }
+    if last == '-' { .Some("its name ends in a hyphen") } else { .None }
+}
+
+priv fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Whether a path has a part that is empty or leads elsewhere.
+priv fn has_dots(path: str) -> bool {
+    let parts = path.split("/")
+    for i in 1..parts.len() {
+        let plain: str = ""
+        std.url.decode_component(parts[i], mut plain) catch { std.Malformed { .. } => return true }
+        if plain.is_empty() || plain == "." || plain == ".." || plain.contains("/") { return true }
+    }
+    parts.len() < 2
+}
+
+priv fn is_digest(d: str) -> bool {
+    if d.len() != 71 || !d.starts_with("sha256:") { return false }
+    for i in 7..71 {
+        let b = d.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn skill_digest(bytes: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    "sha256:${std.enc.hex_32(h.finish())}"
+}
+
+priv fn put_skill(mut a: std.json.Writer, s: Skill) fails { std.json.Bad } {
+    a.object { mut o =>
+        o.field_str("uri", s.uri)
+        o.field_raw("frontmatter", s.frontmatter)?
+        if s.files is .Some(files) {
+            o.field_array("resources") { mut z =>
+                for f in files {
+                    z.object { mut w =>
+                        w.field_str("uri", f.uri)
+                        w.field_str("digest", f.digest)
+                        w.field_u64("size", f.size)
+                    }
+                }
+            }
+        } else { o.field_str("resources", "dynamic") }
+        opt_raw(mut o, "_meta", s.meta)?
+    }
+}
+
+/// Reads an entry. Nothing if it lacks something that it must have.
+pub fn read_skill(v: std.json.Value) -> Option<Skill> {
+    let .Some(uri) = text_field(v, "uri") else { return .None }
+    let .Some(front) = v.get_view("frontmatter") else { return .None }
+    let .Some(list) = v.get_view("resources") else { return .None }
+    if !front.is_object() { return .None }
+    let s = Skill { uri, frontmatter: front.encode(), files: .None, meta: raw_or(v, "_meta") }
+    if list.as_str() is .Some(word) { return if word == "dynamic" { .Some(s) } else { .None } }
+    if !(list is .List { .. }) { return .None }
+    let files: Vec<SkillFile> = []
+    for i in 0..list.len() {
+        let .Some(f) = list.at_view(i) else { return .None }
+        let .Some(size) = count_in(f, "size") else { return .None }
+        files.push(SkillFile { uri: text_or(f, "uri"), digest: text_or(f, "digest"), size })
+    }
+    s.files = .Some(files)
+    .Some(s)
+}
+
+/// An entry that breaks the rules is the author's mistake, so that they should hear about it.
+priv fn check_skill(s: Skill) fails { RpcError } {
+    if s.problem() is .Some(why) { fail RpcError.internal("The skill ${s.uri} is not valid: $why") }
+}
+
+priv fn run_skills_list(p: std.json.Value, options: Options, cx: Context) -> str needs { Handler } fails { RpcError, std.json.Bad } {
+    let all = Handler.skills(cx)
+    for s in all { check_skill(s)? }
+    list_page<std.json.Bad>(p, "skills", all.len(), options, .Some(options.cache)) { mut a, i => put_skill(mut a, all[i])? }?
+}
+
+priv fn skill_at(cx: Context, uri: str) -> Option<Skill> needs { Handler } {
+    for s in Handler.skills(cx) { if s.uri == uri { return .Some(s.clone()) } }
+    Handler.find_skill(cx, uri)
+}
+
+priv fn run_skill_get(p: std.json.Value, options: Options, cx: Context) -> str needs { Handler } fails { RpcError, std.json.Bad } {
+    let uri = need_text(p, "uri")?
+    let .Some(s) = skill_at(cx, uri) else { fail RpcError.invalid_params("No skill is served at $uri") }
+    check_skill(s)?
+    result_with("complete", "") { mut o =>
+        o.key("skill")
+        put_skill(mut o, s)?
+        put_cache(mut o, options.cache)
+    }?
+}
+
+priv fn run_directory_read(p: std.json.Value, options: Options, cx: Context) -> str needs { Handler } fails { RpcError, std.json.Bad } {
+    let uri = need_text(p, "uri")?
+    let own = directory_in(Handler.skills(cx), uri)
+    let found = if own is .Some(_) { own } else { Handler.read_directory(cx, uri)? }
+    let .Some(all) = found else { fail RpcError.invalid_params("$uri is not a directory resource") }
+    list_page<std.json.Bad>(p, "resources", all.len(), options, .Some(options.cache)) { mut a, i => put_resource(mut a, all[i])? }?
+}
+
+/// What is directly inside the directory `uri`, as far as the skills' own lists of files tell.
+priv fn directory_in(skills: Vec<Skill>, uri: str) -> Option<Vec<Resource>> {
+    let out: Vec<Resource> = []
+    let seen: Set<str> = Set.new()
+    let inside = "$uri/"
+    if uri.ends_with("/") { return .None }
+    for s in skills {
+        let .Some(files) = s.files else { continue }
+        for f in files {
+            if !f.uri.starts_with(inside) { continue }
+            let rest = f.uri[inside.len()..].clone()
+            let cut = (try rest.find("/")).ok()
+            let child = if cut is .Some(at) { rest[..at].clone() } else { rest.clone() }
+            // The first is for a URI that was cut off inside `://`, and the second because skills that are inside
+            // others list the same files again.
+            if child.is_empty() || !seen.insert(child.clone()) { continue }
+            let name: str = ""
+            std.url.decode_component(child, mut name) catch { std.Malformed { .. } => name = child.clone() }
+            out.push(Resource { uri: "$inside$child", name, mime_type: if cut is .Some(_) { DIRECTORY } else if f.mime_type.is_empty() { mime_of(child) } else { f.mime_type.clone() } })
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// The media type that a file's name suggests.
+priv fn mime_of(name: str) -> str {
+    match std.text.lower(std.path.extension(name) ?? "") {
+        "md" | "markdown" => "text/markdown",
+        "txt" | "log" => "text/plain",
+        "json" => "application/json",
+        "yaml" | "yml" => "application/yaml",
+        "toml" => "application/toml",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "ts" => "text/x-typescript",
+        "py" => "text/x-python",
+        "sh" => "text/x-shellscript",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}

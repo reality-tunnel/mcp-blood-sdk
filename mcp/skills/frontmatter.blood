@@ -1,0 +1,81 @@
+/// The YAML at the top of a `SKILL.md`.
+namespace mcp
+
+/// Everything between the `---` lines at the top of `text`, as a raw JSON object.
+pub fn read_frontmatter(text: str) -> str fails { BadSkill } {
+    let lines = text.split("\n")
+    if lines[0].trim_end() != "---" { fail no_skill("its SKILL.md does not begin with ---") }
+    let inside: str = ""
+    for i in 1..lines.len() {
+        if lines[i].trim_end() == "---" { return yaml_to_json(inside)? }
+        inside.push(lines[i])
+        inside.push("\n")
+    }
+    fail no_skill("the frontmatter of its SKILL.md has no end")
+}
+
+/// Strangers write these too, so there are limits far beyond what a person would write.
+priv const YAML_LIMITS: yaml.Options = yaml.Options {
+    max_depth: 32, max_nodes: 10_000, max_alias_expansions: 1_000, max_decoded_bytes: 1_048_576, max_input_bytes: 1_048_576,
+    allow_duplicate_keys: false, validate_aliases: true,
+}
+
+priv fn yaml_to_json(text: str) -> str fails { BadSkill } {
+    let doc = yaml.parse_with(text, YAML_LIMITS) catch { yaml.Error { .. } => fail no_skill("the frontmatter of its SKILL.md is not YAML") }
+    let .Some(top) = first_node(doc) else { fail no_skill("the frontmatter of its SKILL.md is empty") }
+    if !(doc.kind(top) is .Map) { fail no_skill("the frontmatter of its SKILL.md is not a list of fields") }
+    let w = std.json.Writer.new()
+    let left: u64 = 10_000
+    put_node(mut w, doc, top, mut left)?
+    w.finish()
+}
+
+priv fn first_node(doc: yaml.Doc) -> Option<yaml.NodeId> {
+    let .Some(root) = doc.root_id() else { return .None }
+    if doc.kind(root) is .Doc { doc.first_child(root) } else { .Some(root) }
+}
+
+/// Writes a node. `left` is how many more there may be, since aliases can make a short text very long.
+priv fn put_node(mut w: std.json.Writer, doc: yaml.Doc, given: yaml.NodeId, mut left: u64) fails { BadSkill } {
+    if left == 0 { fail no_skill("the frontmatter of its SKILL.md is too large") }
+    left -= 1
+    let .Some(id) = doc.resolve(given) else { fail no_skill("the frontmatter of its SKILL.md has an alias to nothing") }
+    match doc.kind(id) {
+        .Map => {
+            w.begin_object()
+            let at = doc.first_child(id)
+            while at is .Some(key) {
+                let .Some(plain) = doc.resolve(key) else { fail no_skill("a key in its frontmatter is not text") }
+                let .Some(name) = doc.as_str(plain) else { fail no_skill("a key in its frontmatter is not text") }
+                w.key(name)
+                let .Some(value) = doc.next_child(id, key) else { fail no_skill("a key in its frontmatter has no value") }
+                put_node(mut w, doc, value, mut left)?
+                at = doc.next_child(id, value)
+            }
+            w.end_object()
+        }
+        .Seq => {
+            w.begin_array()
+            let at = doc.first_child(id)
+            while at is .Some(item) {
+                put_node(mut w, doc, item, mut left)?
+                at = doc.next_child(id, item)
+            }
+            w.end_array()
+        }
+        .Scalar => put_scalar(mut w, doc, id)?,
+        .Doc | .Alias => fail no_skill("the frontmatter of its SKILL.md makes no sense"),
+    }
+}
+
+priv fn put_scalar(mut w: std.json.Writer, doc: yaml.Doc, id: yaml.NodeId) fails { BadSkill } {
+    if doc.is_null(id) { return w.null() }
+    if doc.as_bool(id) is .Some(b) { return w.bool(b) }
+    if doc.as_i64(id) is .Some(n) { return w.i64(n) }
+    if doc.as_u64(id) is .Some(n) { return w.u64(n) }
+    if doc.as_f64(id) is .Some(x) {
+        if x.is_nan() || x.is_infinite() { fail no_skill("a number in its frontmatter does not exist in JSON") }
+        return w.f64(x)
+    }
+    w.str(doc.as_str(id) ?? "")
+}

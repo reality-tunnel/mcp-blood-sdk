@@ -48,6 +48,20 @@ fn sampling(key: str, text: str, max_tokens: u64) -> mcp.InputRequest {
 
 fn roots(key: str) -> mcp.InputRequest { mcp.InputRequest { key: key.clone(), kind: .Roots } }
 
+/// Three skills, one of them inside another.
+fn books() -> mcp.SkillBook {
+    let b = mcp.SkillBook.new()
+    let refunds = "---\nname: refunds\ndescription: Process customer refund requests per company policy\nlicense: Apache-2.0\nmetadata:\n  version: \"1.0\"\n---\n\n# Refunds\n\nAnswer with a letter from `letters/`.\n"
+    let nested = "---\nname: disputes\ndescription: What to do when a refund is disputed\n---\n\n# Disputes\n"
+    b.add("acme/billing/refunds", [
+        mcp.SkillPage.text("SKILL.md", refunds), mcp.SkillPage.text("letters/yes.md", "Dear customer,\n"), mcp.SkillPage.text("letters/no.md", "Dear customer,\n\nSorry.\n"),
+        mcp.SkillPage { path: "logo.png", data: png() }, mcp.SkillPage.text("disputes/SKILL.md", nested),
+    ]) ?? ()
+    b.add("acme/billing/refunds/disputes", [mcp.SkillPage.text("SKILL.md", nested)]) ?? ()
+    b.add("git-workflow", [mcp.SkillPage.text("SKILL.md", "---\nname: git-workflow\ndescription: Follow the conventions of this team\n---\n\n# Git\n")]) ?? ()
+    b
+}
+
 /// Whether the user turned down one of these questions. Asking again would trap them.
 fn is_refused(cx: mcp.Context, keys: Vec<str>) -> bool {
     for k in keys {
@@ -103,6 +117,8 @@ fn task_tools() -> Vec<mcp.Tool> {
 }
 
 layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Waits, Fixture, std.sys.Clock } {
+    let library: mcp.SkillBook = books()
+
     fn info() -> mcp.Implementation {
         mcp.Implementation { name: "mcp-blood-conformance", version: "0.1.0", title: "MCP Blood SDK conformance server" }
     }
@@ -113,7 +129,7 @@ layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Wai
             prompts: true, prompts_changed: true,
             resources: true, resources_changed: true, resources_subscribe: true,
             completions: true, logging: true,
-            tasks: true, events: true, events_changed: true,
+            tasks: true, events: true, events_changed: true, skills: true,
         }
     }
 
@@ -316,18 +332,23 @@ layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Wai
     }
 
     fn resources(_cx: mcp.Context) -> Vec<mcp.Resource> {
-        [
+        let all: Vec<mcp.Resource> = [
             mcp.Resource { uri: "test://static-text", name: "Static text", description: "A static text resource", mime_type: "text/plain" },
             mcp.Resource { uri: "test://static-binary", name: "Static binary", description: "A static image", mime_type: "image/png" },
             mcp.Resource { uri: "test://watched-resource", name: "Watched", description: "A resource that can be watched", mime_type: "text/plain" },
         ]
+        for r in library.resources() { all.push(r.clone()) }
+        all
     }
 
     fn resource_templates(_cx: mcp.Context) -> Vec<mcp.ResourceTemplate> {
         [mcp.ResourceTemplate { uri_template: "test://template/{id}/data", name: "Template", description: "Data for an id", mime_type: "application/json" }]
     }
 
+    fn skills(_cx: mcp.Context) -> Vec<mcp.Skill> { library.skills() }
+
     fn read_resource(cx: mcp.Context, uri: str) -> mcp.ReadReply fails { mcp.RpcError } {
+        if library.read(uri) is .Some(r) { return .Done(r) }
         if uri == "test://waited" && cx.woken() is .None { return .Wait(mcp.Wait { on: [.Sleep(std.time.millis(50))] }) }
         let (mime_type, body): (str, mcp.Body) = match uri {
             "test://static-text" => ("text/plain", .Text("This is the content of the static text resource.")),

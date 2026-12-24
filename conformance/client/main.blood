@@ -151,6 +151,7 @@ fn run(c: mcp.client.Client, scenario: str, context: std.json.Value)
     if scenario == "auth/drive" { return drive(c) }
     if scenario == "auth/twice" { return two_calls(c) }
     if scenario.starts_with("streams/") { return streams(c, scenario, context)? }
+    if scenario.starts_with("sep-2640-client-") { return use_skills(c, scenario)? }
     if scenario == "request-metadata" { let _ = c.discover()? }
     let tools = c.list_tools()?
     match scenario {

@@ -223,6 +223,32 @@ fn read_resource(_cx: mcp.Context, uri: str) -> mcp.ReadReply fails { mcp.RpcErr
 - **Tools for the page only.** With `mcp.ToolUi { for_model: false }`, hosts keep a tool from the model, and the page can still call it. This is a request to the host and not a lock: check such calls like any other.
 - **Members of `_meta.ui` that this SDK does not know**, such as those of the draft specification, can be set in `meta`.
 
+## Skills
+
+A [skill](https://agentskills.io) is a directory with a `SKILL.md`: text that tells a model how to do something, with the files that it refers to. With the [Skills extension](https://github.com/modelcontextprotocol/ext-skills), which is in beta, clients find and load the skills of a server. [`examples/library`](../examples/library/main.blood) serves every skill in a directory.
+
+Turn on `skills`, and let a `SkillBook` do the work. It checks each skill, and computes the digests with which clients check the files:
+
+```blood
+let book = mcp.SkillBook.load("skills")?   // each directory below that has a SKILL.md
+book.add("acme/refunds", [mcp.SkillPage.text("SKILL.md", REFUNDS), mcp.SkillPage.text("letters/yes.md", YES)])?
+
+layer Library(book: mcp.SkillBook): mcp.Handler {
+    fn skills(_cx: mcp.Context) -> Vec<mcp.Skill> { book.skills() }
+    fn read_resource(_cx: mcp.Context, uri: str) -> mcp.ReadReply fails { mcp.RpcError } {
+        let .Some(file) = book.read(uri) else { fail mcp.RpcError.resource_not_found(uri) }
+        .Done(file)
+    }
+    // ...
+}
+```
+
+- `load` leaves out hidden files and symbolic links. Everything else in a skill's directory is published, so keep secrets elsewhere.
+- The last part of the path must be the skill's `name`. A skill may have 512 files and 16 MiB. The book refuses others, and says why.
+- To show skills only to some callers, filter `book.skills()`, and check in `read_resource` too.
+- If there are too many skills to list, return some or none from `skills`, and the others from `find_skill`.
+- If the files are made up as they are read, there are no digests. Build the `Skill` yourself with `files: .None`, and implement `read_directory`. Some clients will not load such a skill.
+
 ## Telling clients about changes
 
 Clients can listen for changes. Turn on `tools_changed`, `prompts_changed`, `resources_changed`, `events_changed` or `resources_subscribe`, add `mcp.Hub` to the layer's `needs`, and publish:
@@ -460,6 +486,24 @@ The SDK does not show it. That takes a browser or a web view, and code there tha
 - Put it in a sandboxed `<iframe>` on an origin of its own, with the policy above as a header. `page_permissions` gives the frame's `allow` attribute. Ask the user first.
 - Offer your model only tools for which `is_for_model()` is true.
 - When a page calls a tool, call it only on the server that the page came from, and only if `is_for_page()` is true. Ask the user as you would for the model.
+
+## Skills
+
+`list_skills` returns the skills of a server, and `get_skill` one that you know the URI of. Neither fetches any files.
+
+```blood
+let text = c.load_skill(skill)?                       // SKILL.md, for the model
+let letter = c.skill_file(skill, "letters/yes.md")?   // a file that the text refers to
+```
+
+Both fail if a file is not what the entry describes. Then the skill has changed: get its entry again, and ask the user again.
+
+A skill is text from a server, and it tells your model what to do. The SDK checks that you get what the server announced, and not that it means well. So:
+
+- Ask the user before you load a skill. If you remember the answer, remember it for this server, this URI and these digests, and not for the name: any server can call its skill anything.
+- Tell the model which server a skill is from, by the name that you or the user gave the server.
+- Ignore `allowed-tools` and anything else in a skill that would give it permissions, and ask before the model runs code because a skill says so.
+- Read the files of a skill only from the server that it is from.
 
 ## Signing in
 

@@ -166,6 +166,9 @@ priv fn run(call: Call, options: Options, cx: Context) -> Progress needs { Handl
             let all = Handler.resources(cx)
             .Result(list_page<std.json.Bad>(p, "resources", all.len(), options, .Some(options.cache)) { mut a, i => put_resource(mut a, all[i])? }?)
         }
+        "skills/list" => .Result(run_skills_list(p, options, cx)?),
+        "skills/get" => .Result(run_skill_get(p, options, cx)?),
+        "resources/directory/read" => .Result(run_directory_read(p, options, cx)?),
         "resources/templates/list" => {
             let all = Handler.resource_templates(cx)
             .Result(list_page<std.json.Bad>(p, "resourceTemplates", all.len(), options, .Some(options.cache)) { mut a, i => put_template(mut a, all[i])? }?)

@@ -1,0 +1,121 @@
+namespace mcp
+
+priv const REFUNDS: str = "---\nname: refunds\ndescription: \"Refunds: how\"\nlicense: Apache-2.0\nmetadata:\n  version: 1.0\n  tags: [a, b]\n  since: 2024-01-02\n  draft: no\n  gone: ~\n  live: true\n---\n\n# Refunds\n"
+
+priv fn front(text: str) -> str { read_frontmatter(text) catch { BadSkill { reason } => "bad: $reason" } }
+
+test "frontmatter becomes JSON, every field of it" {
+    let v = std.json.Value.parse(front(REFUNDS))?
+    let want = std.json.Value.parse(r#"{"name":"refunds","description":"Refunds: how","license":"Apache-2.0","metadata":{"version":1,"tags":["a","b"],"since":"2024-01-02","draft":"no","gone":null,"live":true}}"#)?
+    assert same_json(v, want)
+    assert front("---\r\nname: a\r\n---\r\nx") == r#"{"name":"a"}"#
+    assert front("---\ndescription: |\n  two\n  lines\n---") == r#"{"description":"two\nlines\n"}"#
+}
+
+test "text that is no frontmatter is refused" {
+    for bad in ["", "# Hi", "---", "---\nname: a", "---\n---\n", "---\n- a\n---", "---\njust text\n---", "---\na: [\n---", "---\na: 1\na: 2\n---", "---\na: *x\n---", "---\na: .inf\n---", " ---\na: b\n---"] {
+        assert front(bad).starts_with("bad: ")
+    }
+    // A few bytes that would grow to billions of nodes.
+    let bomb: str = "---\na0: &a0 [x,x,x,x,x,x,x,x,x,x]\n"
+    for i in 1u64..12 {
+        let refs: Vec<str> = []
+        for _j in 0..10 { refs.push("*a${i - 1}") }
+        bomb.push("a$i: &a$i [${std.text.join(refs, ",")}]\n")
+    }
+    bomb.push("---\n")
+    assert front(bomb).starts_with("bad: ")
+}
+
+priv fn md(name: str) -> str { "---\nname: $name\ndescription: d\n---\nbody\n" }
+
+priv fn why_not(path: str, files: Vec<SkillPage>) -> str {
+    let b = SkillBook.new()
+    match (try b.add(path, files)) {
+        .Ok(_) => "",
+        .Err(e) => {
+            // Nothing is left of a skill that was refused.
+            if b.skills().is_empty() { e.reason.clone() } else { "it was kept" }
+        }
+    }
+}
+
+test "a book takes only what is a skill" {
+    assert why_not("a", [SkillPage.text("SKILL.md", md("a"))]) == ""
+    assert why_not("x/y/a-1", [SkillPage.text("SKILL.md", md("a-1")), SkillPage.text("b/c d.md", "")]) == ""
+    for name in ["A", "a_b", "-a", "a-", "a--b", "é", "${"a".repeat(65)}"] { assert why_not(name, [SkillPage.text("SKILL.md", md(name))]).contains("name") }
+    assert why_not("b", [SkillPage.text("SKILL.md", md("a"))]).contains("not called a")
+    assert why_not("a", [SkillPage.text("skill.md", md("a"))]).contains("no SKILL.md")
+    assert why_not("a", [SkillPage.text("SKILL.md", "---\nname: a\n---\n")]).contains("description")
+    for path in ["../x", "/x", "b//c", "./x", "b/..", "", "b\\c"] { assert why_not("a", [SkillPage.text("SKILL.md", md("a")), SkillPage.text(path, "")]).contains("not a path") }
+    assert why_not("a", [SkillPage.text("SKILL.md", md("a")), SkillPage.text("b", ""), SkillPage.text("b", "")]).contains("twice")
+    let many: Vec<SkillPage> = [SkillPage.text("SKILL.md", md("a"))]
+    for i in 0u64..512 { many.push(SkillPage.text("f$i", "")) }
+    assert why_not("a", many).contains("512")
+    assert why_not("a", [SkillPage.text("SKILL.md", md("a")), SkillPage { path: "big", data: Vec.filled(16_777_216, 0u8) }]).contains("larger")
+}
+
+test "a book serves its files as its entries describe them" {
+    let b = SkillBook.new()
+    b.add("acme/refunds", [SkillPage.text("SKILL.md", REFUNDS), SkillPage.text("mail/a b.md", "é"), SkillPage { path: "x.bin", data: [0xff, 0] }, SkillPage.text("mail/deep/z.txt", "")])?
+    b.add("acme/refunds/inner", [SkillPage.text("SKILL.md", md("inner"))])?
+    let s = b.skills()[0].clone()
+    assert s.uri == "skill://acme/refunds/SKILL.md" && s.name() == "refunds" && s.description() == "Refunds: how" && s.root() == "skill://acme/refunds"
+    let .Some(files) = s.files.clone() else { fail std.NotFound {} }
+    assert files.len() == 4
+    for f in files {
+        let .Some(r) = b.read(f.uri) else { fail std.NotFound {} }
+        let data = match r.contents[0].body { .Text(t) => std.bytes.of_str(t), .Blob(d) => d.clone() }
+        assert data.len() == f.size && skill_digest(data) == f.digest && r.contents[0].mime_type == f.mime_type
+    }
+    assert b.read("skill://acme/refunds/mail/a%20b.md") is .Some(_) && b.read("skill://acme/refunds/mail") is .None && b.read("skill://acme/refunds/../x") is .None
+    assert (try b.add("acme/refunds", [SkillPage.text("SKILL.md", md("refunds"))])).is_err()
+}
+
+priv fn listed(skills: Vec<Skill>, uri: str) -> str {
+    let .Some(all) = directory_in(skills, uri) else { return "none" }
+    let out: Vec<str> = []
+    for r in all { out.push(if r.mime_type == DIRECTORY { "${r.name}/" } else { r.name.clone() }) }
+    std.text.join(out, " ")
+}
+
+test "directories come from the lists of files" {
+    let b = SkillBook.new()
+    b.add("acme/refunds", [SkillPage.text("SKILL.md", REFUNDS), SkillPage.text("mail/a b.md", ""), SkillPage.text("mail/deep/z.txt", ""), SkillPage.text("inner/SKILL.md", md("inner"))])?
+    b.add("acme/refunds/inner", [SkillPage.text("SKILL.md", md("inner"))])?
+    let all = b.skills()
+    assert listed(all, "skill://acme/refunds") == "SKILL.md inner/ mail/"
+    assert listed(all, "skill://acme/refunds/mail") == "a b.md deep/" && listed(all, "skill://acme/refunds/inner") == "SKILL.md"
+    assert listed(all, "skill://acme") == "refunds/"
+    for bad in ["skill://acme/refunds/", "skill://acme/refunds/SKILL.md", "skill://acme/refund", "skill://", "skill:", ""] { assert listed(all, bad) == "none" }
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    let done = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close_quiet(move fd)
+    done?
+}
+
+test "skills are read from a directory, without what is hidden" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("skills")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for d in ["one", "team", "team/two", "team/two/sub", "one/.git"] { std.sys.Fs.create_dir(dir.join(d)?)? }
+        write(dir.join("one/SKILL.md")?, md("one"))?
+        write(dir.join("one/.env")?, "SECRET")?
+        write(dir.join("one/.git/config")?, "SECRET")?
+        write(dir.join("team/two/SKILL.md")?, md("two"))?
+        write(dir.join("team/two/sub/x.txt")?, "x")?
+        write(dir.join("README.md")?, "about these skills")?
+        std.sys.Fs.symlink("/etc/hosts", dir.join("one/hosts")?)?
+        let b = SkillBook.load(dir.path())?
+        let uris: Vec<str> = []
+        for s in b.skills() { if s.files is .Some(files) { for f in files { uris.push(f.uri.clone()) } } }
+        assert uris == ["skill://one/SKILL.md", "skill://team/two/SKILL.md", "skill://team/two/sub/x.txt"]
+        write(dir.join("team/two/sub/SKILL.md")?, "no frontmatter")?
+        let why = match (try SkillBook.load(dir.path())) { .Ok(_) => "", .Err(e) => e.reason.clone() }
+        assert why.contains("team/two/sub") && why.contains("---")
+        assert (try SkillBook.load(dir.join("one")?)).is_err() && (try SkillBook.load(dir.join("nowhere")?)).is_err()
+    }
+}

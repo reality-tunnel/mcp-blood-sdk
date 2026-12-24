@@ -47,6 +47,7 @@ Files that belong together form a folder, beside a file of the same name that ho
 | `mcp/dispatch.blood`, `dispatch/` | Every method, and what is checked before it |
 | `mcp/tasks.blood`, `events.blood`, `waits.blood`, `hub.blood` | A service each. Except for the hub, its in-memory layer is in the folder |
 | `mcp/apps.blood` | Pages of tools: their types, and what of `_meta` they use |
+| `mcp/skills.blood`, `skills/` | Skills: their entries and methods, and the book that makes entries from files |
 | `mcp/http.blood`, `http/`, `stdio.blood` | The transports |
 | `mcp/client.blood`, `client/` | The client. Signing in is in `client/auth/` |
 
