@@ -1,0 +1,13 @@
+namespace notes
+
+test "malformed event data cannot become a note with an empty title" {
+    provide { std.sys.Host, mcp.Local, Notes } {
+        let all = std.json.Value.parse("{}")?
+        for invalid in ["{", "{}", r#"{"title":42}"#] {
+            assert mcp.Handler.event_for("", all, mcp.Event { name: "note.saved", data: invalid.clone() }) is .None
+        }
+        let e = mcp.Event { name: "note.saved", data: r#"{"title":"tea"}"# }
+        assert mcp.Handler.event_for("", all, e) is .Some(_)
+        assert mcp.Handler.event_for("", std.json.Value.parse(r#"{"prefix":"co"}"#)?, e) is .None
+    }
+}

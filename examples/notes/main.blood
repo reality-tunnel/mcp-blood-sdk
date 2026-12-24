@@ -103,8 +103,10 @@ layer Notes: mcp.Handler, NoteTools needs { mcp.Hub, mcp.Events, std.sys.Clock }
     }
 
     fn event_for(_principal: str, args: std.json.Value, e: mcp.Event) -> Option<mcp.Event> {
-        let title = mcp.text_field(std.json.Value.parse(e.data) ?? .Null, "title") ?? ""
-        if title.starts_with(mcp.text_field(args, "prefix") ?? "") { .Some(e.clone()) } else { .None }
+        let data = (try std.json.Value.parse(e.data)).ok()?
+        let saved = (try mcp.read<Saved>(data)).ok()?
+        let wanted = (try mcp.read<Wanted>(args)).ok()?
+        if saved.title.starts_with(wanted.prefix) { .Some(e.clone()) } else { .None }
     }
 
     fn resources(_cx: mcp.Context) -> Vec<mcp.Resource> {
