@@ -289,7 +289,15 @@ Not implemented, and optional in the extension: subscriptions that never expire,
 
 ## Durable storage
 
-The optional [`durable`](../durable/package.blood) package stores tasks, events and webhook subscriptions in a directory. See [`examples/restart`](../examples/restart/main.blood) for a server that asks a question as a task and emits an event on receiving the answer. To try it, run `blood build restart.main -o build/restart` and start `build/restart` in a directory you control. Restart in the same directory while the task is waiting, then send `tasks/update` with its id.
+The optional [`durable`](../durable/package.blood) package stores tasks, events and webhook subscriptions in a directory. The [restart example](../examples/restart/main.blood) uses a derived tool, a typed form and a health check on one HTTP port. Run it from the checkout with Blood 0.0.21.
+
+```sh
+mkdir -p build
+blood build restart.main -o build/restart
+python3 scripts/restart_example.py build/restart
+```
+
+The script starts the server on a free port, checks `GET /health`, calls `ask` and stops the server while the task waits for input. It reopens the same directory, answers with `tasks/update` and checks the text and structured result. To run it yourself, start `build/restart 0` in a private directory and use the URL printed on standard error. Without an argument it listens on port 3000. Restart in the same directory to reopen `decisions.db`.
 
 Add `durable` next to `mcp` in your dependencies. This workspace uses [these declarations](../examples/restart/package.blood). When fetching from Git, use the same revision of the SDK for both, with path `durable` for the second, and grant `[.Fs]` via `["durable", "kv"]`. Replace `mcp.Local` with these three providers and handle `durable.OpenError` at startup.
 

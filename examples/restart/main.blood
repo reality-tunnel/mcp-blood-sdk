@@ -1,35 +1,57 @@
-/// An HTTP server on localhost. Restart it while an elicitation is open,
-/// then answer it by task id. Poll decisions from the last cursor.
+/// Restart while the task is asking a question, then answer by task id.
+/// Pass 0 for an ephemeral port. The server prints the bound URL on stderr.
 namespace restart
 
-layer Decisions: mcp.Handler needs { mcp.Events } {
+@derive(mcp.Schema, Copy)
+struct Decision { yes: bool }
+
+@derive(mcp.Tools)
+shareable service Questions {
+    /// Ask for a decision
+    @mcp.tool(task: .Required)
+    fn ask(cx: mcp.Context) -> mcp.ToolReply;
+}
+
+layer Decisions: mcp.Handler, Questions needs { mcp.Events } {
     fn info() -> mcp.Implementation { mcp.Implementation { name: "decisions", version: "1.0.0" } }
-    fn capabilities() -> mcp.Capabilities { mcp.Capabilities { tools: true, tasks: true, events: true } }
+    fn capabilities() -> mcp.Capabilities { mcp.Capabilities { events: true } }
 
     fn events(_principal: str) -> Vec<mcp.EventType> {
         [mcp.EventType { name: "decision", description: "Someone answered a question" }]
     }
 
-    fn tools(_cx: mcp.Context) -> Vec<mcp.Tool> {
-        [mcp.Tool { name: "ask", description: "Ask for a decision", task: .Required }]
-    }
-
-    fn call_tool(cx: mcp.Context, _name: str, _args: std.json.Value) -> mcp.ToolReply {
+    fn ask(cx: mcp.Context) -> mcp.ToolReply {
         if cx.input("decision") is .None {
             return .NeedInput(mcp.InputRequired {
-                requests: [mcp.InputRequest { key: "decision", kind: .Form {
-                    message: "Shall we continue?",
-                    schema: r#"{"type":"object","properties":{"yes":{"type":"boolean"}},"required":["yes"]}"#,
-                } }],
+                requests: [mcp.InputRequest { key: "decision", kind: mcp.form<Decision>("Shall we continue?") }],
             })
         }
-        mcp.Events.emit(mcp.Event { name: "decision", data: "{}" })
-        .Done(mcp.ToolResult.text("Answer received"))
+        let .Some(answer) = cx.form<Decision>("decision") else { return .Done(mcp.ToolResult.text("Declined")) }
+        let json = mcp.json_of(answer)
+        mcp.Events.emit(mcp.Event { name: "decision", data: json.clone() })
+        .Done(mcp.ToolResult.both(if answer.yes { "Yes" } else { "No" }, json))
     }
 }
 
-pub fn main() fails { durable.OpenError, std.sys.IoError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, durable.Store("decisions.db"), durable.Services, mcp.Webhooks.Off, mcp.http.Auth.Open, Decisions } {
-        mcp.http.serve(mcp.http.Config { port: 3000 })?
+layer Health: mcp.http.Fallback {
+    fn handle(mut req: http.Request, _caller: mcp.http.Caller) -> http.Response {
+        if req.method() is .Get && std.text.from_utf8_lossy(req.path()) == "/health" {
+            return http.Response.text(200, "ok")
+        }
+        http.Response.status(404)
+    }
+}
+
+pub fn main() -> u8 fails { durable.OpenError, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, durable.Store("decisions.db"), durable.Services, mcp.Webhooks.Off } {
+        let port = std.num.parse_u64(std.sys.Env.arg(0) ?? "3000") ?? 65_536
+        if port > 65_535 { return 2 }
+        provide { mcp.http.Auth.Open, Decisions, Questions.Added, Health } {
+            let config = mcp.http.Config.for_host(mcp.http.Config { port: port.to_u16() })
+            let server = mcp.http.Server.bind(move config)?
+            std.sys.Stdio.eprintln("http://127.0.0.1:${server.port()}/mcp")
+            mcp.http.Server.run_on_signals_with(move server)?
+        }
+        0
     }
 }

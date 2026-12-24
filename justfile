@@ -172,4 +172,5 @@ events-suite:
 # Restart tests and existing task and event suites with a private store per server.
 durable: build tear-packages events-suite
     blood build conformance.restart.main -o build/durable-server
+    python3 scripts/restart_example.py build/restart
     scripts/durable.sh build/events-{{events_commit}}/dist/index.js
