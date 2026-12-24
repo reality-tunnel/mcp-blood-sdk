@@ -8,13 +8,16 @@ git rev-parse -q --verify "refs/tags/$version" >/dev/null || git fetch -q --dept
 tree=build/previous
 rm -rf "$tree"
 mkdir -p "$tree"
-git archive "$version" examples bench/blood conformance tests/outside tests/security/gate workspace.blood | tar -x -C "$tree"
+# The whole release, so that every member its workspace names is there, then the SDK's packages as they are now
+git archive "$version" | tar -x -C "$tree"
 patch="tests/previous/$version.patch"
 [ ! -f "$patch" ] || git apply --directory="$tree" "$patch"
-cp -R mcp "$tree/mcp"
+for sdk in mcp durable; do
+  rm -rf "${tree:?}/$sdk"
+  cp -R "$sdk" "$tree/$sdk"
+done
 cd "$tree"
-# This smaller workspace has no durable package. Resolve its pinned Blood
-# dependencies from the cache so the lock has no unused kv permission.
+# Blood's own packages come from the cache that this checkout has already fetched
 blood pkg lock --offline
 blood check
 echo "the programs of $version still compile"
