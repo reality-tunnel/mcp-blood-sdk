@@ -5,10 +5,10 @@ tree=build/refused
 mkdir -p "$tree/refused"
 rsync -a --delete mcp "$tree/"
 cp tests/refused/*.blood "$tree/refused/"
-cp package.lock "$tree/"
 sed 's|members: \[.*\]|members: ["mcp", "refused"]|' workspace.blood >"$tree/workspace.blood"
 cd "$tree"
-blood pkg fetch
+# The negative tests omit durable. Resolve only their dependencies from the workspace cache.
+blood pkg lock --offline
 if blood check >said.txt 2>&1; then
     echo "all of tests/refused compiled" >&2
     exit 1
