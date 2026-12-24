@@ -1,0 +1,11 @@
+/// The restartable server in a simulated machine that loses power, gets killed, or has a bad disk.
+Package {
+    name: "crash"
+    entry: "crash.main"
+    deps: [
+        Dep { name: "mcp", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crashcheck", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio] }
+    ]
+}

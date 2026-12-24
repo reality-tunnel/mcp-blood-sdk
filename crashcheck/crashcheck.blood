@@ -1,0 +1,130 @@
+/// Runs a program in a simulated machine, stops it at every write, sync and rename, and
+/// compares what a restart finds with what the program was promised.
+///
+/// Write one layer for `Subject`, then: `provide { crashcheck.World, MyStore } { crashcheck.run(.{}).assert_ok() }`.
+namespace crashcheck
+
+pub struct Refused { pub why: str }
+
+/// The program under test. Everything it reaches is simulated, its dependencies included.
+pub service Subject {
+    /// One life of the process: open the store, change it, close it. The store may hold something
+    /// already, from an earlier life. Before each change call
+    /// `Notes.begin(state)` with the whole state the change leads to, and `Notes.ack()` once the
+    /// store has confirmed it. Return at the first failure.
+    fn work();
+    /// Open the store as after a restart, and return its state in the same words.
+    fn recover() -> str fails { Refused };
+}
+
+/// What the program was told. Ignores everything after `Process.exit`.
+pub shareable service Notes {
+    fn begin(state: str);
+    fn ack();
+    /// The process called `exit`.
+    fn die();
+    fn alive() -> bool;
+    /// A new process.
+    fn rise();
+    fn reset(first: str);
+    fn states() -> Vec<str>;
+    fn acked() -> u64;
+    fn op(line: str);
+    fn opened(fd: i32, path: str);
+    fn path_of(fd: i32) -> str;
+    fn ops() -> Vec<str>;
+}
+
+priv struct Notebook {
+    states: Vec<str>,
+    acked: u64,
+    alive: bool,
+    ops: Vec<str>,
+    files: Map<i32, str>,
+}
+
+priv fn blank() -> Notebook { Notebook { states: [], acked: 0, alive: true, ops: [], files: Map.new() } }
+
+priv fn new_notebook() -> std.sync.Mutex<Notebook> { std.sync.Mutex.new(blank()) }
+
+priv fn drop_notebook(move m: std.sync.Mutex<Notebook>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+pub layer Notes.Store(): Notes {
+    let book: std.sync.Mutex<Notebook> = new_notebook()
+    defer drop_notebook(move book)
+
+    fn begin(state: str) { book.with { mut b => if b.alive { b.states.push(state.clone()) } } }
+    fn ack() { book.with { mut b => if b.alive { b.acked = b.states.len() - 1 } } }
+    fn die() { book.with { mut b => b.alive = false } }
+    fn alive() -> bool { book.with { mut b => b.alive } }
+    fn rise() { book.with { mut b => b.alive = true } }
+    fn reset(first: str) {
+        book.with { mut b =>
+            b = blank()
+            b.states.push(first.clone())
+        }
+    }
+    fn states() -> Vec<str> { book.with { mut b => b.states.clone() } }
+    fn acked() -> u64 { book.with { mut b => b.acked } }
+    fn op(line: str) { book.with { mut b => b.ops.push(line.clone()) } }
+    fn opened(fd: i32, path: str) { book.with { mut b => { let _ = b.files.insert(fd, path.clone()); () } } }
+    fn path_of(fd: i32) -> str { book.with { mut b => b.files.get(fd) ?? "?" } }
+    fn ops() -> Vec<str> { book.with { mut b => b.ops.clone() } }
+}
+
+priv fn describe(op: std.sim.SimOp) -> Option<str> needs { Notes } {
+    match op {
+        .Open { path, how } if how is .Truncate | .ReadWriteCreateTrunc => .Some("open and empty $path"),
+        .Write { path, bytes } => .Some("replace $path (${bytes.len()} bytes)"),
+        .Remove { path } => .Some("remove $path"),
+        .Rename { from, to } => .Some("rename $from to $to"),
+        .Link { from, to } => .Some("link $from to $to"),
+        .CreateDir { path } | .MakeDirAll { path } => .Some("mkdir $path"),
+        .RemoveTree { path } => .Some("remove tree $path"),
+        .WriteAt { fd, at, bytes } => .Some("write ${Notes.path_of(fd)} at $at (${bytes.len()} bytes)"),
+        .WriteFd { fd, bytes } => .Some("append ${Notes.path_of(fd)} (${bytes.len()} bytes)"),
+        .Sync { fd } | .SyncAs { fd, .. } => .Some("sync ${Notes.path_of(fd)}"),
+        .Truncate { fd, len } => .Some("truncate ${Notes.path_of(fd)} to $len"),
+        _ => .None,
+    }
+}
+
+/// Writes down what reaches the disk, for the report.
+pub layer Disk.Noted: std.sim.Disk needs { std.sim.Disk, Notes } {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let line = describe(op)
+        let path: Option<str> = match op { .Open { path, .. } => .Some(path.clone()), _ => .None }
+        let out = std.sim.Disk.run(op) catch { e => {
+            if line is .Some(l) { Notes.op("$l FAILED") }
+            fail e
+        } }
+        if line is .Some(l) { Notes.op(l) }
+        if path is .Some(p) { if out is .Fd { raw } { Notes.opened(raw, p) } }
+        out
+    }
+    fn crash(seed: u64) { std.sim.Disk.crash(seed) }
+    fn crash_from(mut t: std.Tape) { std.sim.Disk.crash_from(mut t) }
+    fn faults(f: std.sim.SimFsFaults) { std.sim.Disk.faults(f) }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) { std.sim.Disk.faults_from(mut t, max_eio_op, max_space) }
+}
+
+/// `exit` ends the simulated process: nothing it does later is confirmed or reaches the disk.
+pub layer Process.Mortal: std.sys.Process needs { std.sys.Process, Notes, std.sim.Disk } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { std.sys.Process.run_status(cmd)? }
+    fn self_path() -> str fails { std.sys.IoError } { std.sys.Process.self_path()? }
+    fn pid() -> u32 { std.sys.Process.pid() }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { std.sys.Process.kill(pid, sig)? }
+    fn ignore_sigpipe() { std.sys.Process.ignore_sigpipe() }
+    fn exit(_code: u8) {
+        if Notes.alive() {
+            Notes.die()
+            let _ = try std.sim.Disk.run(.Cut { at: 1, before: true })
+        }
+    }
+}
+
+/// The whole simulated machine: disk, clock, randomness, network, environment, process.
+pub bundle World = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore,
+    std.sim.SimHost, Notes.Store, Disk.Noted, Process.Mortal,
+}

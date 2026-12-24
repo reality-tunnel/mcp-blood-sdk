@@ -1,0 +1,6 @@
+/// Power cuts, kills and failing disks against anything that stores something.
+Package {
+    name: "crashcheck"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+}
