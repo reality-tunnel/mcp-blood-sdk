@@ -116,7 +116,7 @@ priv fn sign_off(shop: Shop, id: u64) {
 priv const TURNS: u64 = 16
 
 priv fn work(shop: Shop, config: Config, id: u64, move stop: Stop)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     defer Stop.release(move stop)
     defer sign_off(shop, id)
@@ -140,7 +140,7 @@ priv fn work(shop: Shop, config: Config, id: u64, move stop: Stop)
 
 /// Serves a connection for as long as it keeps asking. Returns it if it has to wait.
 priv fn serve_conn(shop: Shop, config: Config, stop: Stop, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, move c: Conn) -> Option<Kept>
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let watched = false
     let turns: u64 = 0

@@ -9,9 +9,6 @@ pub struct Config {
     /// `0` picks a free port.
     pub port: u16 = 3000,
     pub path: str = "/mcp",
-    /// Send other paths to Handler.http_fallback after the same host, origin and authorization checks.
-    /// OAuth resource metadata keeps its own paths. Off by default (404).
-    pub fallback: bool = false,
     /// `Host` values to accept, without ports. Empty accepts only this machine's own names, which
     /// stops DNS rebinding; list your public names when serving others.
     pub allowed_hosts: Vec<str> = [],
@@ -63,6 +60,30 @@ pub shareable service Auth default Auth.Open {
 /// Lets everyone in.
 pub layer Auth.Open: Auth {
     fn check(_authorization: Option<str>) -> Caller { Caller { name: "" } }
+}
+
+/// Whether an HTTP route outside MCP requires credentials.
+@derive(Copy)
+pub enum Access {
+    /// Check credentials exactly as for MCP.
+    Protected,
+    /// Pass an anonymous caller, even when credentials were sent.
+    Public,
+    /// Reply with 404 without calling the handler.
+    Missing,
+}
+
+/// Handles HTTP requests outside the MCP and OAuth metadata paths. Use with `serve_with`.
+pub shareable service Fallback {
+    /// Called after Host and Origin checks, possibly before the body arrives. The path excludes the query.
+    fn access(_method: http.Method, _path: str) -> Access { .Protected }
+    /// Runs on a worker with the decoded body. No router has run yet.
+    fn handle(mut req: http.Request, caller: Caller) -> http.Response;
+}
+
+priv layer Fallback.None: Fallback {
+    fn access(_method: http.Method, _path: str) -> Access { .Missing }
+    fn handle(mut _req: http.Request, _caller: Caller) -> http.Response { http.Response.status(404) }
 }
 
 /// Tells a running server to stop. Release every copy.
@@ -122,13 +143,29 @@ pub fn serve(move config: Config)
     needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
+    provide { Fallback.None } { serve_with(move config)? }
+}
+
+/// Serves MCP and gives other paths to the Fallback layer. Stops on the same signals as `serve`.
+pub fn serve_with(move config: Config)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
     let server = Server.bind(move config)?
-    Server.run_on_signals(move server)?
+    Server.run_on_signals_with(move server)?
 }
 
 /// Like `serve`, after binding and inspecting `server.port()`. The same Linux signal precautions apply.
 pub fn Server.run_on_signals(move server: Server)
     needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    provide { Fallback.None } { Server.run_on_signals_with(move server)? }
+}
+
+/// Like `run_on_signals`, with a Fallback for other paths.
+pub fn Server.run_on_signals_with(move server: Server)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let signals = std.sys.Signals.open([.Int, .Term]) catch {
@@ -163,6 +200,14 @@ pub fn Server.run(move s: Server, move stop: Stop)
     needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
+    provide { Fallback.None } { Server.run_with(move s, move stop)? }
+}
+
+/// Like `run`, with a Fallback for other paths.
+pub fn Server.run_with(move s: Server, move stop: Stop)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
     provide { Interrupt.Never } { serve_until(move s, move stop)? }
 }
 
@@ -184,7 +229,7 @@ priv fn accept_all(shop: Shop, listener: std.os.Fd, config: Config) -> bool need
 }
 
 priv fn serve_until(move s: Server, move stop: Stop)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Interrupt }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Interrupt }
     fails { std.sys.IoError }
 {
     let Server { listener, config, .. } = move s

@@ -18,7 +18,7 @@ priv fn after(keep: bool) -> After { if keep { .Next } else { .Close } }
 
 /// Answers `req`.
 priv fn respond(shop: Shop, mut c: Conn, req: Request, config: Config) -> After
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError }
 {
     let keep = req.head.keep_alive
@@ -46,7 +46,7 @@ priv fn respond(shop: Shop, mut c: Conn, req: Request, config: Config) -> After
 
 /// Only a fallback needs to join the head and decoded body into an http.Request.
 priv fn fallback(fd: std.os.Fd, req: Request, caller: Caller, cors: str, config: Config) -> After
-    needs { mcp.Handler, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { Fallback, std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError }
 {
     if req.body.len() > 4_294_967_295 - req.raw.len() {
@@ -57,7 +57,7 @@ priv fn fallback(fd: std.os.Fd, req: Request, caller: Caller, cors: str, config:
     rx.push_bytes(req.body.view_of())
     let span = std.bytes.Span { off: req.raw.len().to_u32(), len: req.body.len().to_u32() }
     let request = http.Request { head: req.head, rx, body_span: span }
-    let response = mcp.Handler.http_fallback(mut request, caller.name, caller.scopes)
+    let response = Fallback.handle(mut request, caller)
     response.headers.push(cors)
     let keep = req.head.keep_alive
     let mode: http.BodyMode = if req.head.method is .Head { .HeadOnly } else { .Full }

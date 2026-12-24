@@ -94,7 +94,7 @@ priv enum Route {
 }
 
 /// Checks everything outside the JSON-RPC message, and names the caller.
-priv fn admit(req: Request, config: Config) -> Route needs { Auth } fails { Reply } {
+priv fn admit(req: Request, config: Config) -> Route needs { Auth, Fallback } fails { Reply } {
     if req.refused != 0 { fail Reply { status: req.refused } }
     if !host_allowed(header_of(req, "host") ?? "", config) {
         fail rpc_refusal(.None, 403, mcp.INVALID_REQUEST, "Host not allowed")
@@ -110,7 +110,13 @@ priv fn admit(req: Request, config: Config) -> Route needs { Auth } fails { Repl
         if path != config.path { fail Reply { status: 404 } }
     }
     let other = path != config.path
-    if other && !config.fallback { fail Reply { status: 404 } }
+    if other {
+        match Fallback.access(req.head.method, path) {
+            .Missing => fail Reply { status: 404 },
+            .Public => return .Other(Caller { name: "" }),
+            .Protected => (),
+        }
+    }
     if !other && !(req.head.method is .Post) { fail Reply { status: 405, extra: "Allow: POST\r\n" } }
     let who = Auth.check(header_of(req, "authorization")) catch {
         Denied { status, challenge } => {
@@ -127,7 +133,7 @@ priv fn admit(req: Request, config: Config) -> Route needs { Auth } fails { Repl
 }
 
 /// Names the caller, or refuses the request.
-priv fn verdict_on(req: Request, config: Config) -> Route needs { Auth } fails { Reply } {
+priv fn verdict_on(req: Request, config: Config) -> Route needs { Auth, Fallback } fails { Reply } {
     match req.verdict {
         .Some(.Ok(who)) => who.clone(),
         .Some(.Err(r)) => fail Reply { status: r.status, body: r.body.clone(), extra: r.extra.clone() },

@@ -10,9 +10,6 @@ namespace mcp
 /// as a city that does not exist, answer with `ToolResult.error`.
 pub shareable service Handler {
     fn info() -> Implementation;
-    /// Other HTTP paths, if enabled in mcp.http.Config. The request has its full body and no route yet.
-    /// The caller has passed Auth.check. Decide which scopes each route needs here.
-    fn http_fallback(mut _req: http.Request, _principal: str, _scopes: Vec<str>) -> http.Response { http.Response.status(404) }
     fn capabilities() -> Capabilities { Capabilities { tools: true } }
     /// Guidance on using this server, for the model.
     fn instructions() -> str { "" }

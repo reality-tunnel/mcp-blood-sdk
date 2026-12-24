@@ -23,6 +23,13 @@ def check_routes(server):
         r, data = ask("GET", "/health?probe=1", 200)
         assert data == b"ok alice" and r.getheader("X-Gate") == "ok"
         sock = conn.sock
+        _, data = ask("GET", "/public?v=1", 200, headers={})
+        assert data == b"public"
+        ask("GET", "/public", 403, headers={"Host": "foreign.example"})
+        ask("GET", "/public", 403, headers={"Origin": "https://foreign.example"})
+        ask("POST", "/public", 401, headers={})
+        ask("POST", "/mcp", 401, b"{}", {})
+        ask("GET", "/missing", 404, headers={})
         r, data = ask("HEAD", "/health", 200)
         assert data == b"" and r.getheader("Content-Length") == "8"
         ask("GET", "/unknown", 404)

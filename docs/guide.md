@@ -342,20 +342,33 @@ With this HTTP server configured in Codex CLI 0.179.0, start it with `codex --en
 
 ### Other HTTP paths
 
-Set `fallback: true` in `mcp.http.Config` to serve a page, health check or webhook on the same port. Add a direct dependency on `http` as in the [client manifest](../README.md#standalone-client), then implement this method in your `mcp.Handler` layer.
+To serve a page, health check or webhook on the same port, provide a `mcp.http.Fallback` layer alongside your handler and call `mcp.http.serve_with(config)`. Add `http` as a direct dependency as in the [client manifest](../README.md#standalone-client).
 
 ```blood
-fn http_fallback(mut req: http.Request, _principal: str, _scopes: Vec<str>) -> http.Response {
-    if req.method() is .Get && std.text.from_utf8_lossy(req.path()) == "/health" {
-        return http.Response.text(200, "ok")
+layer Pages: mcp.http.Fallback {
+    fn handle(mut req: http.Request, _caller: mcp.http.Caller) -> http.Response {
+        if req.method() is .Get && std.text.from_utf8_lossy(req.path()) == "/health" {
+            return http.Response.text(200, "ok")
+        }
+        http.Response.status(404)
     }
-    http.Response.status(404)
 }
 ```
 
-The server still owns the MCP path, OAuth resource metadata and CORS preflights. A rejected MCP request never reaches the fallback. Other paths default to 404. With the fallback on, the same Host, Origin, CORS, `Auth.check`, body, connection, worker and timeout settings apply. The handler gets the authenticated principal and scopes. Check any extra permissions, rate limits and webhook signatures there. `Options.rate` covers MCP methods only.
+The server still owns the MCP path, OAuth resource metadata and CORS preflights. A rejected MCP request never reaches the fallback. Host, Origin, CORS, body, connection, worker and timeout settings apply on every path. By default, `Auth.check` runs before `handle`. Check any extra scopes, rate limits and webhook signatures in your handler. `Options.rate` covers MCP methods only.
+
+To serve a public page on a server that requires a token for MCP, implement `access` in the layer. It gets the path without the query, possibly before the body arrives. A public route gets an anonymous caller, even if credentials were sent. Return `.Missing` for a 404 without calling `handle`.
+
+```blood
+fn access(method: http.Method, path: str) -> mcp.http.Access {
+    if method is .Get && path == "/health" { return .Public }
+    .Protected
+}
+```
 
 The request has the decoded body (`req.body_bytes()`) and headers (`req.header("name")`). No router has run. Return a buffered `http.Response`. The worker stays busy until you return.
+
+For an already bound server, use `Server.run_on_signals_with` or `Server.run_with`. The original `serve`, `run_on_signals` and `run` still return 404 for other paths.
 
 ### Authorization
 

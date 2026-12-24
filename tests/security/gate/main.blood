@@ -11,17 +11,6 @@ const WHO: str = r#"{"type": "object", "properties": {"owner": {"type": "string"
 layer Gate: mcp.Handler needs { mcp.Hub, mcp.Events, std.sys.Clock } {
     fn info() -> mcp.Implementation { mcp.Implementation { name: "gate", version: "1.0.0" } }
 
-    fn http_fallback(mut req: http.Request, principal: str, _scopes: Vec<str>) -> http.Response {
-        let path = std.text.from_utf8_lossy(req.path())
-        if path == "/health" {
-            return http.Response.text(200, "ok $principal").with_header("X-Gate", "ok")
-        }
-        if path == "/hook" && req.header("X-Hook") == .Some("test") {
-            return http.Response.bytes(200, req.body_bytes().to_vec())
-        }
-        http.Response.status(404)
-    }
-
     fn capabilities() -> mcp.Capabilities {
         mcp.Capabilities { tools: true, resources: true, resources_subscribe: true, tasks: true, events: true }
     }
@@ -110,6 +99,26 @@ layer Gate: mcp.Handler needs { mcp.Hub, mcp.Events, std.sys.Clock } {
     }
 }
 
+layer Extras: mcp.http.Fallback {
+    fn access(method: http.Method, path: str) -> mcp.http.Access {
+        if path == "/missing" { return .Missing }
+        if path == "/public" && method is .Get { return .Public }
+        .Protected
+    }
+
+    fn handle(mut req: http.Request, caller: mcp.http.Caller) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        if path == "/public" && caller.name.is_empty() { return http.Response.text(200, "public") }
+        if path == "/health" {
+            return http.Response.text(200, "ok ${caller.name}").with_header("X-Gate", "ok")
+        }
+        if path == "/hook" && req.header("X-Hook") == .Some("test") {
+            return http.Response.bytes(200, req.body_bytes().to_vec())
+        }
+        http.Response.status(404)
+    }
+}
+
 layer NamedAuth: mcp.http.Auth {
     fn resource_metadata() -> str { "{\"resource\":\"https://gate.example/mcp\",\"authorization_servers\":[\"https://auth.example\"]}" }
     fn check(authorization: Option<str>) -> mcp.http.Caller fails { mcp.http.Denied } {
@@ -130,7 +139,6 @@ pub fn main() -> u8 {
         let config = mcp.http.Config { port }
         let how = if args.len() == 3 && args[1].starts_with("--") { args[1].clone() } else { "" }
         if how == "--fallback" {
-            config.fallback = true
             config.allowed_origins = [args[2].clone()]
             config.max_body = 80_000
         } else if how == "--rate" {
@@ -141,6 +149,8 @@ pub fn main() -> u8 {
                 resource: "https://gate.example/mcp", audiences: ["gate"], issuer: args[2].clone(), scopes: ["gate"], scopes_supported: ["gate", "notes:read", "notes:write"], leeway: std.time.seconds(5),
             }
             provide { http.DnsLookup } { provide { http.Client.Reactor(mcp.client.reach(args[2])) } { provide { Gate, mcp.http.Auth.Tokens(rules) } { try mcp.http.serve(config) } } }
+        } else if how == "--fallback" {
+            provide { Gate, NamedAuth, Extras } { try mcp.http.serve_with(config) }
         } else if port == 0 {
             provide { Gate, NamedAuth } { try {
                 let server = mcp.http.Server.bind(config)?
