@@ -451,7 +451,7 @@ pub fn main() -> u8 {
 
 pub fn start() -> u8
     needs {
-        mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits,
+        mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks,
         std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
         std.sys.Dns, std.sys.TlsRoots,
     }
