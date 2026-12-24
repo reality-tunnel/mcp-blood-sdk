@@ -458,7 +458,7 @@ provide { http.Client.Reactor(mcp.client.reach(url)), mcp.client.App.Quiet, mcp.
 - `list_tools`, `list_resources`, `list_templates` and `list_prompts` fetch every page. `call_tool`, `read`, `get_prompt`, `complete` and `discover` do what they say.
 - A missing array, an unreadable item or an unknown content block fails the whole typed call with `Failure.Protocol`. An empty `content` array is valid. Older servers may omit `resultType`. To inspect a result the SDK cannot represent, use `Client.call` from the start. Repeating a tool call may repeat its effects.
 - Lists fail on malformed entries. Exceptions that the client filters with `App.warn` include invalid HTTP header mappings and invalid skills.
-- A tool that fails returns a result with `is_error`, for the model to read. Everything else that goes wrong is a `mcp.client.Failure`.
+- A tool that fails returns a result with `is_error`, for the model to read. Everything else that goes wrong is a `mcp.client.Failure`. The example `tools` client prints the tool’s text and exits 3 on `is_error`. It exits 0 on success, 1 on client or RPC failure and 2 for a usage error.
 - `reach(url)` allows `https` to public addresses, or this machine if that is where the server is. Servers tell clients where to sign in, so do not replace it with something looser.
 - A result that does not fit the output schema its tool declared is a `Failure`. The client knows the schema once you have called `list_tools`.
 - Lists, resources and `discover` are not fetched again while they are fresh, if the server says for how long they are. `listen` forgets what has changed, `c.forget()` forgets everything, and `Config.cache` turns this off.
