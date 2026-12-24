@@ -172,7 +172,7 @@ mcp.Tool { name: "count_words", description: "Counts the words in every note", t
 With `.Optional`, clients that support tasks get one, and others get the answer directly. With `.Required`, the others get an error. `call_tool` is the same either way:
 
 - `cx.progress` sets the task's status message.
-- Returning `.NeedInput` makes the task wait. When the answers arrive, `call_tool` runs again from the top with them and with your `state`, as it would for a retried request.
+- Returning `.NeedInput` makes the task wait. When the answers arrive, `call_tool` runs again from the top with them and with your `state`, as it would for a retried request. Wait for `input_required` before sending `tasks/update`. The server acknowledges updates for a known task but ignores answers to questions it has yet to ask.
 - `cx.cancelled` becomes true when the task is cancelled or its time is up.
 
 To ask something before the work is accepted at all, return it from `before_task`.

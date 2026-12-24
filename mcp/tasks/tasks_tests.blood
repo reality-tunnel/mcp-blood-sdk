@@ -19,6 +19,9 @@ test "a task asks twice under different keys, then finishes" {
         let id = member(made, "taskId")
         assert id.len() == 32
         let named = "\"taskId\":\"$id\""
+        // Guessing the right key before the question exists does not answer it.
+        let early = ask_feeds("tasks/update", "$named,\"inputResponses\":{\"q\":{\"n\":0}}", "a")[0].clone()
+        assert member(early, "resultType") == "complete"
         assert run_next()
         let first = ask_feeds("tasks/get", named, "a")[0].clone()
         assert member(first, "status") == "input_required" && member(first, "inputRequests").starts_with("{\"q\":")

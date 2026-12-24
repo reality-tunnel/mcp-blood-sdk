@@ -53,6 +53,16 @@ const look = (sent: number, answer: any): Look => {
 const get = async (app: App, t: Task) => look(performance.now(), await post(app.server.port, "tasks/get", { taskId: t.id }, t.id));
 
 const answer = async (app: App, t: Task, key: string) => {
+  // An update before the first question succeeds but its unknown keys are ignored.
+  // Observe the question first. Later updates may still race, repeat or follow a cancellation.
+  const deadline = performance.now() + SETTLE;
+  while (t.looks.every((l) => l.status === "working")) {
+    const state = await get(app, t);
+    t.looks.push(state);
+    if (state.status !== "working") break;
+    if (performance.now() >= deadline) throw new Error(`task ${t.id} never asked for input`);
+    await pause(10);
+  }
   const sent = performance.now();
   const content = key === "confirm" ? { confirm: true } : { name: key };
   const r = await post(app.server.port, "tasks/update", { taskId: t.id, inputResponses: { [key]: { action: "accept", content } } }, t.id);
