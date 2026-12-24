@@ -147,11 +147,19 @@ events-suite:
     #!/bin/sh
     set -eu
     [ ! -f build/events-suite/dist/index.js ] || exit 0
-    rm -rf build/events-suite
-    git init -q build/events-suite
+    # A prepared Git worktree may already be here without its npm build.
+    if [ -f build/events-suite/.git ]; then
+        [ "$(git -C build/events-suite rev-parse HEAD)" = "{{events_commit}}" ] || {
+            echo "build/events-suite must be at {{events_commit}}" >&2
+            exit 1
+        }
+    else
+        rm -rf build/events-suite
+        git init -q build/events-suite
+        git -C build/events-suite fetch -q --depth 1 https://github.com/modelcontextprotocol/conformance {{events_commit}}
+        git -C build/events-suite checkout -q FETCH_HEAD
+    fi
     cd build/events-suite
-    git fetch -q --depth 1 https://github.com/modelcontextprotocol/conformance {{events_commit}}
-    git checkout -q FETCH_HEAD
     npm ci --ignore-scripts --no-audit --no-fund --silent
     npm run build --silent
 
