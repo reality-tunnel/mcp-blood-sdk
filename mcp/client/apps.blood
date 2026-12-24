@@ -1,0 +1,112 @@
+/// The host's side of MCP Apps: fetching a page, and what to allow it.
+///
+/// Showing the page takes a browser or a web view, and code there that talks to it, such as the bridge in
+/// `@modelcontextprotocol/ext-apps`.
+namespace mcp.client
+
+pub struct Page {
+    /// Written by the server. Show it in a sandbox, on an origin of its own, and nowhere else.
+    pub html: str,
+    pub ui: mcp.PageUi,
+}
+
+/// Fetches the page that `Tool.ui` names.
+pub fn Client.page(c: Client, uri: str) -> Page
+    needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random }
+    fails { Failure }
+{
+    if !mcp.is_page_uri(uri) { fail .Invalid("a page has a ui:// URI") }
+    let got = c.read(uri)?
+    let .Some(at) = got.contents.find_index({ p => p.uri == uri && p.mime_type == mcp.PAGE_TYPE }) else {
+        fail .Protocol("$uri is not a page")
+    }
+    let html: str = match got.contents[at].body {
+        .Text(t) => t.clone(),
+        .Blob(b) => std.bytes.to_str(b) catch { std.Malformed { .. } => fail .Protocol("$uri is not text") },
+    }
+    if got.contents[at].ui is .Some(ui) { return Page { html, ui: ui.clone() } }
+    // Servers may say what a page needs in the list instead.
+    let listed: Vec<mcp.Resource> = match (try c.list_resources()) {
+        .Ok(all) => all,
+        .Err(.Rpc(_)) => [],
+        .Err(e) => fail e,
+    }
+    for r in listed {
+        if r.uri == uri { if r.ui is .Some(ui) { return Page { html, ui: ui.clone() } } }
+    }
+    Page { html, ui: mcp.PageUi {} }
+}
+
+/// The `Content-Security-Policy` to serve a page with. It allows what `ui` asks for and nothing else. What is
+/// not a plain origin is left out, since it could smuggle in rules of its own.
+pub fn page_policy(ui: mcp.PageUi) -> str {
+    let resources = origins(ui.resource_domains)
+    let connect = origins(ui.connect_domains)
+    let frames = origins(ui.frame_domains)
+    let bases = origins(ui.base_uri_domains)
+    let none = "'none'"
+    let rules: Vec<str> = [
+        "default-src 'none'",
+        "script-src 'self' 'unsafe-inline'$resources",
+        "style-src 'self' 'unsafe-inline'$resources",
+        "img-src 'self' data:$resources",
+        "font-src 'self'$resources",
+        "media-src 'self' data:$resources",
+        "connect-src${if connect.is_empty() { " $none" } else { connect }}",
+        "frame-src${if frames.is_empty() { " $none" } else { frames }}",
+        "object-src 'none'",
+        // Not covered by `default-src`, and a form can carry data away.
+        "form-action 'none'",
+        "base-uri${if bases.is_empty() { " 'self'" } else { bases }}",
+    ]
+    std.text.join(rules, "; ")
+}
+
+/// The `allow` attribute for the page's `<iframe>`: the devices it asks for. Ask the user first.
+pub fn page_permissions(ui: mcp.PageUi) -> str {
+    let out: Vec<str> = []
+    if ui.camera { out.push("camera") }
+    if ui.microphone { out.push("microphone") }
+    if ui.geolocation { out.push("geolocation") }
+    if ui.clipboard_write { out.push("clipboard-write") }
+    std.text.join(out, "; ")
+}
+
+/// The origins among `all`, each behind a space.
+priv fn origins(all: Vec<str>) -> str {
+    let out: str = ""
+    for o in all { if is_origin(o) { out.push(" $o") } }
+    out
+}
+
+/// Whether `text` is a scheme, a host that may start with `*.`, and perhaps a port.
+priv fn is_origin(text: str) -> bool {
+    let schemes: Vec<str> = ["https://", "http://", "wss://", "ws://"]
+    for s in schemes {
+        if !text.starts_with(s) { continue }
+        let rest = text[s.len()..]
+        let host = if rest.starts_with("*.") { rest[2..] } else { rest }
+        let colon = host.find(":") ?? host.len()
+        if colon < host.len() && !is_port(host[colon + 1..]) { return false }
+        return is_host(host[..colon])
+    }
+    false
+}
+
+priv fn is_port(text: str) -> bool {
+    for i in 0..text.len() { if !(text.byte(i) >= '0' && text.byte(i) <= '9') { return false } }
+    text.len() >= 1 && text.len() <= 5
+}
+
+priv fn is_host(text: str) -> bool {
+    // Starts as if after a dot, so that neither end of a name can be empty.
+    let last: u8 = '.'
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+        if !plain && b != '.' { return false }
+        if b == '.' && last == '.' { return false }
+        last = b
+    }
+    last != '.'
+}

@@ -64,7 +64,7 @@ pub fn main() -> u8 {
             let config = mcp.client.Config {
                 url, info: mcp.Implementation { name: "mcp-blood-conformance-client", version: "0.1.0" }, sign_in, progress: scenario == "self",
                 dpop: scenario.starts_with("auth/dpop") || context.get_view("dpop") is .Some(_),
-                tasks: on(context, "tasks_on"), quiet: mcp.span_from_ms(count(context, "client_quiet", 60_000)),
+                tasks: on(context, "tasks_on"), apps: scenario == "own/page", quiet: mcp.span_from_ms(count(context, "client_quiet", 60_000)),
             }
             if scenario == "auth/vault" {
                 three_runs(config)
@@ -126,6 +126,7 @@ fn run(c: mcp.client.Client, scenario: str, context: std.json.Value)
     fails { mcp.client.Failure }
 {
     if scenario == "self" { return tour(c)? }
+    if scenario == "own/page" { return show_page(c)? }
     if scenario == "auth/crowd" { return crowd(c) }
     if scenario == "auth/drive" { return drive(c) }
     if scenario == "auth/twice" { return two_calls(c) }

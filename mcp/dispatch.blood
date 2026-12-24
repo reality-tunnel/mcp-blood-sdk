@@ -154,6 +154,7 @@ priv fn run(call: Call, options: Options, cx: Context) -> Progress needs { Handl
         "server/discover" => .Result(run_discover(options)?),
         "tools/list" => {
             let all = Handler.tools(cx)
+            check_pages(all)?
             .Result(list_page<std.json.Bad>(p, "tools", all.len(), options, .Some(options.cache)) { mut a, i => put_tool(mut a, all[i])? }?)
         }
         "prompts/list" => {

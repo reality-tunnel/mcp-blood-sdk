@@ -1,0 +1,80 @@
+namespace mcp
+
+priv layer Paged(uri: str): Handler {
+    fn info() -> Implementation { Implementation { name: "paged", version: "1" } }
+    fn capabilities() -> Capabilities { Capabilities { tools: true, apps: true } }
+    fn tools(cx: Context) -> Vec<Tool> {
+        let show = Tool { name: "show", ui: .Some(ToolUi { page: uri.clone() }), meta: r#"{"a":1,"ui":{"entrypoints":[{"type":"global"}],"resourceUri":"ui://old"}}"# }
+        if cx.shows_pages() { [show, Tool { name: "press", ui: .Some(ToolUi { for_model: false }) }] } else { [show] }
+    }
+    fn read_resource(_cx: Context, uri: str) -> ReadReply fails { RpcError } {
+        .Done(ReadResult.page(uri, "<!doctype html>", PageUi { connect_domains: ["https://api.example"], camera: true, prefers_border: .Some(false) }))
+    }
+}
+
+/// What the server above answers a client that declares `extensions`.
+priv fn ask_paged(uri: str, method: str, params: str, extensions: str) -> str
+    needs { Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Random, std.sys.Clock }
+{
+    provide { Paged(uri.clone()) } {
+        let lead: str = if params.is_empty() { "" } else { "$params," }
+        let caps = "\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":$extensions}"
+        let text = "{$lead\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",$caps}}"
+        let call = Call { id: "7", method: method.clone(), params: std.json.Value.parse(text) ?? .Null }
+        let ch: std.sync.Channel<Frame> = std.sync.Channel.unbounded<Frame>()
+        let parking = Parking.new()
+        let end = answer(call, Options { state_key: b"secret" }, parking, ch.sink(), std.sync.Shared.new_atomic<bool>(false))
+        Parking.close(move parking)
+        std.sync.Channel.release(move ch)
+        if end is .Answered(a) { a.body } else { "" }
+    }
+}
+
+priv const SHOWS: str = r#"{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}"#
+
+test "tools name their pages, and keep what else the author wrote" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        let list = ask_paged("ui://x/y", "tools/list", "", SHOWS)
+        assert list.contains(r#""_meta":{"a":1,"ui":{"resourceUri":"ui://x/y","entrypoints":[{"type":"global"}]}}"#)
+        assert list.contains(r#""_meta":{"ui":{"visibility":["app"]}}"#)
+    }
+}
+
+test "a handler can tell who shows pages" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        for other in ["{}", r#"{"io.modelcontextprotocol/ui":{}}"#, r#"{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html"]}}"#] {
+            let list = ask_paged("ui://x/y", "tools/list", "", other)
+            assert list.contains("\"show\"") && !list.contains("\"press\"")
+        }
+    }
+}
+
+test "a page without a ui URI is the author's mistake" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        for bad in ["https://x/y", "ui://", "UI://x"] { assert ask_paged(bad, "tools/list", "", SHOWS).contains("must have a ui:// URI") }
+    }
+}
+
+test "pages are served as resources, with what they need" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        let found = ask_paged("ui://x/y", "server/discover", "", SHOWS)
+        assert found.contains("\"resources\":{}") && found.contains("\"extensions\":$SHOWS")
+        let got = ask_paged("ui://x/y", "resources/read", "\"uri\":\"ui://x/y\"", "{}")
+        assert got.contains(r#""mimeType":"text/html;profile=mcp-app","text":"<!doctype html>""#)
+        assert got.contains(r#""_meta":{"ui":{"csp":{"connectDomains":["https://api.example"]},"permissions":{"camera":{}},"prefersBorder":false}}"#)
+    }
+}
+
+priv fn who_may(meta: str) -> (bool, bool) {
+    let text = "{\"name\":\"t\",\"inputSchema\":{},\"_meta\":$meta}"
+    let .Some(t) = read_tool(std.json.Value.parse(text) ?? .Null) else { return (false, false) }
+    (t.is_for_model(), t.is_for_page())
+}
+
+test "a host lets in only those whom the tool names" {
+    for open in ["{}", r#"{"ui":{}}"#, r#"{"ui":7}"#, r#"{"ui":{"visibility":["model","app"]}}"#] { assert who_may(open) == (true, true) }
+    assert who_may(r#"{"ui":{"visibility":["app"]}}"#) == (false, true)
+    assert who_may(r#"{"ui":{"visibility":["model","x"]}}"#) == (true, false)
+    // Neither of these names anyone.
+    for shut in [r#"{"ui":{"visibility":[]}}"#, r#"{"ui":{"visibility":"app"}}"#] { assert who_may(shut) == (false, false) }
+}

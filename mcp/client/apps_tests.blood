@@ -1,0 +1,17 @@
+namespace mcp.client
+
+test "a page gets nothing that it did not ask for" {
+    let p = page_policy(mcp.PageUi {})
+    assert p.starts_with("default-src 'none'; ") && p.contains("connect-src 'none'") && p.contains("frame-src 'none'") && p.contains("form-action 'none'")
+    assert !p.contains("http") && page_permissions(mcp.PageUi {}) == ""
+    let q = page_policy(mcp.PageUi { connect_domains: ["https://api.example", "wss://api.example:8443"], resource_domains: ["https://*.cdn.example"] })
+    assert q.contains("connect-src https://api.example wss://api.example:8443;") && q.contains("script-src 'self' 'unsafe-inline' https://*.cdn.example;")
+    assert page_permissions(mcp.PageUi { camera: true, clipboard_write: true }) == "camera; clipboard-write"
+}
+
+test "an origin cannot smuggle in rules" {
+    for bad in ["*", "https:", "https://", "https://*", "https://*.", "https://a; script-src *", "https://a https://b", "https://a\nx", "'unsafe-eval'", "data:", "https://a.example/path", "https://a..example", "https://a.", "https://.a", "https://a:", "https://a:99999999", "https://a:x", "https://u@a", "javascript:alert(1)", "https://é.example", "https://a.*.example", ""] {
+        assert !is_origin(bad)
+        assert page_policy(mcp.PageUi { connect_domains: [bad.clone()], resource_domains: [bad.clone()], frame_domains: [bad.clone()], base_uri_domains: [bad.clone()] }) == page_policy(mcp.PageUi {})
+    }
+}

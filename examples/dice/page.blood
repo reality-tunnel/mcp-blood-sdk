@@ -1,0 +1,81 @@
+/// The page that shows the dice. It is one file without dependencies, so it needs nothing from its host.
+/// Larger pages are easier to write with `@modelcontextprotocol/ext-apps`, bundled into one file.
+namespace dice
+
+const PAGE: str = r##"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Dice</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; padding: 16px; font: 16px/1.4 var(--font-sans, system-ui, sans-serif); color: var(--color-text-primary, CanvasText); }
+  #dice { display: flex; flex-wrap: wrap; gap: 8px; }
+  #dice button { width: 56px; height: 56px; font-size: 24px; border: 1px solid GrayText; border-radius: 8px; background: transparent; color: inherit; }
+  #dice button[aria-pressed=true] { border: 3px solid Highlight; }
+  #again { margin-top: 12px; padding: 8px 16px; font: inherit; }
+</style>
+<div id="dice" role="group" aria-label="Dice. Press one to hold it"></div>
+<button id="again" disabled>Roll the rest</button>
+<p id="said" role="status"></p>
+<script>
+  const at = (id) => document.getElementById(id);
+  const waiting = new Map();
+  let last = 0, dice = [], held = new Set();
+
+  // The page talks to its host in JSON-RPC. The host passes tools/call on to the server.
+  const send = (message) => parent.postMessage({ jsonrpc: "2.0", ...message }, "*");
+  const request = (method, params) => new Promise((resolve, reject) => {
+    waiting.set(++last, { resolve, reject });
+    send({ id: last, method, params });
+  });
+
+  addEventListener("message", ({ source, data }) => {
+    if (source !== parent || data?.jsonrpc !== "2.0") return;
+    if (data.method === "ui/notifications/tool-result") show(data.params);
+    else if (data.method && data.id !== undefined) {
+      if (data.method === "ping" || data.method === "ui/resource-teardown") send({ id: data.id, result: {} });
+      else send({ id: data.id, error: { code: -32601, message: "Method not found" } });
+    } else if (waiting.has(data.id)) {
+      const { resolve, reject } = waiting.get(data.id);
+      waiting.delete(data.id);
+      data.error ? reject(new Error(data.error.message)) : resolve(data.result);
+    }
+  });
+
+  function show(result) {
+    if (result.isError || !result.structuredContent) { at("said").textContent = result.content?.[0]?.text ?? "That did not work"; return; }
+    dice = result.structuredContent.dice;
+    at("said").textContent = `Total: ${dice.reduce((a, b) => a + b, 0)}`;
+    draw();
+  }
+
+  function draw() {
+    at("dice").replaceChildren(...dice.map((n, i) => {
+      const b = document.createElement("button");
+      b.textContent = n;
+      b.setAttribute("aria-pressed", held.has(i));
+      b.onclick = () => { held.has(i) ? held.delete(i) : held.add(i); draw(); at("dice").children[i].focus(); };
+      return b;
+    }));
+    at("again").disabled = held.size === dice.length;
+  }
+
+  at("again").onclick = async () => {
+    at("again").disabled = true;
+    try { show(await request("tools/call", { name: "reroll", arguments: { dice: dice.map((n, i) => (held.has(i) ? n : 0)) } })); }
+    catch (e) { at("said").textContent = e.message; at("again").disabled = false; }
+  };
+
+  new ResizeObserver(() => {
+    const { width, height } = document.documentElement.getBoundingClientRect();
+    send({ method: "ui/notifications/size-changed", params: { width: Math.ceil(width), height: Math.ceil(height) } });
+  }).observe(document.documentElement);
+
+  request("ui/initialize", { protocolVersion: "2026-01-26", appInfo: { name: "dice", version: "1.0.0" }, appCapabilities: {} })
+    .then((host) => {
+      for (const [name, value] of Object.entries(host.hostContext?.styles?.variables ?? {})) if (value) document.documentElement.style.setProperty(name, value);
+      send({ method: "ui/notifications/initialized" });
+    });
+</script>
+</html>
+"##

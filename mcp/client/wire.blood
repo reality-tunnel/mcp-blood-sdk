@@ -125,10 +125,11 @@ priv fn with_meta(c: Client, id: str, method: str, params: str) -> str needs { A
             if can.sampling { k.field_object("sampling") { mut _s => () } }
             if can.roots { k.field_object("roots") { mut _r => () } }
             let events = method.starts_with("events/")
-            if c.config.tasks || events {
+            if c.config.tasks || events || c.config.apps {
                 k.field_object("extensions") { mut x =>
                     if c.config.tasks { x.field_object(mcp.TASKS_EXTENSION) { mut _t => () } }
                     if events { x.field_object(mcp.EVENTS_EXTENSION) { mut _e => () } }
+                    if c.config.apps { x.field_object(mcp.APPS_EXTENSION) { mut e => e.field_array("mimeTypes") { mut a => a.str(mcp.PAGE_TYPE) } } }
                 }
             }
         }

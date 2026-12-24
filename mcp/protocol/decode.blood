@@ -58,7 +58,7 @@ pub fn read_tool(v: std.json.Value) -> Option<Tool> {
     if schema.is_empty() { return .None }
     let t = Tool {
         name, title: text_or(v, "title"), description: text_or(v, "description"), input_schema: schema,
-        output_schema: raw_or(v, "outputSchema"), icons: read_icons(v), meta: raw_or(v, "_meta"),
+        output_schema: raw_or(v, "outputSchema"), ui: read_tool_ui(v), icons: read_icons(v), meta: raw_or(v, "_meta"),
     }
     if v.get_view("annotations") is .Some(a) {
         t.annotations = .Some(ToolAnnotations {
@@ -73,7 +73,7 @@ pub fn read_resource(v: std.json.Value) -> Option<Resource> {
     let .Some(uri) = text_field(v, "uri") else { return .None }
     .Some(Resource {
         uri, name: text_or(v, "name"), title: text_or(v, "title"), description: text_or(v, "description"), mime_type: text_or(v, "mimeType"),
-        size: count_in(v, "size"), annotations: read_annotations(v), icons: read_icons(v), meta: raw_or(v, "_meta"),
+        size: count_in(v, "size"), ui: read_page_ui(v), annotations: read_annotations(v), icons: read_icons(v), meta: raw_or(v, "_meta"),
     })
 }
 
@@ -108,7 +108,7 @@ priv fn bytes_in(v: std.json.Value, key: str) -> Option<Vec<u8>> {
 pub fn read_contents(v: std.json.Value) -> Option<ResourceContents> {
     let .Some(uri) = text_field(v, "uri") else { return .None }
     let body: Body = if text_field(v, "text") is .Some(t) { .Text(t) } else if bytes_in(v, "blob") is .Some(b) { .Blob(b) } else { return .None }
-    .Some(ResourceContents { uri, mime_type: text_or(v, "mimeType"), body, meta: raw_or(v, "_meta") })
+    .Some(ResourceContents { uri, mime_type: text_or(v, "mimeType"), body, ui: read_page_ui(v), meta: raw_or(v, "_meta") })
 }
 
 pub fn read_content(v: std.json.Value) -> Option<Content> {

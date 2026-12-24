@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- MCP Apps: tools can have pages. See `Tool.ui`, `ReadResult.page` and `Client.page`.
+
 ## 0.1.0 (2026-12-22)
 
 The first version: servers and clients for protocol revision 2026-07-28, over Streamable HTTP and stdio, with the Tasks and Events extensions, and OAuth with its client credentials, enterprise-managed authorization, workload identity and DPoP extensions. Needs Blood 0.0.19.

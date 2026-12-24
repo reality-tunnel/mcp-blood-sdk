@@ -216,9 +216,20 @@ const strip = (v: any): any => JSON.parse(JSON.stringify(v));
 const icons = opt(gen.array(gen.record({ src: str, mimeType: opt(str), sizes: opt(gen.array(str, { minLength: 1, maxLength: 2 })), theme: opt(str) }), { minLength: 1, maxLength: 2 }));
 const meta = opt(gen.dictionary(str, value, { maxLength: 2 }));
 const annotations = opt(gen.record({ audience: opt(gen.uniqueArray(gen.constantFrom("user", "assistant"), { minLength: 1 })), priority: opt(gen.constantFrom(0, 0.5, 1)), lastModified: opt(str) }));
+// What this SDK knows of MCP Apps, and a member that it does not.
+const domains = opt(gen.array(gen.constantFrom("https://a.example", "wss://*.b.example:1"), { minLength: 1, maxLength: 2 }));
+const some = (v: any) => (v && Object.values(v).every((m) => m === undefined) ? undefined : v);
+const device = opt(gen.constant({}));
+const withUi = (ui: Gen<any>) => gen.oneOf(meta, gen.record({ ui, other: opt(value) }));
+const toolUi = gen.record({ resourceUri: opt(gen.constant("ui://x/y")), visibility: opt(gen.constantFrom([], ["model"], ["app"])), entrypoints: opt(value) });
+const pageUi = gen.record({
+  csp: gen.record({ connectDomains: domains, resourceDomains: domains, frameDomains: domains, baseUriDomains: domains }).map(some),
+  permissions: gen.record({ camera: device, microphone: device, geolocation: device, clipboardWrite: device }).map(some),
+  domain: opt(str), prefersBorder: opt(gen.bool()), preferredDisplayMode: opt(value),
+});
 const blob = gen.bytes({ maxLength: 5 }).map(b64);
-const resource = { uri: str, name: str, title: opt(str), description: opt(str), mimeType: opt(str), size: opt(gen.constantFrom(0, 1, 2 ** 40)), annotations, icons, _meta: meta };
-const contents = gen.oneOf(gen.record({ uri: str, mimeType: opt(str), text: str, _meta: meta }), gen.record({ uri: str, mimeType: opt(str), blob, _meta: meta }));
+const resource = { uri: str, name: str, title: opt(str), description: opt(str), mimeType: opt(str), size: opt(gen.constantFrom(0, 1, 2 ** 40)), annotations, icons, _meta: withUi(pageUi) };
+const contents = gen.oneOf(gen.record({ uri: str, mimeType: opt(str), text: str, _meta: withUi(pageUi) }), gen.record({ uri: str, mimeType: opt(str), blob, _meta: withUi(pageUi) }));
 const content = gen.oneOf(
   gen.record({ type: gen.constant("text"), text: gen.oneOf(str, gen.constant("")), annotations, _meta: meta }),
   gen.record({ type: gen.constantFrom("image", "audio"), data: blob, mimeType: str, annotations, _meta: meta }),
@@ -230,7 +241,7 @@ const shapes: Record<string, Gen<any>> = {
     name: str, title: opt(str), description: opt(str), inputSchema: gen.constantFrom<any>({ type: "object" }, { type: "object", properties: { a: { type: "string" } } }),
     outputSchema: opt(gen.constant({ type: "object" })),
     annotations: opt(gen.record({ title: opt(str), readOnlyHint: opt(gen.bool()), destructiveHint: opt(gen.bool()), idempotentHint: opt(gen.bool()), openWorldHint: opt(gen.bool()) })),
-    icons, _meta: meta,
+    icons, _meta: withUi(toolUi),
   }),
   resource: gen.record(resource),
   template: gen.record({ uriTemplate: str, name: str, title: opt(str), description: opt(str), mimeType: opt(str), annotations, icons, _meta: meta }),

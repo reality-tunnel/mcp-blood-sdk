@@ -6,10 +6,10 @@ events_commit := "1279d831cf49abb3cf25ab68ae0591aa94dd7e29"
 test: build suites
 
 [parallel]
-suites: lint security stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-client-streams e2e-client-auth tear-server tear-tasks tear-webhooks tear-client hostile properties conformance conformance-client events
+suites: lint security stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-client-streams e2e-client-auth apps tear-server tear-tasks tear-webhooks tear-client hostile properties conformance conformance-client events
 
 # The same in two halves for small machines. What measures time runs alone
-ci-scripts: build steady hostile stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-client-streams
+ci-scripts: build steady hostile stalled e2e-http e2e-stdio e2e-client e2e-client-stdio e2e-client-streams apps
 
 ci-models: build tear-server tear-tasks tear-webhooks tear-client
 
@@ -36,6 +36,7 @@ build: packages
     blood build hello.main -o build/hello
     blood build notes.main -o build/notes
     blood build tools.main -o build/tools
+    blood build dice.main -o build/dice
     blood build gate.main -o build/gate
     scripts/probe.sh build/probe
 
@@ -68,6 +69,10 @@ e2e-client-streams: build
 
 e2e-client-auth: build
     python3 scripts/client_extauth.py {{client}}
+
+# Tools with pages
+apps: build
+    python3 scripts/apps.py build/dice {{client}}
 
 tear-packages:
     cd tests/tear && npm ci --ignore-scripts --no-audit --no-fund --silent

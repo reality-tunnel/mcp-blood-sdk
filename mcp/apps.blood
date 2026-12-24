@@ -1,0 +1,180 @@
+/// MCP Apps: tools that come with a page to show their results on.
+///
+/// The page is a resource whose URI starts with `ui://`, and `Tool.ui` names it. The client, called a
+/// host here, shows it in a sandbox. What the page and the host say to each other never reaches the
+/// server, which only sees ordinary requests.
+namespace mcp
+
+pub const APPS_EXTENSION: str = "io.modelcontextprotocol/ui"
+
+/// The media type of a page.
+pub const PAGE_TYPE: str = "text/html;profile=mcp-app"
+
+/// The page of a tool, and who should call the tool. Hosts keep to that, but the server cannot tell who
+/// is behind a call: it is no protection.
+pub struct ToolUi {
+    /// The page's URI, such as `ui://weather/dashboard`. Empty for a tool that only pages use.
+    pub page: str = "",
+    /// Whether the model sees the tool.
+    pub for_model: bool = true,
+    /// Whether pages from this server may call it.
+    pub for_page: bool = true,
+}
+
+/// What a page needs from its host. Everything is off until it is asked for, and hosts may refuse.
+///
+/// Origins look like `https://api.example.com`, `https://*.example.com` or `wss://example.com:8443`.
+pub struct PageUi {
+    /// Origins the page may send requests to.
+    pub connect_domains: Vec<str> = [],
+    /// Origins of its scripts, styles, images, fonts, sound and video.
+    pub resource_domains: Vec<str> = [],
+    /// Origins of pages inside the page.
+    pub frame_domains: Vec<str> = [],
+    /// Origins that `<base>` may name.
+    pub base_uri_domains: Vec<str> = [],
+    pub camera: bool = false,
+    pub microphone: bool = false,
+    pub geolocation: bool = false,
+    pub clipboard_write: bool = false,
+    /// An origin of its own, for a page that other services must recognize. Each host has its own format.
+    pub domain: str = "",
+    /// Whether the host should draw a border and a background. Hosts differ if this is not set.
+    pub prefers_border: Option<bool> = .None,
+}
+
+/// The answer to reading a page: `html` is a complete HTML5 document.
+pub fn ReadResult.page(uri: str, html: str, move ui: PageUi) -> ReadResult {
+    ReadResult { contents: [ResourceContents { uri: uri.clone(), mime_type: PAGE_TYPE.clone(), body: .Text(html.clone()), ui: .Some(move ui) }] }
+}
+
+/// Whether the client said that it shows pages. If not, describe the result in more words, and leave out
+/// tools that are only for pages. Some hosts show pages without saying so.
+pub fn Context.shows_pages(cx: Context) -> bool {
+    let .Some(all) = cx.client_capabilities.get_view("extensions") else { return false }
+    let .Some(settings) = all.get_view(APPS_EXTENSION) else { return false }
+    texts_in(settings, "mimeTypes").contains(PAGE_TYPE)
+}
+
+/// Whether a host may offer the tool to its model.
+pub fn Tool.is_for_model(t: Tool) -> bool { if t.ui is .Some(u) { u.for_model } else { true } }
+
+/// Whether a host may let a page from the same server call the tool.
+pub fn Tool.is_for_page(t: Tool) -> bool { if t.ui is .Some(u) { u.for_page } else { true } }
+
+pub fn is_page_uri(uri: str) -> bool { uri.starts_with("ui://") && uri.len() > 5 }
+
+/// Hosts ignore a page with any other URI, so the author should hear about it.
+priv fn check_pages(tools: Vec<Tool>) fails { RpcError } {
+    for t in tools {
+        if t.ui is .Some(u) {
+            if !u.page.is_empty() && !is_page_uri(u.page) { fail RpcError.internal("The page of the tool ${t.name} must have a ui:// URI") }
+        }
+    }
+}
+
+priv const TOOL_UI: Vec<str> = ["resourceUri", "visibility"]
+priv const PAGE_UI: Vec<str> = ["csp", "permissions", "domain", "prefersBorder"]
+
+/// Writes the members of `from` that are not in `known`.
+priv fn put_others(mut o: std.json.Writer, from: std.json.Value, known: Vec<str>) fails { std.json.Bad } {
+    if from is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !known.contains(keys[i]) { o.field_raw(keys[i], values[i].encode())? }
+        }
+    }
+}
+
+/// Writes `_meta`: the raw `meta`, with `ui` added to its `ui` member. That keeps what the author set there
+/// and this SDK does not know.
+priv fn put_meta_with_ui(mut o: std.json.Writer, meta: str, ui: str, known: Vec<str>) fails { std.json.Bad } {
+    let own = std.json.Value.parse(if meta.is_empty() { "{}" } else { meta })?
+    o.key("_meta")
+    o.begin_object()
+    put_others(mut o, own, ["ui"])?
+    o.key("ui")
+    o.begin_object()
+    put_others(mut o, std.json.Value.parse(ui)?, [])?
+    if own.get_view("ui") is .Some(more) { put_others(mut o, more, known)? }
+    o.end_object()
+    o.end_object()
+}
+
+priv fn put_tool_meta(mut o: std.json.Writer, t: Tool) fails { std.json.Bad } {
+    let .Some(u) = t.ui else { return opt_raw(mut o, "_meta", t.meta)? }
+    let w = std.json.Writer.new()
+    w.object { mut z =>
+        opt_str(mut z, "resourceUri", u.page)
+        if !u.for_model || !u.for_page {
+            z.field_array("visibility") { mut a =>
+                if u.for_model { a.str("model") }
+                if u.for_page { a.str("app") }
+            }
+        }
+    }
+    put_meta_with_ui(mut o, t.meta, w.finish(), TOOL_UI)?
+}
+
+priv fn put_page_meta(mut o: std.json.Writer, meta: str, ui: Option<PageUi>) fails { std.json.Bad } {
+    let .Some(u) = ui else { return opt_raw(mut o, "_meta", meta)? }
+    let w = std.json.Writer.new()
+    w.object { mut z =>
+        let any = !(u.connect_domains.is_empty() && u.resource_domains.is_empty() && u.frame_domains.is_empty() && u.base_uri_domains.is_empty())
+        if any {
+            z.field_object("csp") { mut c =>
+                put_texts(mut c, "connectDomains", u.connect_domains)
+                put_texts(mut c, "resourceDomains", u.resource_domains)
+                put_texts(mut c, "frameDomains", u.frame_domains)
+                put_texts(mut c, "baseUriDomains", u.base_uri_domains)
+            }
+        }
+        if u.camera || u.microphone || u.geolocation || u.clipboard_write {
+            z.field_object("permissions") { mut p =>
+                if u.camera { p.field_object("camera") { mut _e => () } }
+                if u.microphone { p.field_object("microphone") { mut _e => () } }
+                if u.geolocation { p.field_object("geolocation") { mut _e => () } }
+                if u.clipboard_write { p.field_object("clipboardWrite") { mut _e => () } }
+            }
+        }
+        opt_str(mut z, "domain", u.domain)
+        opt_bool(mut z, "prefersBorder", u.prefers_border)
+    }
+    put_meta_with_ui(mut o, meta, w.finish(), PAGE_UI)?
+}
+
+priv fn put_texts(mut o: std.json.Writer, name: str, all: Vec<str>) {
+    if !all.is_empty() { o.field_array(name) { mut a => for s in all { a.str(s) } } }
+}
+
+/// The `ui` member of the `_meta` of `v`, if it is an object.
+priv fn ui_of(v: std.json.Value) -> Option<std.json.Value> {
+    let .Some(meta) = v.get_view("_meta") else { return .None }
+    let .Some(ui) = meta.get_view("ui") else { return .None }
+    if ui.is_object() { .Some(ui.to_owned()) } else { .None }
+}
+
+priv fn read_tool_ui(v: std.json.Value) -> Option<ToolUi> {
+    let .Some(ui) = ui_of(v) else { return .None }
+    // Once a server limits who may call the tool, nobody may whom it does not name.
+    let open = ui.get_view("visibility") is .None
+    let named = texts_in(ui, "visibility")
+    .Some(ToolUi { page: text_or(ui, "resourceUri"), for_model: open || named.contains("model"), for_page: open || named.contains("app") })
+}
+
+priv fn read_page_ui(v: std.json.Value) -> Option<PageUi> {
+    let .Some(ui) = ui_of(v) else { return .None }
+    let out = PageUi { domain: text_or(ui, "domain"), prefers_border: bool_in(ui, "prefersBorder") }
+    if ui.get_view("csp") is .Some(c) {
+        out.connect_domains = texts_in(c, "connectDomains")
+        out.resource_domains = texts_in(c, "resourceDomains")
+        out.frame_domains = texts_in(c, "frameDomains")
+        out.base_uri_domains = texts_in(c, "baseUriDomains")
+    }
+    if ui.get_view("permissions") is .Some(p) {
+        out.camera = p.get_view("camera") is .Some(_)
+        out.microphone = p.get_view("microphone") is .Some(_)
+        out.geolocation = p.get_view("geolocation") is .Some(_)
+        out.clipboard_write = p.get_view("clipboardWrite") is .Some(_)
+    }
+    .Some(out)
+}

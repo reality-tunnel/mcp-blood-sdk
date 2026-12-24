@@ -33,6 +33,23 @@ fn tour(c: mcp.client.Client)
     say("missing ${if missing is .Err(.Rpc(e)) { e.code } else { 0 }}")
 }
 
+/// Fetches the page of the first tool that has one, as a host would.
+fn show_page(c: mcp.client.Client)
+    needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { mcp.client.Failure }
+{
+    for t in c.list_tools()? {
+        say("tool ${t.name} model ${t.is_for_model()} page ${t.is_for_page()}")
+        if t.ui is .Some(ui) {
+            if !ui.page.is_empty() {
+                let page = c.page(ui.page)?
+                say("page ${page.html.len()} border ${page.ui.prefers_border ?? false}")
+                say("policy ${mcp.client.page_policy(page.ui)}")
+            }
+        }
+    }
+}
+
 /// Eight threads that call through tokens running out.
 fn crowd(c: mcp.client.Client)
     needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }

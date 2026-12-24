@@ -1,0 +1,91 @@
+/// Dice with a page to roll them on, over Streamable HTTP. Shows MCP Apps: a tool with a page, a tool that
+/// only the page uses, and an answer for clients that show no pages.
+///
+///   PORT=3001 blood run dice.main
+namespace dice
+
+const PAGE_URI: str = "ui://dice/table"
+
+const COUNT: str = r#"{
+  "type": "object",
+  "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 6, "description": "How many dice. 2 if left out"}},
+  "additionalProperties": false
+}"#
+const REROLL: str = r#"{
+  "type": "object",
+  "properties": {"dice": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "integer", "minimum": 0, "maximum": 6}}},
+  "required": ["dice"]
+}"#
+const DICE: str = r#"{
+  "type": "object",
+  "properties": {"dice": {"type": "array", "items": {"type": "integer"}}},
+  "required": ["dice"]
+}"#
+
+layer Dice: mcp.Handler needs { std.sys.Random } {
+    fn info() -> mcp.Implementation { mcp.Implementation { name: "dice", version: "1.0.0", title: "Dice" } }
+
+    fn capabilities() -> mcp.Capabilities { mcp.Capabilities { tools: true, apps: true } }
+
+    fn tools(_cx: mcp.Context) -> Vec<mcp.Tool> {
+        [
+            mcp.Tool {
+                name: "roll", description: "Rolls dice", input_schema: COUNT, output_schema: DICE,
+                ui: .Some(mcp.ToolUi { page: PAGE_URI }),
+            },
+            mcp.Tool {
+                name: "reroll", description: "Rolls the dice that are 0, and keeps the others", input_schema: REROLL, output_schema: DICE,
+                ui: .Some(mcp.ToolUi { for_model: false }),
+            },
+        ]
+    }
+
+    fn call_tool(_cx: mcp.Context, name: str, args: std.json.Value) -> mcp.ToolReply fails { mcp.RpcError } {
+        let dice: Vec<i64> = []
+        match name {
+            "roll" => {
+                let count = if args.get_view("count") is .Some(n) { n.as_i64() ?? 2 } else { 2 }
+                for _i in 0..count { dice.push(roll()?) }
+            }
+            "reroll" => if args.get_view("dice") is .Some(all) {
+                for i in 0..all.len() {
+                    let n = if all.at_view(i) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+                    dice.push(if n == 0 { roll()? } else { n })
+                }
+            },
+            _ => fail mcp.RpcError.invalid_params("Unknown tool: $name"),
+        }
+        // The text is for the model, and for clients that show no pages.
+        let shown: Vec<str> = []
+        for n in dice { shown.push("$n") }
+        let list = std.text.join(shown, ", ")
+        .Done(mcp.ToolResult { content: [mcp.Content.text("Rolled $list")], structured: "{\"dice\":[$list]}" })
+    }
+
+    fn read_resource(_cx: mcp.Context, uri: str) -> mcp.ReadReply fails { mcp.RpcError } {
+        if uri != PAGE_URI { fail mcp.RpcError.resource_not_found(uri) }
+        .Done(mcp.ReadResult.page(uri, PAGE, mcp.PageUi { prefers_border: .Some(true) }))
+    }
+}
+
+fn roll() -> i64 needs { std.sys.Random } fails { mcp.RpcError } {
+    loop {
+        let bytes = std.sys.Random.bytes(1) catch { std.os.Errno { .. } => fail mcp.RpcError.internal("No randomness") }
+        // 252 is the largest multiple of 6 in a byte. Without this, low numbers would come up more often.
+        if bytes[0] < 252 { return (bytes[0] % 6).to_i64() + 1 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, mcp.Local, mcp.http.Auth.Open, Dice } {
+        let port = (std.num.parse_u64(std.sys.Env.var("PORT") ?? "3000") ?? 3000).to_u16()
+        std.sys.Stdio.eprintln("Serving dice at http://127.0.0.1:$port/mcp")
+        mcp.http.serve(mcp.http.Config { port }) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("dice: ${kind.message()}")
+                return 1
+            }
+        }
+        0
+    }
+}

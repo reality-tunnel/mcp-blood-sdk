@@ -21,6 +21,9 @@ pub struct Config {
     /// Lets tools answer with a task, for work that outlives a request. `call_tool` then waits for the
     /// task's end, however long that takes, and `start_tool` hands the task to you.
     pub tasks: bool = false,
+    /// Says that you show the pages of tools. Do so with `Client.page`, offer your model only the tools that
+    /// `is_for_model`, and let pages call only those of the same server that `is_for_page`.
+    pub apps: bool = false,
     /// How long the server may stay silent before a request fails.
     pub quiet: std.time.Duration = std.time.seconds(60),
     /// The longest a request may take in all, if there is a limit.

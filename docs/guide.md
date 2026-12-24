@@ -204,6 +204,25 @@ An endpoint accepts a delivery with any 2xx status. If it answers `204`, it must
 
 Not implemented, and optional in the extension: subscriptions that never expire, `v1a` signatures, and the well-known receiver document.
 
+## Pages
+
+With [MCP Apps](https://github.com/modelcontextprotocol/ext-apps), a tool can bring a page that shows its results. [`examples/dice`](../examples/dice/main.blood) is a whole server with one. Turn on `apps`, name the page, and serve it:
+
+```blood
+mcp.Tool { name: "roll", description: "Rolls dice", ui: .Some(mcp.ToolUi { page: "ui://dice/table" }) }
+
+fn read_resource(_cx: mcp.Context, uri: str) -> mcp.ReadReply fails { mcp.RpcError } {
+    if uri != "ui://dice/table" { fail mcp.RpcError.resource_not_found(uri) }
+    .Done(mcp.ReadResult.page(uri, PAGE, mcp.PageUi { connect_domains: ["https://api.example.com"] }))
+}
+```
+
+- **The page** is one HTML document. The host shows it in a sandbox and hands it the tool's result. The two talk in JSON-RPC, which the page has to do itself: by hand as in the example, or with `@modelcontextprotocol/ext-apps`, bundled into the document.
+- **What it may reach.** Nothing on the network, unless `PageUi` names the origin. The same goes for the camera, the microphone, the location and the clipboard, and the host may still refuse.
+- **Always return `content` too.** The model reads it, and so do clients that show no pages. `cx.shows_pages()` tells you who said that they do.
+- **Tools for the page only.** With `mcp.ToolUi { for_model: false }`, hosts keep a tool from the model, and the page can still call it. This is a request to the host and not a lock: check such calls like any other.
+- **Members of `_meta.ui` that this SDK does not know**, such as those of the draft specification, can be set in `meta`.
+
 ## Telling clients about changes
 
 Clients can listen for changes. Turn on `tools_changed`, `prompts_changed`, `resources_changed`, `events_changed` or `resources_subscribe`, add `mcp.Hub` to the layer's `needs`, and publish:
@@ -413,6 +432,21 @@ match r.news {
 ```
 
 It checks the signature in constant time, against every secret you pass, and refuses deliveries that are more than five minutes off. `subscription_of(headers)` tells which secret to look up. For the first challenge the id is still unknown to you, so pass the secrets that have no id yet. Dropping repeats is up to you: `r.message` is the same each time a delivery is sent.
+
+## Pages
+
+To show the [pages](#pages) of tools, set `Config.apps`. Fetch a page with `c.page(uri)`, where `uri` is the tool's `ui.page`:
+
+```blood
+let page = c.page(ui.page)?
+serve(page.html, mcp.client.page_policy(page.ui))   // the Content-Security-Policy header
+```
+
+The SDK does not show it. That takes a browser or a web view, and code there that talks to the page, such as the bridge in `@modelcontextprotocol/ext-apps`. The page is the server's code, so:
+
+- Put it in a sandboxed `<iframe>` on an origin of its own, with the policy above as a header. `page_permissions` gives the frame's `allow` attribute. Ask the user first.
+- Offer your model only tools for which `is_for_model()` is true.
+- When a page calls a tool, call it only on the server that the page came from, and only if `is_for_page()` is true. Ask the user as you would for the model.
 
 ## Signing in
 

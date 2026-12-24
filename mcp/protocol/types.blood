@@ -36,6 +36,8 @@ pub struct Capabilities {
     pub tasks: bool = false,
     pub events: bool = false,
     pub events_changed: bool = false,
+    /// Tools may have pages. See `Tool.ui`. Pages are resources, so this turns on `resources` as well.
+    pub apps: bool = false,
 }
 
 @derive(Copy)
@@ -66,6 +68,8 @@ pub struct Tool {
     pub annotations: Option<ToolAnnotations> = .None,
     /// Whether calls run as tasks. Needs `Capabilities.tasks`.
     pub task: TaskSupport = .Never,
+    /// The page that shows the tool's results. Needs `Capabilities.apps`.
+    pub ui: Option<ToolUi> = .None,
     pub icons: Vec<Icon> = [],
     /// Raw JSON object.
     pub meta: str = "",
@@ -78,6 +82,8 @@ pub struct Resource {
     pub description: str = "",
     pub mime_type: str = "",
     pub size: Option<u64> = .None,
+    /// For a page, what it needs. Pages need not be listed, and what comes with the page itself counts more.
+    pub ui: Option<PageUi> = .None,
     pub annotations: Option<Annotations> = .None,
     pub icons: Vec<Icon> = [],
     pub meta: str = "",
@@ -120,6 +126,8 @@ pub struct ResourceContents {
     pub uri: str,
     pub mime_type: str = "",
     pub body: Body,
+    /// For a page, what it needs. See `ReadResult.page`.
+    pub ui: Option<PageUi> = .None,
     pub meta: str = "",
 }
 

@@ -64,7 +64,7 @@ pub fn put_capabilities(mut o: std.json.Writer, c: Capabilities) {
     if c.prompts {
         o.field_object("prompts") { mut w => if c.prompts_changed { w.field_bool("listChanged", true) } }
     }
-    if c.resources {
+    if c.resources || c.apps {
         o.field_object("resources") { mut w =>
             if c.resources_changed { w.field_bool("listChanged", true) }
             if c.resources_subscribe { w.field_bool("subscribe", true) }
@@ -72,12 +72,13 @@ pub fn put_capabilities(mut o: std.json.Writer, c: Capabilities) {
     }
     if c.completions { o.field_object("completions") { mut _w => () } }
     if c.logging { o.field_object("logging") { mut _w => () } }
-    if c.tasks || c.events {
+    if c.tasks || c.events || c.apps {
         o.field_object("extensions") { mut x =>
             if c.tasks { x.field_object(TASKS_EXTENSION) { mut _w => () } }
             if c.events {
                 x.field_object(EVENTS_EXTENSION) { mut w => if c.events_changed { w.field_bool("listChanged", true) } }
             }
+            if c.apps { x.field_object(APPS_EXTENSION) { mut w => w.field_array("mimeTypes") { mut a => a.str(PAGE_TYPE) } } }
         }
     }
 }
@@ -99,7 +100,7 @@ pub fn put_tool(mut a: std.json.Writer, t: Tool) fails { std.json.Bad } {
             }
         }
         put_icons(mut o, t.icons)
-        opt_raw(mut o, "_meta", t.meta)?
+        put_tool_meta(mut o, t)?
     }
 }
 
@@ -112,7 +113,7 @@ priv fn put_resource_fields(mut o: std.json.Writer, r: Resource) fails { std.jso
     if r.size is .Some(n) { o.field_u64("size", n) }
     put_annotations(mut o, r.annotations)
     put_icons(mut o, r.icons)
-    opt_raw(mut o, "_meta", r.meta)?
+    put_page_meta(mut o, r.meta, r.ui)?
 }
 
 pub fn put_resource(mut a: std.json.Writer, r: Resource) fails { std.json.Bad } {
@@ -164,7 +165,7 @@ pub fn put_contents(mut a: std.json.Writer, c: ResourceContents) fails { std.jso
             .Text(text) => o.field_str("text", text),
             .Blob(data) => o.field_str("blob", base64(data)),
         }
-        opt_raw(mut o, "_meta", c.meta)?
+        put_page_meta(mut o, c.meta, c.ui)?
     }
 }
 
