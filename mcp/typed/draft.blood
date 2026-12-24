@@ -1,0 +1,304 @@
+/// Writes schemas while compiling. What a struct's fields and a tool's parameters have in common is here.
+namespace mcp.typed
+
+priv fn no(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+/// What derived code calls.
+@derive(Copy)
+priv struct Calls {
+    schema: std.meta.Def,
+    join: std.meta.Def,
+    member: std.meta.Def,
+    need: std.meta.Def,
+    may: std.meta.Def,
+    broken: std.meta.Def,
+    has: std.meta.Def,
+}
+
+/// `schema` is the trait `mcp.Schema`, which its own deriver knows as the trait it is for.
+priv fn calls(s: std.meta.Schema, schema: std.meta.Def) -> Calls fails { std.meta.Refused } {
+    Calls {
+        schema,
+        join: std.meta.declared_use(s, "mcp.typed.join")?,
+        member: std.meta.declared_use(s, "mcp.typed.member")?,
+        need: std.meta.declared_use(s, "mcp.typed.need")?,
+        may: std.meta.declared_use(s, "mcp.typed.may")?,
+        broken: std.meta.declared_use(s, "mcp.typed.broken")?,
+        has: std.meta.declared_use(s, "mcp.typed.has")?,
+    }
+}
+
+/// A field or a parameter.
+priv struct Member {
+    /// Its name in Blood, and in JSON.
+    own: str,
+    name: str,
+    ty: std.meta.Ty,
+    refined: Option<std.meta.Refined>,
+    default: std.meta.Default = .Required,
+    doc: str = "",
+    attrs: Vec<std.meta.AttrArg> = [],
+}
+
+/// The rule of a member whose type is a refined one, or an `Option` of one.
+priv fn rule_of(s: std.meta.Schema, m: Member) -> Option<std.meta.Refined> {
+    if m.refined is .Some(r) { return .Some(r.clone()) }
+    let .Some(inner) = std.meta.instance_item(s, m.ty, "std.Option") else { return .None }
+    refined_at(s, inner)
+}
+
+priv fn refined_at(s: std.meta.Schema, ty: std.meta.Ty) -> Option<std.meta.Refined> {
+    let .Named { def, .. } = std.meta.ty_node(s, ty) else { return .None }
+    if std.meta.def_info(s, def).shape is .Refined { refined } { .Some(refined.clone()) } else { .None }
+}
+
+/// Schema text. Pieces known now are joined now, and a type of its own is asked for its schema when the constant is
+/// computed, which is also while compiling.
+priv struct Draft {
+    done: Vec<std.meta.Expr> = [],
+    text: str = "",
+}
+
+priv fn Draft.say(mut d: Draft, text: str) { d.text.push(text) }
+
+priv fn Draft.ask(mut d: Draft, mut b: std.meta.Builder, e: std.meta.Expr) {
+    if !d.text.is_empty() { d.done.push(std.meta.str_lit(mut b, d.text)) }
+    d.text = ""
+    d.done.push(e)
+}
+
+priv fn finish_draft(mut d: Draft, mut b: std.meta.Builder, c: Calls) -> std.meta.Expr {
+    if d.done.is_empty() { return std.meta.str_lit(mut b, d.text) }
+    d.done.push(std.meta.str_lit(mut b, d.text))
+    let parts = d.done.clone()
+    let join = c.join
+    quote { $join([..$parts]) }
+}
+
+priv fn json_str(s: str) -> str { std.json.encode<str>(s) }
+
+/// The schema of an object with these members and no others.
+priv fn draw_object(s: std.meta.Schema, mut b: std.meta.Builder, c: Calls, members: Vec<Member>) -> std.meta.Expr fails { std.meta.Refused } {
+    let d = Draft {}
+    d.say("{\"type\":\"object\",\"properties\":{")
+    let required: Vec<str> = []
+    for i in 0..members.len() {
+        let m = members[i]
+        for j in 0..i { if members[j].name == m.name { fail no(m.own, "two members are called \"${m.name}\" in JSON") } }
+        if i > 0 { d.say(",") }
+        d.say("${json_str(m.name)}:")
+        draw_member(s, mut b, c, m, mut d)?
+        if must_be_there(s, m) { required.push(json_str(m.name)) }
+    }
+    d.say("}")
+    if !required.is_empty() { d.say(",\"required\":[${std.text.join(required, ",")}]") }
+    d.say(",\"additionalProperties\":false}")
+    finish_draft(mut d, mut b, c)
+}
+
+priv fn must_be_there(s: std.meta.Schema, m: Member) -> bool {
+    m.default is .Required && std.meta.instance_item(s, m.ty, "std.Option") is .None
+}
+
+priv fn draw_member(s: std.meta.Schema, mut b: std.meta.Builder, c: Calls, m: Member, mut d: Draft) fails { std.meta.Refused } {
+    let ty = std.meta.instance_item(s, m.ty, "std.Option") ?? m.ty
+    if std.meta.instance_item(s, ty, "std.Option") is .Some(_) { fail no(m.own, "an Option in an Option cannot be told apart in JSON") }
+    let kind = kind_of(s, m.own, ty, rule_of(s, m))?
+    let more: str = ""
+    let title = std.meta.attr_str(m.attrs, "title", "")?
+    if !title.is_empty() { more.push(",\"title\":${json_str(title)}") }
+    if !m.doc.is_empty() { more.push(",\"description\":${json_str(m.doc)}") }
+    more.push(limits(m, kind, rule_of(s, m))?)
+    if m.default is .Literal { value } { more.push(",\"default\":${literal(m.own, value)?}") }
+    match kind {
+        .Text => d.say("{\"type\":\"string\"$more}"),
+        .Truth => d.say("{\"type\":\"boolean\"$more}"),
+        .Float => d.say("{\"type\":\"number\"$more}"),
+        .Whole { .. } => d.say("{\"type\":\"integer\"$more}"),
+        .List | .Own => {
+            let trait_def = c.schema
+            let schema = std.meta.trait_call_typed(mut b, trait_def, "schema", [ty], [])
+            let about = std.meta.trait_call_typed(mut b, trait_def, "about", [ty], [])
+            let extra = std.meta.str_lit(mut b, more)
+            let described = std.meta.bool_lit(mut b, !m.doc.is_empty())
+            let member = c.member
+            let whole = quote { $member($schema, $about, $extra, $described) }
+            d.ask(mut b, whole)
+        }
+    }
+}
+
+/// Whether a value of type `ty` can hold a `target`. Its schema would then never end.
+priv fn reaches(s: std.meta.Schema, ty: std.meta.Ty, target: std.meta.Def, depth: u64) -> bool {
+    if depth > 16 { return true }
+    match std.meta.ty_node(s, ty) {
+        .SelfType => true,
+        .Named { def, args } => {
+            if def.id == target.id { return true }
+            for a in args { if reaches(s, a, target, depth + 1) { return true } }
+            let info = std.meta.def_info(s, def)
+            // The inside of a `Vec` or a `Value` is not what is sent.
+            if info.path.starts_with("std.") || info.generic_path.starts_with("std.") {
+                for a in info.type_args { if reaches(s, a, target, depth + 1) { return true } }
+                return false
+            }
+            let .Struct { fields, .. } = info.shape else { return false }
+            for f in fields { if reaches(s, f.ty, target, depth + 1) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// What limits and attributes a type may have. `Own` has a schema of its own, which says the rest.
+priv enum Kind { Text, Truth, Float, Whole { least: str, most: str }, List, Own }
+
+priv fn kind_of(s: std.meta.Schema, field: str, ty: std.meta.Ty, refined: Option<std.meta.Refined>) -> Kind fails { std.meta.Refused } {
+    if reaches(s, ty, s.target, 0) { fail no(field, "a type that contains itself has no finite schema here. Take a std.json.Value") }
+    let base = if refined is .Some(r) { r.base } else { ty }
+    match std.meta.ty_node(s, base) {
+        .Str => .Text,
+        .Bool => .Truth,
+        .Scalar { kind } => match kind {
+            .F64 => .Float,
+            .I64 => .Whole { least: "", most: "" },
+            .I32 => .Whole { least: "-2147483648", most: "2147483647" },
+            .U64 => .Whole { least: "0", most: "" },
+            .U32 => .Whole { least: "0", most: "4294967295" },
+            .U16 => .Whole { least: "0", most: "65535" },
+            .U8 => .Whole { least: "0", most: "255" },
+            _ => fail no(field, "mcp.Schema knows i32, i64, u8 to u64 and f64, but not this number"),
+        },
+        .Named { def, .. } => {
+            let info = std.meta.def_info(s, def)
+            let path: str = if info.generic_path.is_empty() { info.path } else { info.generic_path }
+            match path {
+                "std.Vec" => {
+                    if std.meta.instance_item(s, ty, "std.Vec") is .Some(item) {
+                        // Blood derives nothing for a refined type, so there is no `mcp.Schema` to ask.
+                        if refined_at(s, item) is .Some(r) { fail no(field, "a list of ${r.name} needs an `impl mcp.Schema` for it. Take a list of plain numbers") }
+                        let _ = kind_of(s, field, item, .None)?
+                    }
+                    .List
+                }
+                "std.Map" | "std.OrderedMap" | "std.SecureMap" =>
+                    fail no(field, "maps are not supported, because whoever sends one picks its keys. Take a std.json.Value or a list"),
+                "std.Option" => fail no(field, "a list cannot have gaps. Take a list without Option"),
+                _ => .Own,
+            }
+        }
+        _ => fail no(field, "mcp.Schema does not know this type. Use text, numbers, bool, Vec, Option, or a type that derives mcp.Schema"),
+    }
+}
+
+/// The keywords for the limits of `m`, from its type, its rule and its attributes. The narrowest wins.
+priv fn limits(m: Member, kind: Kind, rule: Option<std.meta.Refined>) -> str fails { std.meta.Refused } {
+    let out: str = ""
+    let known: Vec<str> = match kind {
+        .Text => ["min_len", "max_len", "pattern", "format", "header"],
+        .Truth => ["header"],
+        .Whole { .. } => ["min", "max", "header"],
+        .Float => ["min", "max"],
+        .List => ["min_len", "max_len", "unique"],
+        .Own => [],
+    }
+    for a in m.attrs {
+        if a.key != "name" && a.key != "title" && !known.contains(a.key) { fail no(m.own, "`${a.key}` means nothing for this type") }
+    }
+    if rule is .Some(r) { out.push(rule_keywords(m.own, r)?) }
+    let (low, high) = match kind { .Whole { least, most } => (least.clone(), most.clone()), _ => ("", "") }
+    if std.meta.has_attr(m.attrs, "min")? { low = "${std.meta.attr_int(m.attrs, "min", 0)?}" }
+    if std.meta.has_attr(m.attrs, "max")? { high = "${std.meta.attr_int(m.attrs, "max", 0)?}" }
+    // The rule of a refined type is narrower than its base, so what it says is not said again.
+    if !low.is_empty() && !out.contains("inimum\"") { out.push(",\"minimum\":$low") }
+    if !high.is_empty() && !out.contains("aximum\"") { out.push(",\"maximum\":$high") }
+    let (few, many): (str, str) = if kind is .List { ("minItems", "maxItems") } else { ("minLength", "maxLength") }
+    for (key, word) in [("min_len", few), ("max_len", many)] {
+        if !std.meta.has_attr(m.attrs, key)? { continue }
+        let n = std.meta.attr_int(m.attrs, key, 0)?
+        if n < 0 { fail no(m.own, "`$key` cannot be negative") }
+        out.push(",\"$word\":$n")
+    }
+    for (key, word) in [("pattern", "pattern"), ("format", "format"), ("header", "x-mcp-header")] {
+        let text = std.meta.attr_str(m.attrs, key, "")?
+        if !text.is_empty() { out.push(",\"$word\":${json_str(text)}") }
+    }
+    if std.meta.attr_bool(m.attrs, "unique")? { out.push(",\"uniqueItems\":true") }
+    out
+}
+
+/// A refined type's rule as keywords. Only comparisons with a number can be said in both languages. Any other rule is
+/// refused, because the model would break it without having been told.
+priv fn rule_keywords(field: str, r: std.meta.Refined) -> str fails { std.meta.Refused } {
+    let out: str = ""
+    for part in r.rule.split("&&") {
+        let words = [w.clone() for w in part.trim().split(" ") if !w.is_empty()]
+        let word: str = ""
+        let n: str = ""
+        if words.len() == 3 {
+            if words[0] == "self" {
+                n = words[2].clone()
+                word = match words[1] { ">=" => "minimum", ">" => "exclusiveMinimum", "<=" => "maximum", "<" => "exclusiveMaximum", _ => "" }
+            } else if words[2] == "self" {
+                n = words[0].clone()
+                word = match words[1] { "<=" => "minimum", "<" => "exclusiveMinimum", ">=" => "maximum", ">" => "exclusiveMaximum", _ => "" }
+            }
+        }
+        n = n.replace("_", "")
+        if word.is_empty() || (try std.num.parse_f64(n)).is_err() {
+            fail no(field, "the rule of ${r.name} cannot be said in JSON Schema. Compare `self` with numbers, or use @mcp.Schema(..) on a plain type")
+        }
+        out.push(",\"$word\":$n")
+    }
+    out
+}
+
+priv fn literal(field: str, l: std.meta.Literal) -> str fails { std.meta.Refused } {
+    match l {
+        .Bool { value } => "$value",
+        .Str { value } => json_str(value),
+        .Int { high, low } => if high < 0 { "${low.to_i64()}" } else { "$low" },
+        .U8 { value } => "$value",
+        .U16 { value } => "$value",
+        .U32 { value } => "$value",
+        .U64 { value } => "$value",
+        .I32 { value } => "$value",
+        .I64 { value } => "$value",
+        .F64 { bits } => std.json.encode<f64>(std.f64.from_bits(bits)),
+        .Float { bits } => std.json.encode<f64>(std.f64.from_bits(bits)),
+        _ => fail no(field, "this default cannot be said in JSON"),
+    }
+}
+
+/// Reads the member from the object `from`, and checks it against the rule if the type is refined.
+priv fn read_member(s: std.meta.Schema, mut b: std.meta.Builder, c: Calls, m: Member, from: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let name = std.meta.str_lit(mut b, m.name)
+    let need = c.need
+    let inner = std.meta.instance_item(s, m.ty, "std.Option")
+    let .Some(r) = rule_of(s, m) else {
+        if inner is .Some(ty) {
+            let may = c.may
+            return quote { $may::<$(ty)>($from, $name)? }
+        }
+        return quote { $need::<$(m.ty)>($from, $name)? }
+    }
+    let base = r.base
+    let read = quote { $need::<$(base)>($from, $name)? }
+    let kept = keep_rule(s, mut b, c, m.name, inner ?? m.ty, r, read)?
+    if inner is .None { return kept }
+    let has = c.has
+    quote { if $has($from, $name) { std.Option.Some { value: $kept } } else { std.Option.None } }
+}
+
+/// `read` as a value of the refined type `ty`, or a `Mismatch` at `name`.
+priv fn keep_rule(s: std.meta.Schema, mut b: std.meta.Builder, c: Calls, name: str, ty: std.meta.Ty, r: std.meta.Refined, read: std.meta.Expr) -> std.meta.Expr
+    fails { std.meta.Refused }
+{
+    let .Named { def, .. } = std.meta.ty_node(s, ty) else { fail no(name, "a refined type without a name") }
+    let broken = c.broken
+    let at = std.meta.str_lit(mut b, name)
+    let what = std.meta.str_lit(mut b, std.meta.refined_what(r))
+    let error = quote { $broken($at, $what) }
+    let stop = std.meta.push_expr(mut b, std.meta.ExprNode.Fail { value: error })
+    std.meta.refine_guard(mut b, "kept_raw", def, r, read, stop)
+}

@@ -46,14 +46,11 @@ layer Dice: mcp.Handler needs { std.sys.Random } {
         let dice: Vec<i64> = []
         match name {
             "roll" => {
-                let count = if args.get_view("count") is .Some(n) { n.as_i64() ?? 2 } else { 2 }
+                let count = if args.get_view("count") is .Some(n) { mcp.read<i64>(n) ?? 2 } else { 2 }
                 for _i in 0..count { dice.push(roll()?) }
             }
             "reroll" => if args.get_view("dice") is .Some(all) {
-                for i in 0..all.len() {
-                    let n = if all.at_view(i) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
-                    dice.push(if n == 0 { roll()? } else { n })
-                }
+                for n in mcp.read<Vec<i64>>(all) ?? [] { dice.push(if n == 0 { roll()? } else { n }) }
             },
             _ => fail mcp.RpcError.invalid_params("Unknown tool: $name"),
         }

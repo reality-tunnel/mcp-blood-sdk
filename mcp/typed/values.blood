@@ -1,0 +1,213 @@
+/// What derived code calls, and the types that JSON has itself.
+namespace mcp.typed
+
+pub fn join(parts: Vec<str>) -> str {
+    let out: str = ""
+    for p in parts { out.push(p) }
+    out
+}
+
+/// A schema with more keywords: `more` starts with a comma, unless it is empty. `about` is what the type says of
+/// itself, for a member that says nothing.
+pub fn member(schema: str, about: str, more: str, described: bool) -> str {
+    let out: str = schema[0..schema.len() - 1].clone()
+    let all: str = more.clone()
+    if !described && !about.is_empty() { all.push(",\"description\":${std.json.encode<str>(about)}") }
+    // `{}` allows anything, and has nothing that a comma could follow.
+    if out == "{" && !all.is_empty() { out.push(all[1..]) } else { out.push(all) }
+    out.push("}")
+    out
+}
+
+pub fn has(v: std.json.Value, name: str) -> bool { v.get_view(name) is .Some(_) }
+
+/// A member that has to be there.
+pub fn need<T: mcp.Schema>(v: std.json.Value, name: str) -> T fails { mcp.Mismatch } {
+    let .Some(m) = v.get_view(name) else { fail mcp.Mismatch { at: "", reason: "missing required property \"$name\"" } }
+    T.read(m) catch { mcp.Mismatch { at, reason } => fail mcp.Mismatch { at: "/$name$at", reason } }
+}
+
+pub fn may<T: mcp.Schema>(v: std.json.Value, name: str) -> Option<T> fails { mcp.Mismatch } {
+    if has(v, name) { .Some(need<T>(v, name)?) } else { .None }
+}
+
+/// Replaces a default if the member is there.
+pub fn set<T: mcp.Schema>(mut into: T, v: std.json.Value, name: str) fails { mcp.Mismatch } {
+    if has(v, name) { into = need<T>(v, name)? }
+}
+
+pub fn set_may<T: mcp.Schema>(mut into: Option<T>, v: std.json.Value, name: str) fails { mcp.Mismatch } {
+    if has(v, name) { into = .Some(need<T>(v, name)?) }
+}
+
+pub fn put<T: mcp.Schema>(mut w: std.json.Writer, name: str, x: T) {
+    w.key(name)
+    mcp.Schema.write(x, mut w)
+}
+
+pub fn put_some<T: mcp.Schema>(mut w: std.json.Writer, name: str, x: Option<T>) {
+    if x is .Some(v) { put<T>(mut w, name, v) }
+}
+
+pub fn text_of(v: std.json.Value) -> str fails { mcp.Mismatch } {
+    v.as_str() ?? fail mcp.Mismatch { at: "", reason: "expected string" }
+}
+
+/// For a value that breaks the rule of a refined type. An empty `name` means the value itself.
+pub fn broken(name: str, what: str) -> mcp.Mismatch {
+    mcp.Mismatch { at: if name.is_empty() { "" } else { "/$name" }, reason: "expected $what" }
+}
+
+/// `names` is a JSON list, as in the validator's message.
+pub fn not_one_of(names: str) -> mcp.Mismatch { mcp.Mismatch { at: "", reason: "expected one of $names" } }
+
+pub fn said<T: std.Show>(x: T) -> mcp.ToolReply { .Done(mcp.ToolResult.text("$x")) }
+
+pub fn gave<T: mcp.Schema>(x: T) -> mcp.ToolReply { .Done(mcp.ToolResult.json(mcp.json_of<T>(x))) }
+
+pub fn answered<T: mcp.Schema>(x: mcp.Said<T>) -> mcp.ToolReply {
+    .Done(mcp.ToolResult { content: [mcp.Content.text(x.text)], structured: mcp.json_of<T>(x.data) })
+}
+
+pub fn done(r: mcp.ToolResult) -> mcp.ToolReply { .Done(r.clone()) }
+
+/// In the words of the validator, which has let the arguments through.
+pub fn refused(tool: str, at: str, reason: str) -> mcp.ToolReply {
+    let why = mcp.Mismatch { at: at.clone(), reason: reason.clone() }.text()
+    .Done(mcp.ToolResult.error("Invalid arguments for $tool: $why"))
+}
+
+pub fn failed(text: str) -> mcp.ToolReply { .Done(mcp.ToolResult.error(text)) }
+
+/// The tools of a handler, and those added to it.
+pub fn both(own: Vec<mcp.Tool>, more: Vec<mcp.Tool>) -> Vec<mcp.Tool> {
+    let all = own.clone()
+    for t in more { all.push(t.clone()) }
+    all
+}
+
+/// These turn on what the tools need, so that a tool cannot be a task or have a page in vain.
+pub fn with_tools(c: mcp.Capabilities) -> mcp.Capabilities { mcp.Capabilities { tools: true, ..c } }
+
+pub fn with_tasks(c: mcp.Capabilities) -> mcp.Capabilities { mcp.Capabilities { tasks: true, ..c } }
+
+pub fn with_pages(c: mcp.Capabilities) -> mcp.Capabilities { mcp.Capabilities { apps: true, ..c } }
+
+pub fn unknown(name: str) -> mcp.RpcError { mcp.RpcError.invalid_params("Unknown tool: $name") }
+
+/// The largest number up to which an `f64` holds every integer.
+priv const EXACT: f64 = 9007199254740992.0
+
+/// JSON does not tell 1 from 1.0, and neither does JSON Schema.
+priv fn whole(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    let .Some(f) = v.as_f64() else { return .None }
+    if f.floor() == f && f.abs() <= EXACT { .Some(f.to_i64()) } else { .None }
+}
+
+priv fn signed(v: std.json.Value, least: i64, most: i64) -> i64 fails { mcp.Mismatch } {
+    let .Some(n) = whole(v) else { fail not_whole(v, "$least", "$most") }
+    if n < least || n > most { fail not_whole(v, "$least", "$most") }
+    n
+}
+
+priv fn unsigned(v: std.json.Value, most: u64) -> u64 fails { mcp.Mismatch } {
+    if v.as_u64() is .Some(n) { if n <= most { return n } }
+    let n = whole(v) ?? -1
+    if n < 0 || n.to_u64() > most { fail not_whole(v, "0", "$most") }
+    n.to_u64()
+}
+
+priv fn not_whole(v: std.json.Value, least: str, most: str) -> mcp.Mismatch {
+    let .Some(f) = v.as_f64() else { return mcp.Mismatch { at: "", reason: "expected integer" } }
+    mcp.Mismatch { at: "", reason: if f.floor() == f { "must be from $least to $most" } else { "expected integer" } }
+}
+
+impl mcp.Schema for i64 {
+    fn schema() -> str { "{\"type\":\"integer\"}" }
+    fn about() -> str { "" }
+    fn read(v: std.json.Value) -> i64 fails { mcp.Mismatch } { signed(v, std.i64.MIN, std.i64.MAX)? }
+    fn write(x: Self, mut w: std.json.Writer) { w.i64(x) }
+}
+
+impl mcp.Schema for i32 {
+    fn schema() -> str { "{\"type\":\"integer\",\"minimum\":-2147483648,\"maximum\":2147483647}" }
+    fn about() -> str { "" }
+    fn read(v: std.json.Value) -> i32 fails { mcp.Mismatch } { signed(v, -2147483648, 2147483647)?.to_i32() }
+    fn write(x: Self, mut w: std.json.Writer) { w.i64(x.to_i64()) }
+}
+
+impl mcp.Schema for u64 {
+    fn schema() -> str { "{\"type\":\"integer\",\"minimum\":0}" }
+    fn about() -> str { "" }
+    fn read(v: std.json.Value) -> u64 fails { mcp.Mismatch } { unsigned(v, std.u64.MAX)? }
+    fn write(x: Self, mut w: std.json.Writer) { w.u64(x) }
+}
+
+impl mcp.Schema for u32 {
+    fn schema() -> str { "{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295}" }
+    fn about() -> str { "" }
+    fn read(v: std.json.Value) -> u32 fails { mcp.Mismatch } { unsigned(v, 4294967295)?.to_u32() }
+    fn write(x: Self, mut w: std.json.Writer) { w.u64(x.to_u64()) }
+}
+
+impl mcp.Schema for u16 {
+    fn schema() -> str { "{\"type\":\"integer\",\"minimum\":0,\"maximum\":65535}" }
+    fn about() -> str { "" }
+    fn read(v: std.json.Value) -> u16 fails { mcp.Mismatch } { unsigned(v, 65535)?.to_u16() }
+    fn write(x: Self, mut w: std.json.Writer) { w.u64(x.to_u64()) }
+}
+
+impl mcp.Schema for u8 {
+    fn schema() -> str { "{\"type\":\"integer\",\"minimum\":0,\"maximum\":255}" }
+    fn about() -> str { "" }
+    fn read(v: std.json.Value) -> u8 fails { mcp.Mismatch } { unsigned(v, 255)?.to_u8() }
+    fn write(x: Self, mut w: std.json.Writer) { w.u64(x.to_u64()) }
+}
+
+impl mcp.Schema for f64 {
+    fn schema() -> str { "{\"type\":\"number\"}" }
+    fn about() -> str { "" }
+    fn read(v: std.json.Value) -> f64 fails { mcp.Mismatch } { v.as_f64() ?? fail mcp.Mismatch { at: "", reason: "expected number" } }
+    fn write(x: Self, mut w: std.json.Writer) { w.f64(x) }
+}
+
+impl mcp.Schema for bool {
+    fn schema() -> str { "{\"type\":\"boolean\"}" }
+    fn about() -> str { "" }
+    fn read(v: std.json.Value) -> bool fails { mcp.Mismatch } { v.as_bool() ?? fail mcp.Mismatch { at: "", reason: "expected boolean" } }
+    fn write(x: Self, mut w: std.json.Writer) { w.bool(x) }
+}
+
+impl mcp.Schema for str {
+    fn schema() -> str { "{\"type\":\"string\"}" }
+    fn about() -> str { "" }
+    fn read(v: std.json.Value) -> str fails { mcp.Mismatch } { text_of(v)? }
+    fn write(x: Self, mut w: std.json.Writer) { w.str(x) }
+}
+
+/// Any JSON.
+impl mcp.Schema for std.json.Value {
+    fn schema() -> str { "{}" }
+    fn about() -> str { "" }
+    fn read(v: std.json.Value) -> std.json.Value fails { mcp.Mismatch } { v.clone() }
+    fn write(x: Self, mut w: std.json.Writer) { w.value<std.json.Value>(x) }
+}
+
+impl<T: mcp.Schema> mcp.Schema for Vec<T> {
+    fn schema() -> str { "{\"type\":\"array\",\"items\":${member(T.schema(), T.about(), "", false)}}" }
+    fn about() -> str { "" }
+    fn read(v: std.json.Value) -> Vec<T> fails { mcp.Mismatch } {
+        let .List { items } = v else { fail mcp.Mismatch { at: "", reason: "expected array" } }
+        let out: Vec<T> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            out.push(T.read(items[i]) catch { mcp.Mismatch { at, reason } => fail mcp.Mismatch { at: "/$i$at", reason } })
+        }
+        out
+    }
+    fn write(x: Self, mut w: std.json.Writer) {
+        w.begin_array()
+        for item in x { mcp.Schema.write(item, mut w) }
+        w.end_array()
+    }
+}

@@ -19,8 +19,7 @@ The goal is to meet the [Tier 1 SDK requirements](https://modelcontextprotocol.i
 
 ## Next
 
-1. A schema derived from a Blood struct, so tools need not write JSON Schema by hand.
-2. Tasks, events and webhooks that survive a restart.
+1. Tasks, events and webhooks that survive a restart.
 
 ## Not planned
 

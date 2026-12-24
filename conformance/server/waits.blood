@@ -55,7 +55,7 @@ fn call_wait_tool(cx: mcp.Context, name: str, args: std.json.Value) -> Option<mc
 
 /// The caller chooses the number, so it may be anything.
 fn span_arg(args: std.json.Value, name: str, usual: i64) -> std.time.Duration {
-    let ms = if args.get_view(name) is .Some(v) { v.as_i64() ?? 0 } else { usual }
+    let ms = if args.get_view(name) is .Some(v) { mcp.read<i64>(v) ?? 0 } else { usual }
     mcp.span_from_ms(std.num.max(ms, 0).to_u64())
 }
 

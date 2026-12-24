@@ -174,7 +174,7 @@ fn event_tools() -> Vec<mcp.Tool> {
 }
 
 fn number(v: std.json.Value, key: str) -> u64 {
-    if v.get_view(key) is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+    if v.get_view(key) is .Some(n) { mcp.read<u64>(n) ?? 0 } else { 0 }
 }
 
 fn event_control(what: str, args: std.json.Value) -> mcp.ToolReply needs { mcp.Hub, mcp.Events, mcp.EventLog, Fixture } {

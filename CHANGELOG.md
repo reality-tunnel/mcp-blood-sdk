@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+New:
+
+- `@derive(mcp.Tools)` makes tools of a service, and `@derive(mcp.Schema)` makes a schema of a struct or an enum. Arguments arrive as the types you wrote. Handlers that write their schemas by hand work as before.
+
+Fixed:
+
+- The hello and dice examples read an integer written as `3.0` as if it were not there. If you copied `int_arg` from them, use `mcp.read<i64>(value)`.
+
 ## 0.3.0 (2026-12-23)
 
 New:

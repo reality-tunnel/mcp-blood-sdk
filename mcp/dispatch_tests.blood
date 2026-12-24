@@ -40,10 +40,16 @@ priv layer Sample: Handler {
     }
 }
 
-/// The frames `method` answers with, one per line, each behind its HTTP status (`-` for a
-/// notification).
 priv fn ask_sample(method: str, params: str, meta: str = "", headers: Option<Headers> = .None, principal: str = "") -> Vec<str>
     needs { Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Random, std.sys.Clock }
+{
+    provide { Sample } { ask_handler(method, params, meta, headers, principal) }
+}
+
+/// The frames `method` answers with, one per line, each behind its HTTP status (`-` for a
+/// notification).
+priv fn ask_handler(method: str, params: str, meta: str = "", headers: Option<Headers> = .None, principal: str = "") -> Vec<str>
+    needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Random, std.sys.Clock }
 {
     let lead: str = if params.is_empty() { "" } else { "$params," }
     let caps = "\"io.modelcontextprotocol/clientCapabilities\":{\"elicitation\":{\"url\":{}}}"
@@ -52,13 +58,11 @@ priv fn ask_sample(method: str, params: str, meta: str = "", headers: Option<Hea
     let ch: std.sync.Channel<Frame> = std.sync.Channel.unbounded<Frame>()
     // `answer` lets go of its sink, and the last one closes the channel.
     let spare = ch.sink()
-    provide { Sample } {
-        let options = Options { page_size: 2, state_key: b"secret" }
-        let parking = Parking.new()
-        let end = answer(call, options, parking, ch.sink(), std.sync.Shared.new_atomic<bool>(false))
-        if end is .Answered(a) { let _ = ch.send(.Final(a)) }
-        Parking.close(move parking)
-    }
+    let options = Options { page_size: 2, state_key: b"secret" }
+    let parking = Parking.new()
+    let end = answer(call, options, parking, ch.sink(), std.sync.Shared.new_atomic<bool>(false))
+    if end is .Answered(a) { let _ = ch.send(.Final(a)) }
+    Parking.close(move parking)
     std.sync.Sink.release(move spare)
     let seen: Vec<str> = []
     while (ch.try_recv()).ok() is .Some(f) {

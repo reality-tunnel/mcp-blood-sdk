@@ -1,0 +1,190 @@
+namespace mcp.typed
+
+/// How to order what was found
+@derive(mcp.Schema, Copy, Eq)
+priv enum Sort {
+    /// Newest first
+    Newest,
+    BestMatch,
+    @mcp.Schema(name: "a-z")
+    ByName,
+}
+
+type Percent = u64 where 1 <= self && self <= 100
+
+/// Where something is
+@derive(mcp.Schema, Copy)
+priv struct Place { x: f64, y: f64 = -0.5 }
+
+@derive(mcp.Schema)
+priv struct Search {
+    /// What to look for,
+    /// in "quotes" or not
+    @mcp.Schema(min_len: 1, pattern: "^[a-z]+$")
+    words: str,
+    limit: u8 = 20,
+    /// How sure to be
+    sure: Percent = 50,
+    sort: Option<Sort>,
+    least: Option<Percent>,
+    order: Sort = .Newest,
+    near: Vec<Place> = [],
+    @mcp.Schema(name: "maxAge", max: 9)
+    max_age: i64 = -4,
+    extra: Option<std.json.Value>,
+    exact: bool = false,
+    label: str = "a\"b",
+}
+
+/// The members of the schema of `T`, by name.
+priv fn property(schema: str, name: str) -> str {
+    let v = std.json.Value.parse(schema) ?? .Null
+    let .Some(all) = v.get_view("properties") else { return "no properties" }
+    if all.get_view(name) is .Some(p) { p.encode() } else { "missing" }
+}
+
+test "fields, docs, limits and defaults become a schema" {
+    let schema = mcp.schema_of<Search>()
+    assert property(schema, "words") == r#"{"type":"string","description":"What to look for,\nin \"quotes\" or not","minLength":1,"pattern":"^[a-z]+$"}"#
+    assert property(schema, "limit") == r#"{"type":"integer","minimum":0,"maximum":255,"default":20}"#
+    assert property(schema, "sure") == r#"{"type":"integer","description":"How sure to be","minimum":1,"maximum":100,"default":50}"#
+    assert property(schema, "maxAge") == r#"{"type":"integer","maximum":9,"default":-4}"#
+    assert property(schema, "extra") == "{}"
+    assert property(schema, "exact") == r#"{"type":"boolean","default":false}"#
+    assert property(schema, "label") == r#"{"type":"string","default":"a\"b"}"#
+    assert schema.ends_with(r#","required":["words"],"additionalProperties":false}"#)
+}
+
+test "a type of its own brings its schema and its description" {
+    let schema = mcp.schema_of<Search>()
+    let sort = r#"{"type":"string","enum":["newest","best_match","a-z"],"description":"How to order what was found\n- newest: Newest first"}"#
+    assert property(schema, "sort") == sort
+    assert property(schema, "order") == sort
+    assert property(schema, "near") == r#"{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number","default":-0.5}},"required":["x"],"additionalProperties":false,"description":"Where something is"}}"#
+}
+
+/// What reading `json` as a `Search` gives, written again, or why it fails.
+priv fn again(json: str) -> str {
+    let v = std.json.Value.parse(json) ?? .Null
+    try { mcp.json_of<Search>(mcp.read<Search>(v)?) } catch { mcp.Mismatch { at, reason } => mcp.Mismatch { at, reason }.text() }
+}
+
+test "what is left out gets its default" {
+    assert again(r#"{"words":"a"}"#) == r#"{"words":"a","limit":20,"sure":50,"order":"newest","near":[],"maxAge":-4,"exact":false,"label":"a\"b"}"#
+}
+
+test "everything survives reading and writing" {
+    let all = r#"{"words":"b","limit":3,"sure":100,"sort":"a-z","least":7,"order":"best_match","near":[{"x":1.5,"y":2.5}],"maxAge":9,"extra":{"k":[1,null]},"exact":true,"label":""}"#
+    assert again(all) == all
+}
+
+test "1.0 is an integer in JSON" {
+    assert again(r#"{"words":"a","limit":3.0,"maxAge":-2e0}"#).contains(r#""limit":3,"#)
+    assert mcp.read<i64>(std.json.Value.parse("-7.0")?)? == -7
+    assert mcp.read<u64>(std.json.Value.parse("18446744073709551615")?)? == std.u64.MAX
+    assert (try mcp.read<i64>(std.json.Value.parse("1e30")?)).is_err()
+    assert (try mcp.read<i64>(std.json.Value.parse("1.5")?)).is_err()
+}
+
+test "a mismatch says where and why" {
+    assert again("{}") == "arguments: missing required property \"words\""
+    assert again(r#"{"words":"a","sure":101}"#) == "/sure: expected Percent (1 <= self && self <= 100)"
+    assert again(r#"{"words":"a","near":[{"x":1},{"x":"1"}]}"#) == "/near/1/x: expected number"
+    assert again(r#"{"words":"a","sort":"oldest"}"#) == r#"/sort: expected one of ["newest","best_match","a-z"]"#
+    assert again(r#"{"words":"a","least":0}"#) == "/least: expected Percent (1 <= self && self <= 100)"
+    assert again(r#"{"words":"a","limit":300}"#) == "/limit: must be from 0 to 255"
+}
+
+/// The validator and the reader must agree, or a tool would get something else than what was checked.
+@budget(max_buffer_copies: 1)
+priv fn read_once(v: std.json.Value) -> u64 {
+    try { mcp.read<Search>(v)?.words.len() } catch { mcp.Mismatch { .. } => 0 }
+}
+
+/// A long text is copied out of the request, and not again.
+test "a long text is copied once" {
+    let long = "a"
+    for _i in 0..16 { long = "$long$long" }
+    assert read_once(std.json.Value.parse("{\"words\":\"$long\"}")?) == 65536
+}
+
+test "the validator accepts what can be read" {
+    let schema = std.json.Value.parse(mcp.schema_of<Search>())?
+    for json in [
+        r#"{"words":"a"}"#, r#"{"words":"a","limit":3.0}"#, r#"{"words":"a","sure":100,"near":[{"x":1}],"sort":"a-z"}"#, r#"{"words":"a","extra":null}"#,
+    ] {
+        let v = std.json.Value.parse(json)?
+        assert mcp.validate(schema, v)? is .None
+        assert (try mcp.read<Search>(v)).is_ok()
+    }
+    for json in [r#"{"words":"a","sure":0}"#, r#"{"words":"a","limit":256}"#, r#"{"words":"a","sort":"x"}"#, r#"{"words":"a","sort":null}"#, r#"{"words":1}"#, "{}"] {
+        let v = std.json.Value.parse(json)?
+        assert mcp.validate(schema, v)? is .Some(_)
+        assert (try mcp.read<Search>(v)).is_err()
+    }
+    // Only the validator knows these.
+    for json in [r#"{"words":"a","limits":1}"#, r#"{"words":"A"}"#, r#"{"words":""}"#] {
+        assert mcp.validate(schema, std.json.Value.parse(json)?)? is .Some(_)
+    }
+}
+
+@derive(mcp.Schema)
+priv struct Total { sum: i64, sorted: Vec<i64> = [] }
+
+@derive(mcp.Tools)
+priv shareable service Sums {
+    /// Adds two integers
+    @mcp.params(b: "The second one")
+    fn add(a: i64, b: i64) -> i64;
+    /// Adds many
+    @mcp.tool(name: "add-all", title: "Add all", read_only: true, destructive: false, task: .Optional, page: "ui://a/b", for_model: false)
+    fn add_all(cx: mcp.Context, numbers: Vec<i64>, most: Option<u8>) -> Total fails { mcp.ToolError };
+    /// Looks for words
+    fn search(what: Search) -> str;
+    /// Does nothing
+    fn rest();
+    /// Always asks for more rights
+    fn locked(cx: mcp.Context) -> mcp.ToolReply fails { mcp.RpcError, mcp.ToolError };
+    /// Says something
+    fn picture(sure: Percent) -> mcp.ToolResult;
+    /// Counts
+    fn count(numbers: Vec<i64>) -> mcp.Said<Total>;
+}
+
+priv layer Live: Sums {
+    fn add(a: i64, b: i64) -> i64 { a + b }
+    fn add_all(_cx: mcp.Context, numbers: Vec<i64>, most: Option<u8>) -> Total fails { mcp.ToolError } {
+        if most is .Some(n) { if numbers.len() > n.to_u64() { fail mcp.ToolError { text: "At most $n numbers" } } }
+        let sum: i64 = 0
+        for n in numbers { sum += n }
+        Total { sum }
+    }
+    fn search(what: Search) -> str { "${what.words} ${what.limit}" }
+    fn rest() {}
+    fn locked(_cx: mcp.Context) -> mcp.ToolReply fails { mcp.RpcError, mcp.ToolError } { fail mcp.RpcError.forbidden("No") }
+    fn count(numbers: Vec<i64>) -> mcp.Said<Total> {
+        mcp.Said { data: Total { sum: numbers.len().to_i64() }, text: "${numbers.len()} numbers" }
+    }
+    fn picture(sure: Percent) -> mcp.ToolResult {
+        let n: u64 = sure
+        mcp.ToolResult.text("$n%")
+    }
+}
+
+test "a service becomes a list of tools" {
+    let all = Sums.tools()
+    assert [t.name.clone() for t in all] == ["add", "add-all", "search", "rest", "locked", "picture", "count"]
+    assert all[0].description == "Adds two integers"
+    assert all[0].input_schema == r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer","description":"The second one"}},"required":["a","b"],"additionalProperties":false}"#
+    assert all[0].output_schema == "" && all[0].annotations is .None
+    assert all[1].title == "Add all" && all[1].task is .Optional
+    assert all[1].input_schema.ends_with(r#""required":["numbers"],"additionalProperties":false}"#)
+    assert all[1].output_schema == mcp.schema_of<Total>()
+    let .Some(hints) = all[1].annotations else { assert false; return }
+    assert hints.read_only == .Some(true) && hints.destructive == .Some(false) && hints.idempotent is .None
+    let .Some(ui) = all[1].ui else { assert false; return }
+    assert ui.page == "ui://a/b" && !ui.for_model && ui.for_page
+    assert all[2].input_schema == mcp.schema_of<Search>()
+    assert all[6].output_schema == mcp.schema_of<Total>()
+    assert all[3].input_schema == mcp.Tool { name: "" }.input_schema
+}

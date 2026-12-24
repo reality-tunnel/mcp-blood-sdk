@@ -1,0 +1,111 @@
+/// Derived tools behind the real dispatcher.
+namespace mcp
+
+@derive(Schema, Copy)
+priv struct Double { twice: i64 }
+
+@derive(Schema, Copy)
+priv struct Sure { sure: bool }
+
+@derive(Tools)
+priv shareable service Extra {
+    /// Doubles a number
+    fn double(n: i64) -> Double fails { ToolError };
+    /// The same in words
+    fn told(n: i64) -> Said<Double>;
+    /// Asks first
+    fn careful(cx: Context) -> ToolReply;
+    /// Has the header of the sample's tool, on a field of its own
+    @tool(task: .Optional)
+    fn visit(where_to: Place) -> str fails { RpcError };
+}
+
+@derive(Schema)
+priv struct Place {
+    @Schema(header: "A")
+    country: str = "eu",
+}
+
+priv layer ExtraLive: Extra {
+    fn double(n: i64) -> Double fails { ToolError } {
+        Double { twice: std.i64.checked_mul(n, 2) catch { std.Overflow => fail ToolError { text: "$n is too large" } } }
+    }
+    fn told(n: i64) -> Said<Double> { Said { data: Double { twice: n * 2 }, text: "Twice $n" } }
+    fn careful(cx: Context) -> ToolReply {
+        if cx.form<Sure>("k") is .Some(f) { return .Done(ToolResult.text("${f.sure}")) }
+        .NeedInput(InputRequired { requests: [InputRequest { key: "k", kind: .Url { message: "m", url: "https://e.example" } }] })
+    }
+    fn visit(where_to: Place) -> str fails { RpcError } {
+        if where_to.country == "mars" { fail RpcError.forbidden("Not there") }
+        where_to.country.clone()
+    }
+}
+
+priv fn call_extra(name: str, args: str) -> str needs { Handler, Hub, TaskStore, EventLog, Events, Webhooks, Waits, std.sys.Random, std.sys.Clock } {
+    only(ask_handler("tools/call", "\"name\":\"$name\",\"arguments\":$args"))
+}
+
+test "a derived server answers like one written by hand" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        provide { ExtraLive, Extra.Server(Implementation { name: "extra", version: "2" }) } {
+            assert Handler.info().name == "extra"
+            let can = Handler.capabilities()
+            assert can.tools && can.tasks && !can.apps
+            assert only(ask_handler("tools/list", "")).contains(r#""name":"double","description":"Doubles a number""#)
+            let fine = call_extra("double", r#"{"n":4}"#)
+            assert fine.contains(r#""structuredContent":{"twice":8}"#) && fine.contains(r#""text":"{\"twice\":8}""#)
+            assert call_extra("double", r#"{"n":4.0}"#).contains(r#""twice":8"#)
+            let words = call_extra("told", r#"{"n":4}"#)
+            assert words.contains(r#""structuredContent":{"twice":8}"#) && words.contains(r#""text":"Twice 4""#)
+            assert call_extra("careful", "{}").contains("inputRequests")
+            assert call_extra("visit", "{}").contains(r#""text":"eu""#)
+        }
+    }
+}
+
+/// The model gets the same words, whether the validator or the reader found the mistake.
+test "derived tools say what is wrong" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        provide { ExtraLive, Extra.Server(Implementation { name: "extra", version: "2" }) } {
+            for (args, why) in [
+                (r#"{}"#, "Invalid arguments for double: arguments: missing required property"),
+                (r#"{"n":"4"}"#, "Invalid arguments for double: /n: expected integer"),
+                (r#"{"n":4,"m":1}"#, "Invalid arguments for double: /m: unknown property"),
+                (r#"{"n":1e30}"#, "Invalid arguments for double: /n: must be from -9223372036854775808 to 9223372036854775807"),
+                (r#"{"n":9223372036854775807}"#, "9223372036854775807 is too large"),
+            ] {
+                let said = call_extra("double", args)
+                assert said.starts_with("200 ") && said.contains("\"isError\":true") && said.contains(why)
+            }
+            assert call_extra("visit", r#"{"country":"mars"}"#).contains("\"error\"")
+            assert call_extra("nope", "{}").contains("-32602")
+        }
+    }
+}
+
+test "tools are added to a handler that has its own" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        provide { Sample, ExtraLive, Extra.Added } {
+            assert Handler.info().name == "sample"
+            let can = Handler.capabilities()
+            assert can.tools && can.resources && can.completions && can.tasks
+            assert call_extra("double", r#"{"n":4}"#).contains(r#""twice":8"#)
+            assert call_extra("add", r#"{"a":2}"#).contains(r#"{\"a\":2}"#)
+            assert call_extra("nope", "{}").contains("-32602")
+            assert only(ask_handler("resources/list", "")).contains("r:0")
+        }
+    }
+}
+
+/// The protocol allows only `type`, `properties` and `required` in the schema of a form.
+test "a form has the schema that the protocol allows" {
+    let .Form { message, schema } = form<Sure>("Sure?") else { assert false; return }
+    assert message == "Sure?" && schema == r#"{"type":"object","properties":{"sure":{"type":"boolean"}},"required":["sure"]}"#
+}
+
+/// So that a proxy sees the field that the attribute names, and the SDK checks it.
+test "a field can be repeated in a header" {
+    let schema = std.json.Value.parse(schema_of<Place>())?
+    let all = mirrors_of(schema)?
+    assert all.len() == 1 && all[0].name == "A" && all[0].path == ["country"]
+}

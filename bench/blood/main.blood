@@ -30,7 +30,7 @@ layer Bench: mcp.Handler needs { std.sys.Clock } {
 }
 
 fn int_arg(args: std.json.Value, name: str) -> i64 {
-    if args.get_view(name) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    if args.get_view(name) is .Some(v) { mcp.read<i64>(v) ?? 0 } else { 0 }
 }
 
 /// `load -upstream 4099` answers here, after 100 ms.
