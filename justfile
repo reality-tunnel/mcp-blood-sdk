@@ -30,7 +30,8 @@ packages:
 
 unit: packages
     blood check
-    blood test
+    # Only against tests that hang. The usual 30 s are too few for 8,192 commits to a disk that others use too
+    BLOOD_TEST_TIMEOUT_MS=120000 blood test
 
 # After `unit`, because two Blood commands at once interrupt each other, unless each has a store of its own
 lint: unit
