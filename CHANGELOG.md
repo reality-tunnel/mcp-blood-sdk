@@ -20,6 +20,7 @@
 
 ### Reliability and performance
 
+- `EventLog.read` reports a gap and replays from the oldest retained position for unknown cursors, including after restart. On the wire a truncated poll gives a recovery cursor. Applications may see previously processed events again.
 - The client counts task status retry delays against `Waiting.most`. A lost reply no longer lets a retry start after the wait has expired. A final poll or an in-flight request can still return a result.
 - `subscriptions/listen` registers the listener before acknowledging it. Changes that arrive during the acknowledgment are queued and delivered afterward.
 - A newly parked call can no longer take a queued signal from the call already waiting for it on the same transport.

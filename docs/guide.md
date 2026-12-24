@@ -360,6 +360,8 @@ For webhooks, replace `mcp.Webhooks.Off` with `http.DnsLookup, mcp.Webhooks.Send
 
 On a shared Linux test machine, the journal kept up with our webhook recovery check at **140 events per second** (seven event types every 50 ms). At **1,400 events per second** (every 5 ms) it fell behind. A test receiver was offline while events accumulated. Once the log discarded the oldest 4,096 entries, the receiver could no longer replay those events from the SDK. These are two tested rates on one disk. Check your own workload, especially the number of subscriptions and the length of an outage.
 
+To rebuild application state, save the first `mcp.EventLog.head()` before emitting anything. On restart, `mcp.EventLog.read(cursor, limit)` returns retained events in order. Follow each page’s `cursor` while `more` is true. An unknown, evicted or rolled-back cursor sets `lost` and starts at the oldest retained event. With a zero limit the page gives just the recovery position. If `lost` is true, the retained history may be incomplete or contain events already processed. Reconcile before applying it. A missing or null cursor on the wire still starts at the head.
+
 For replayable events, **clients are told about the gap**. A poll with an evicted cursor returns `truncated: true` and a fresh cursor. A subscribed webhook receiver gets a signed `{"type":"gap","cursor":"…"}` delivery, subject to the usual retries and expiry. The SDK cannot bring back evicted data. Reconcile with the source of truth before resuming from the new cursor. `just durable` exercises both signals by keeping a real receiver offline until its cursor is evicted.
 
 ### Operating the store
