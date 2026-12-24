@@ -12,6 +12,7 @@ import says what a program could call, and `dlsym`, system calls of its own or C
 """
 
 import argparse
+import os
 import pathlib
 import re
 import subprocess
@@ -48,20 +49,40 @@ def dependencies(lock):
         yield re.search(r'name: "(.*?)"', block)[1], listed(caps[1]) if caps else set()
 
 
+def provider_lists(text):
+    """Ignore literals and line comments, then balance braces inside layer arguments."""
+    code = re.sub(r'//[^\n]*|r(#+)".*?"\1|"(?:\\.|[^"\\])*"', " ", text, flags=re.S)
+    depth = 0
+    for token in re.finditer(r"\bprovide\s*\{|[{}]", code):
+        if not depth:
+            if token[0].startswith("provide"):
+                start = token.end()
+                depth = 1
+        elif token[0] == "}":
+            depth -= 1
+            if not depth:
+                yield code[start:token.start()]
+        else:
+            depth += 1
+    if depth:
+        raise ValueError("incomplete provider list")
+
+
 def provided(directory):
     """What the server's own code provides, wherever it does."""
     found = set()
-    for path in directory.rglob("*.blood"):
-        inside = path.relative_to(directory).parts
-        if not path.is_file() or ".blood" in inside or path.name in ("package.blood", "workspace.blood") or path.name.endswith("_tests.blood"):
-            continue
-        for layers in re.findall(r"provide \{([^{}]*)\}", without_comments(path.read_text())):
-            if "std.sys.Host" in layers:
-                return EVERYTHING
-            for system, live in re.findall(r"std\.sys\.(?:System(\w+)|(\w+)\.Live)", layers):
-                found.add(LAYERS.get(system or live, system or live))
-            if "std.tasks." in layers:
-                found.add("Scheduler")
+    for root, dirs, files in os.walk(directory):
+        dirs[:] = [d for d in dirs if d not in (".blood", ".git") and not (d == "build" and pathlib.Path(root) == directory)]
+        for name in files:
+            if not name.endswith(".blood") or name.endswith("_tests.blood") or name in ("package.blood", "workspace.blood"):
+                continue
+            for layers in provider_lists((pathlib.Path(root) / name).read_text()):
+                if re.search(r"\bstd\.sys\.Host\b", layers):
+                    return EVERYTHING
+                for system, live in re.findall(r"std\.sys\.(?:System(\w+)|(\w+)\.Live)", layers):
+                    found.add(LAYERS.get(system or live, system or live))
+                if "std.tasks." in layers:
+                    found.add("Scheduler")
     return found
 
 
@@ -77,11 +98,13 @@ def show(caps):
 
 
 def main():
-    args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    args.add_argument("directory", type=pathlib.Path)
-    args.add_argument("program", nargs="?")
-    args.add_argument("--only")
-    args = args.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("directory", type=pathlib.Path)
+    parser.add_argument("program", nargs="?")
+    parser.add_argument("--only")
+    args = parser.parse_args()
+    if not all((args.directory / name).is_file() for name in ("package.blood", "package.lock")):
+        parser.error("pass a package directory with package.blood and package.lock after running blood pkg lock")
 
     manifest = without_comments((args.directory / "package.blood").read_text())
     own = provided(args.directory)

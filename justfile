@@ -39,6 +39,7 @@ lint: unit
 
 # A server without the network, built as people outside would, and what the compiler has to refuse
 stdio-edition: unit
+    python3 scripts/permissions_test.py
     scripts/stdio_edition.sh
     test -z "$(find build/stdio -name .git -print)"
 

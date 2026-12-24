@@ -623,7 +623,7 @@ What is different:
 
 A program can use only one of the two editions, and so do its dependencies.
 
-`scripts/permissions.py DIR PROGRAM` lists what each package may do, and compares that with what the program imports from the system. None of this is a sandbox: it says what the program was built to do, and C code (`allow_ffi`) may do anything.
+`scripts/permissions.py DIR PROGRAM` lists what each package may do, and compares that with what the program imports from the system. The report scans provider lists in source files, skipping the top-level `build/` directory, tests and package caches. It can miss indirect providers or report code that never runs. The check does not sandbox the program, and C code (`allow_ffi`) may do anything.
 
 # Client
 
