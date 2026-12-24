@@ -24,7 +24,7 @@ interface Sub {
   /** Counts that a gap may have swallowed. */
   excused: [number, number][];
 }
-interface App { server: Awaited<ReturnType<typeof startHttp>>; ends: Awaited<ReturnType<typeof receiver>>; subs: (Sub | undefined)[]; modes: Mode[]; n: number; top: number; problems: string[]; tally: Record<string, number> }
+interface App { server: Awaited<ReturnType<typeof startHttp>>; ends: Awaited<ReturnType<typeof receiver>>; subs: (Sub | undefined)[]; turns: Promise<unknown>[]; modes: Mode[]; n: number; top: number; problems: string[]; tally: Record<string, number> }
 interface Snap { problems: string[]; tally: Record<string, number>; alive: boolean }
 
 const url = (app: App, slot: number) => `${app.ends.base}/s${slot}`;
@@ -61,9 +61,64 @@ function take(app: App, d: Delivery) {
   if (mode === "slow") { void d.answer(mode).then(finish); m.last = performance.now(); } else { finish(); void d.answer(mode); }
 }
 
+async function act(app: App, a: Act): Promise<string> {
+  const { port } = app.server;
+  if (a.op === "mode") { app.modes[a.slot] = a.mode; await pause(60); }
+  const live = "slot" in a && app.subs[a.slot] && !app.subs[a.slot]!.ended;
+  // The one before it in the same step may have done it already.
+  if (a.op === "sub" && !live) {
+    const secret = secretOf(app.n++);
+    const sub: Sub = { id: "", secret, before: secret, changed: 0, ended: 0, sent: new Map(), places: [], excused: [] };
+    app.subs[a.slot] = sub;
+    const r = await subscribe(port, url(app, a.slot), secret);
+    if (r.result) sub.id = r.result.id; else app.problems.push(`subscribe: ${JSON.stringify(r)}`);
+  }
+  const sub = "slot" in a && live ? app.subs[a.slot] : undefined;
+  if (a.op === "rotate" && sub) {
+    sub.before = sub.secret; sub.secret = secretOf(app.n++); sub.changed = Infinity;
+    const r = await subscribe(port, url(app, a.slot), sub.secret);
+    sub.changed = performance.now();
+    if (r.result?.id !== sub.id) app.problems.push(`renewing: ${JSON.stringify(r)}`);
+  }
+  if (a.op === "unsub" && sub) {
+    // Of two at the same moment, exactly one ends it, and the other is told that there is nothing to end.
+    const both = await Promise.all([1, 2].map(() => unsubscribe(port, url(app, a.slot))));
+    sub.ended = performance.now();
+    const late = both.filter((r) => r.error?.code === -32023 && r.error.data?.kind === "subscription");
+    if (late.length !== 1 || !both.some((r) => r.result)) app.problems.push(`unsubscribe: ${JSON.stringify(both)}`);
+    // Nothing of it may still be on its way when the next one starts.
+    await pause(150);
+  }
+  if (a.op === "gap" && sub) {
+    const from = app.top;
+    await control(port, "webhook_gap", { id: sub.id });
+    await pause(100);
+    sub.excused.push([from, app.top + 3]);
+  }
+  if (a.op === "settle") {
+    // Long enough for whatever is on its way to be tried as often as it can be.
+    const upto = app.top;
+    await pause(ATTEMPTS * (GAP + 100) + 150);
+    for (const [slot, s] of app.subs.entries()) {
+      if (!s || s.ended) continue;
+      const seen = new Set([...s.sent.values()].map((m) => m.count));
+      const first = Math.min(...seen);
+      for (let n = first; n < upto; n++) if (!seen.has(n) && !s.excused.some(([lo, hi]) => n >= lo && n <= hi)) app.problems.push(`slot ${slot}: count ${n} was never tried`);
+      for (const p of s.places.filter((x) => x.owed.length).slice(-3)) {
+        const r = await post(port, "events/poll", { name: "clock.tick", arguments: {}, cursor: p.cursor, maxEvents: 1000 }, "clock.tick");
+        const after = (r.result?.events ?? []).map((e: any) => e.data.count);
+        const missed = p.owed.filter((n) => !after.includes(n));
+        if (missed.length) app.problems.push(`slot ${slot}: starting again from a cursor it was given misses ${missed}`);
+        app.tally.resumed = 1;
+      }
+    }
+  }
+  return "";
+}
+
 const server = host<App, Act, string, Snap>({
   async open() {
-    const app = { server: await startHttp(), subs: [], modes: Array(SLOTS).fill("ok"), n: 0, top: 0, problems: [], tally: {} } as unknown as App;
+    const app = { server: await startHttp(), subs: [], turns: Array(SLOTS).fill(Promise.resolve()), modes: Array(SLOTS).fill("ok"), n: 0, top: 0, problems: [], tally: {} } as unknown as App;
     app.ends = await receiver((d) => take(app, d));
     const { port } = app.server;
     await control(port, "allow_callback_origin", { origin: app.ends.base });
@@ -71,54 +126,12 @@ const server = host<App, Act, string, Snap>({
     return app;
   },
   async act(app, a) {
-    const { port } = app.server;
-    if (a.op === "mode") { app.modes[a.slot] = a.mode; await pause(60); }
-    if (a.op === "sub") {
-      const secret = secretOf(app.n++);
-      const sub: Sub = { id: "", secret, before: secret, changed: 0, ended: 0, sent: new Map(), places: [], excused: [] };
-      app.subs[a.slot] = sub;
-      const r = await subscribe(port, url(app, a.slot), secret);
-      if (r.result) sub.id = r.result.id; else app.problems.push(`subscribe: ${JSON.stringify(r)}`);
-    }
-    const sub = "slot" in a ? app.subs[a.slot] : undefined;
-    if (a.op === "rotate" && sub) {
-      sub.before = sub.secret; sub.secret = secretOf(app.n++); sub.changed = Infinity;
-      const r = await subscribe(port, url(app, a.slot), sub.secret);
-      sub.changed = performance.now();
-      if (r.result?.id !== sub.id) app.problems.push(`renewing: ${JSON.stringify(r)}`);
-    }
-    if (a.op === "unsub" && sub) {
-      const r = await unsubscribe(port, url(app, a.slot));
-      sub.ended = performance.now();
-      if (!r.result) app.problems.push(`unsubscribe: ${JSON.stringify(r)}`);
-      // Nothing of it may still be on its way when the next one starts.
-      await pause(150);
-    }
-    if (a.op === "gap" && sub) {
-      const from = app.top;
-      await control(port, "webhook_gap", { id: sub.id });
-      await pause(100);
-      sub.excused.push([from, app.top + 3]);
-    }
-    if (a.op === "settle") {
-      // Long enough for whatever is on its way to be tried as often as it can be.
-      const upto = app.top;
-      await pause(ATTEMPTS * (GAP + 100) + 150);
-      for (const [slot, s] of app.subs.entries()) {
-        if (!s || s.ended) continue;
-        const seen = new Set([...s.sent.values()].map((m) => m.count));
-        const first = Math.min(...seen);
-        for (let n = first; n < upto; n++) if (!seen.has(n) && !s.excused.some(([lo, hi]) => n >= lo && n <= hi)) app.problems.push(`slot ${slot}: count ${n} was never tried`);
-        for (const p of s.places.filter((x) => x.owed.length).slice(-3)) {
-          const r = await post(port, "events/poll", { name: "clock.tick", arguments: {}, cursor: p.cursor, maxEvents: 1000 }, "clock.tick");
-          const after = (r.result?.events ?? []).map((e: any) => e.data.count);
-          const missed = p.owed.filter((n) => !after.includes(n));
-          if (missed.length) app.problems.push(`slot ${slot}: starting again from a cursor it was given misses ${missed}`);
-          app.tally.resumed = 1;
-        }
-      }
-    }
-    return "";
+    if (a.op === "mode" || a.op === "settle") return act(app, a);
+    // Two calls about one subscription at the same moment may end either way, and both are right. So these
+    // take turns, and overlap only with what happens to other subscriptions.
+    const turn = app.turns[a.slot].then(() => act(app, a));
+    app.turns[a.slot] = turn.catch(() => {});
+    return turn;
   },
   observe: (app) => ({ problems: [...app.problems], tally: { ...app.tally }, alive: app.server.alive }),
   async close(app) {
