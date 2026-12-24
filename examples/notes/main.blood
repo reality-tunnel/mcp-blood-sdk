@@ -163,7 +163,7 @@ pub fn main() -> u8 {
         let port = (std.num.parse_u64(std.sys.Env.var("PORT") ?? "3000") ?? 3000).to_u16()
         std.sys.Stdio.eprintln("Serving notes at http://127.0.0.1:$port/mcp")
         provide { Notes, TokenAuth(token) } {
-            mcp.http.serve(mcp.http.Config.for_host(mcp.http.Config { port })) catch {
+            mcp.http.serve_on_host(mcp.http.Config { port }) catch {
                 std.sys.IoError { kind, .. } => {
                     std.sys.Stdio.eprintln("notes: ${kind.message()}")
                     return 1

@@ -142,10 +142,19 @@ pub fn Server.close(move s: Server) needs { std.sys.Net } {
 /// watcher ends the process at once. If you need such threads, call `std.sys.Signals.open([.Int, .Term])`
 /// before the first of them, and close that watcher after `serve`.
 pub fn serve(move config: Config)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
-    provide { Fallback.None } { serve_with(move config)? }
+    let server = Server.bind(move config)?
+    provide { Fallback.None, Diagnostics.Quiet } { until_signal(move server)? }
+}
+
+/// Like `serve`, with the Linux file limit from procfs and warnings on standard error.
+pub fn serve_on_host(move config: Config)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    provide { Fallback.None } { serve_with(Config.for_host(move config))? }
 }
 
 /// Serves MCP and gives other paths to the Fallback layer. Stops on the same signals as `serve`.
@@ -170,6 +179,13 @@ pub fn Server.run_on_signals_with(move server: Server)
     needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
+    provide { Diagnostics.Stderr } { until_signal(move server)? }
+}
+
+priv fn until_signal(move server: Server)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, Diagnostics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
     let signals = std.sys.Signals.open([.Int, .Term]) catch {
         e => {
             Server.close(move server)
@@ -182,6 +198,19 @@ pub fn Server.run_on_signals_with(move server: Server)
         .Ok(_) => (),
         .Err(e) => fail e,
     }
+}
+
+/// The original serve and run functions also work in programs without Stdio.
+priv service Diagnostics {
+    fn warn(message: str);
+}
+
+priv layer Diagnostics.Quiet: Diagnostics {
+    fn warn(_message: str) {}
+}
+
+priv layer Diagnostics.Stderr: Diagnostics needs { std.sys.Stdio } {
+    fn warn(message: str) { std.sys.Stdio.eprintln(message) }
 }
 
 /// Another reason to stop, looked at by the thread that accepts connections.
@@ -199,10 +228,10 @@ priv layer Interrupt.Signals(signals: view std.sys.SignalWatcher): Interrupt nee
 
 /// Serves until `stop` is requested or the task it runs in is cancelled, then ends open streams and waits for running requests.
 pub fn Server.run(move s: Server, move stop: Stop)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
-    provide { Fallback.None } { Server.run_with(move s, move stop)? }
+    provide { Fallback.None, Interrupt.Never, Diagnostics.Quiet } { serve_until(move s, move stop)? }
 }
 
 /// Like `run`, with a Fallback for other paths.
@@ -210,11 +239,11 @@ pub fn Server.run_with(move s: Server, move stop: Stop)
     needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
-    provide { Interrupt.Never } { serve_until(move s, move stop)? }
+    provide { Interrupt.Never, Diagnostics.Stderr } { serve_until(move s, move stop)? }
 }
 
 /// Takes in everybody who is waiting to connect. False if there was nobody.
-priv fn accept_all(shop: Shop, listener: std.os.Fd, limit: u64, mut reserve: Reserve) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+priv fn accept_all(shop: Shop, listener: std.os.Fd, limit: u64, mut reserve: Reserve) -> bool needs { std.sys.Net, std.sys.Clock, Diagnostics } {
     let any = false
     loop {
         let fd = std.sys.Net.accept_nonblocking(listener) catch {
@@ -242,7 +271,7 @@ priv fn accept_all(shop: Shop, listener: std.os.Fd, limit: u64, mut reserve: Res
 }
 
 priv fn serve_until(move s: Server, move stop: Stop)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Interrupt }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, Diagnostics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Interrupt }
     fails { std.sys.IoError }
 {
     let Server { listener, config, .. } = move s

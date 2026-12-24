@@ -7,7 +7,7 @@ priv layer Plain: mcp.Handler {
 priv fn pause(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
 
 priv fn run_one(move stop: Stop)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     match move (try Server.bind(Config { port: 0 })) {
         .Ok(s) => { let _ = try Server.run(move s, move stop) }
@@ -17,7 +17,7 @@ priv fn run_one(move stop: Stop)
 
 /// Serves for a moment, and is then cancelled.
 priv fn run_and_cancel(stop: Stop)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     scope {
         let t: std.tasks.Task<(), std.tasks.NoError> = fork { run_one(stop.share()) }

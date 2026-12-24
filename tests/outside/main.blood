@@ -100,6 +100,19 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, mcp.Local, mcp.client.Offline, mcp.client.App.Quiet } {
         let k = kept()
         share(k.client)
-        provide { Mine(k) } { if copy_all(k) == 3 { 0 } else { 1 } }
+        provide { Mine(k), mcp.http.Auth.Open } {
+            if std.os.args().len() > 0 && std.os.args()[0] == "--serve" {
+                if (try start_http(mcp.http.Config { port: 0 })) is .Err(_) { return 1 }
+            }
+            if copy_all(k) == 3 { 0 } else { 1 }
+        }
     }
+}
+
+/// Existing server wrappers can run without access to the filesystem or standard error.
+fn start_http(move config: mcp.http.Config)
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, mcp.http.Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    mcp.http.serve(move config)?
 }

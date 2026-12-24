@@ -491,7 +491,7 @@ fn serve_as(first: str) -> u8
         } else {
             let port = std.num.parse_u64(first)?.to_u16()
             std.sys.Stdio.eprintln("listening on http://127.0.0.1:$port/mcp")
-            mcp.http.serve(mcp.http.Config.for_host(mcp.http.Config { port, options }))?
+            mcp.http.serve_on_host(mcp.http.Config { port, options })?
         }
         0
     } catch {

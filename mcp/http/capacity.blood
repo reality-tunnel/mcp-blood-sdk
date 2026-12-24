@@ -27,7 +27,7 @@ priv fn open_files(limits: str) -> u64 {
 /// Keep room for stdio, the listener, pollers and wakers, signals, the runtime and
 /// the spare socket. Allow one poller per worker, then split the rest between
 /// clients and fetches. Spare client capacity can go to fetches.
-priv fn fit(mut config: Config, workers: u64) -> u64 needs { std.sys.Stdio } {
+priv fn fit(mut config: Config, workers: u64) -> u64 needs { Diagnostics } {
     let n = config.file_limit
     if n == 0 { return std.u64.MAX }
     let available = n.saturating_sub(32)
@@ -36,7 +36,7 @@ priv fn fit(mut config: Config, workers: u64) -> u64 needs { std.sys.Stdio } {
     let clients = std.num.min(config.max_connections, std.num.max(1, sockets / 2))
     let fetches = sockets.saturating_sub(clients)
     if clients < config.max_connections || staff < workers {
-        std.sys.Stdio.eprintln("mcp.http: open files limit $n, max_connections $clients (requested ${config.max_connections}), $staff workers and $fetches fetch sockets")
+        Diagnostics.warn("mcp.http: open files limit $n, max_connections $clients (requested ${config.max_connections}), $staff workers and $fetches fetch sockets")
     }
     config.max_requests = staff
     config.max_connections = clients
@@ -75,9 +75,9 @@ priv fn busy(move fd: std.os.Fd) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn warn_once(mut reserve: Reserve, limit: u64) needs { std.sys.Stdio } {
+priv fn warn_once(mut reserve: Reserve, limit: u64) needs { Diagnostics } {
     if !reserve.warned {
-        std.sys.Stdio.eprintln("mcp.http: out of open files, refusing connections with 503. Lower max_connections ($limit) or raise the process file limit.")
+        Diagnostics.warn("mcp.http: out of open files, refusing connections with 503. Lower max_connections ($limit) or raise the process file limit.")
         reserve.warned = true
     }
 }
@@ -101,7 +101,7 @@ priv fn last_socket(mut reserve: Reserve, fd: std.os.Fd) -> bool needs { std.sys
     }
 }
 
-priv fn out_of_files(mut reserve: Reserve, listener: std.os.Fd, limit: u64) needs { std.sys.Net, std.sys.Stdio } {
+priv fn out_of_files(mut reserve: Reserve, listener: std.os.Fd, limit: u64) needs { std.sys.Net, Diagnostics } {
     warn_once(mut reserve, limit)
     replace_spare(mut reserve, .None)
     if move (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) { busy(move fd) }

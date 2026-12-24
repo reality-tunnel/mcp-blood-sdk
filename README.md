@@ -48,7 +48,7 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
 }
 ```
 
-To serve HTTP instead, provide `mcp.http.Auth.Open` as well and call `mcp.http.serve(mcp.http.Config.for_host(mcp.http.Config { port: 3000 }))`. On Linux this checks the process [open-file limit](docs/guide.md#open-files) at startup.
+To serve HTTP instead, provide `mcp.http.Auth.Open` as well and call `mcp.http.serve_on_host(mcp.http.Config { port: 3000 })`. On Linux this checks the process [open-file limit](docs/guide.md#open-files) at startup.
 
 The [guide](docs/guide.md) covers every feature. [`examples/hello`](examples/hello/main.blood) is the server above, and [`examples/notes`](examples/notes/main.blood) uses most of the server side. [`examples/dice`](examples/dice/main.blood) has a page to roll its dice on, and [`examples/library`](examples/library/main.blood) serves skills. [`examples/tools`](examples/tools/main.blood) is a client.
 
