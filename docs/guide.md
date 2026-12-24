@@ -151,6 +151,8 @@ If the tools are only known when the server runs, `Handler.tools` lists them and
 | The request itself was wrong | `fail mcp.RpcError.invalid_params("...")` |
 | I need something from the user first | `.NeedInput(...)`, see [Asking for input](#asking-for-input) |
 
+Both an argument rejection and a handler’s `ToolResult.error` set `isError`. When the SDK rejects a call against the input schema or cannot decode the derived arguments, it sets `result._meta["io.github.reality-tunnel.mcp-blood-sdk/errorReason"]` to `"invalid_arguments"`. A Blood client can check `result.arguments_rejected()`. A missing marker leaves the cause unknown, especially with older servers. A server controls its own metadata, so never rely on this marker alone to decide that retrying is safe.
+
 If a tool has an `output_schema`, a result that does not match it becomes an internal error.
 
 Results can mix kinds of content. Images and audio take raw bytes:
