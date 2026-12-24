@@ -289,7 +289,12 @@ export default test<Act, State, { client: typeof client }>({
       if (c.feed && c.changes.includes("tools")) w.collect("changes-seen");
       const took = c.ended! - c.heard;
       if (c.feed && c.how.startsWith("ok ")) { assert(c.how === "ok by server" && c.answered !== undefined && c.agreed !== undefined, "own-answer", `${c.tag}: ${c.how}`); w.collect("subscription-ended"); }
-      else if (c.how.includes("never acknowledged")) { assert(c.feed && c.answered !== undefined && c.agreed === undefined, "fitting-failure", `${c.tag}: ${c.how}`); w.collect("never-agreed"); }
+      else if (c.how.includes("never acknowledged")) {
+        // The server ended it, or the time for agreeing had passed when a change came. Without a change the client "said nothing".
+        const late = c.early && c.ended! - c.began > QUIET - 60;
+        assert(c.feed && (c.answered !== undefined || late) && c.agreed === undefined, "fitting-failure", `${c.tag} after ${Math.round(c.ended! - c.began)} ms: ${c.how}`);
+        w.collect("never-agreed");
+      }
       else if (c.how.includes("said nothing") && c.agreed !== undefined) assert(false, "fitting-failure", `${c.tag} was agreed to, and then: ${c.how}`);
       else if (c.how.startsWith("ok ")) {
         assert(c.how === `ok ${c.tag}` && c.answered !== undefined, "own-answer", `${c.tag}: ${c.how}`);
