@@ -17,6 +17,22 @@ layer Notes: mcp.Handler needs { mcp.Hub } {
 
 The protocol has no sessions. Do not infer anything from earlier requests, even on the same connection. If calls must share something, return an identifier from one tool and accept it in the next.
 
+### Testing a handler
+
+Call a handler directly with a test context. It starts with an anonymous caller and no capabilities. Set fields such as `principal`, `scopes` and `state` to exercise a particular case.
+
+```blood
+test "the server offers tools" {
+    provide { Hello } {
+        let cx = mcp.Context.for_test()
+        defer mcp.Context.close(move cx)
+        assert !mcp.Handler.tools(cx).is_empty()
+    }
+}
+```
+
+Pass input responses and wakeups to simulate a later call, for example `mcp.Context.for_test(.Null, .Some([.Slept]))`. Notifications are discarded. Calling the handler directly skips transport, schema, authorization and request-state checks. Close only contexts you create yourself.
+
 ## Tools
 
 `tools` lists them and `call_tool` runs one. `input_schema` is JSON Schema text. The SDK checks arguments against it first and tells the model what is wrong, so `call_tool` only sees valid arguments.
@@ -110,7 +126,7 @@ match ends[0] {
 
 Anything can end as `.Failed(reason)` instead, and does if it takes longer than `timeout`, which is a minute unless you say otherwise. The reason can contain the URL, so log it rather than showing it to a model.
 
-- To wait again, return another `.Wait`. Set its `state` to remember which step you are on: it comes back as `cx.state`.
+- To wait again, return another `.Wait`. Its `timeout` starts afresh. For a deadline across steps, keep the deadline in `state` and use the remaining time on each pass. The next call receives `cx.state`.
 - Code before the check for `cx.woken()` runs on every pass, so put anything that must happen once after it.
 - If the client leaves or cancels, the request is dropped and the handler does not run again.
 - Tools, prompts, resources and tasks can all wait, over HTTP and stdio. A waiting task does not count against `Options.task_workers`.

@@ -45,6 +45,23 @@ pub linear struct Context {
     priv gone: std.sync.Shared<std.sync.Atomic<bool>>,
 }
 
+/// A context for calling a handler directly in tests. Set public fields such as principal and state
+/// as needed. Notifications have no listener. Always pair with `defer Context.close(move cx)`.
+pub fn Context.for_test(inputs: std.json.Value = .Null, woken: Option<Vec<Woken>> = .None) -> Context {
+    let quiet: std.sync.Channel<Frame> = std.sync.Channel.new<Frame>(1)
+    quiet.close()
+    let out = quiet.sink()
+    std.sync.Channel.release(move quiet)
+    Context {
+        id: "1", client_name: "test", client_version: "1", client_capabilities: std.json.Value.parse("{}") ?? .Null,
+        state: .None, principal: "", scopes: [], trace: Trace {}, inputs: inputs.clone(), woken: woken.clone(),
+        progress_token: .None, log_level: .None, task_message: .None, out: move out, gone: std.sync.Shared.new_atomic<bool>(false),
+    }
+}
+
+/// Release a context you made with `Context.for_test`.
+pub fn Context.close(move cx: Context) { close_context(move cx) }
+
 priv fn close_context(move cx: Context) {
     let Context { out, gone, task_message, .. } = move cx
     if move task_message is .Some(m) { std.sync.Shared.release_mutex(move m) }

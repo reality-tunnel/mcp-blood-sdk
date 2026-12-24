@@ -1,0 +1,23 @@
+namespace mcp
+
+test "a handler can run without a server, including a resumed call" {
+    provide { Sample } {
+        let first = Context.for_test()
+        defer Context.close(move first)
+        assert !first.cancelled() && !first.in_task() && first.woken() is .None
+        assert Handler.tools(first).len() > 0
+        first.notify("example/one", "{}")
+        first.notify("example/two", "{}")
+        let answers = std.json.Value.parse(r#"{"k":{"action":"accept","content":{"n":3}}}"#) ?? .Null
+        let cx = Context.for_test(answers, .Some([.Slept]))
+        defer Context.close(move cx)
+        cx.principal = "sam"
+        cx.scopes = ["read"]
+        cx.state = .Some("ready")
+        assert cx.principal == "sam" && (try cx.require_scopes(["read"])).is_ok()
+        assert if cx.accepted("k") is .Some(v) { v.encode() == r#"{"n":3}"# } else { false }
+        assert if cx.woken() is .Some(all) { all.len() == 1 && all[0] is .Slept } else { false }
+        let got = try Handler.call_tool(cx, "ask", .Null)
+        assert if got is .Ok(.Done(r)) { if r.content[0].kind is .Text(t) { t == "state ready" } else { false } } else { false }
+    }
+}
