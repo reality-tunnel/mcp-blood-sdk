@@ -1,0 +1,148 @@
+/// What a call can wait for, requests to other services among it, and the layers that prepare those.
+namespace mcp
+
+/// Something to wait for.
+pub enum WaitFor {
+    /// Milliseconds.
+    Sleep(std.time.Duration),
+    /// Sends a request without following redirects. Only `https` to public addresses unless the
+    /// `Waits` layer says otherwise, so a model cannot steer a tool into your network.
+    Fetch(http.ClientRequest),
+    /// Until `Waits.signal` is called with this name. One wait per name.
+    Signal(str),
+}
+
+/// How one `WaitFor` ended.
+pub enum Woken {
+    Slept,
+    /// Any response, whatever its status.
+    Fetched(Fetched),
+    Signaled(str),
+    /// The reason, for logs. It can name the URL, so think before showing it to a model.
+    Failed(str),
+}
+
+pub struct Fetched {
+    pub status: u16,
+    pub headers: http.ClientHeaders,
+    pub body: Vec<u8>,
+}
+
+/// The body as text. Bytes that are not UTF-8 become replacement characters.
+pub fn Fetched.text(f: Fetched) -> str { std.text.from_utf8_lossy(f.body) }
+
+/// What waits need from outside, and how other code ends them.
+pub shareable service Waits {
+    /// Ends the wait for `name`, now or when it starts within the next minute. This is how a
+    /// thread of your own, a webhook or a person completes a call. False if too many signals are
+    /// waiting to be claimed.
+    fn signal(name: str, value: str) -> bool;
+    /// A name nothing else in this process uses. It can be guessed, so do not rely on it as proof.
+    fn ticket() -> str;
+
+    /// The rest is for the SDK.
+    fn fetch_config() -> http.ClientReactorConfig;
+    /// Looks up the address and the trust roots of a request. Blocks.
+    fn prepare(move request: http.ClientRequest) -> http.PreparedOpen fails { http.ClientError };
+    /// Asks to be told the names of later signals.
+    fn watch(move names: std.sync.Sink<str>, move bell: std.sys.Waker);
+    fn take(name: str) -> Option<str>;
+}
+
+/// What a `Waits` layer keeps.
+priv struct Shared {
+    signals: std.sync.Mutex<Signals>,
+    /// The system's trust roots, read once.
+    roots: std.sync.Mutex<Option<tls.TrustStore>>,
+    /// Addresses of hosts, and when they were looked up.
+    hosts: std.sync.Mutex<Map<str, (Vec<str>, u64)>>,
+}
+
+priv fn new_shared() -> Shared needs { std.sys.Random } {
+    Shared { signals: new_signals(), roots: std.sync.Mutex.new(Option<tls.TrustStore>.None), hosts: std.sync.Mutex.new(Map.new<str, (Vec<str>, u64)>()) }
+}
+
+priv fn drop_shared(move s: Shared) {
+    let Shared { signals, roots, hosts } = move s
+    drop_signals(move signals)
+    let _ = std.sync.Mutex.into_inner(move roots)
+    let _ = std.sync.Mutex.into_inner(move hosts)
+}
+
+priv fn trust_roots(kept: std.sync.Mutex<Option<tls.TrustStore>>) -> Option<tls.TrustStore> needs { std.sys.TlsRoots } {
+    if kept.with({ mut k => k.clone() }) is .Some(r) { return .Some(r) }
+    // Without roots the request itself fails, and says so.
+    let .Some(fresh) = (try tls.TrustStore.system()).ok() else { return .None }
+    kept.with { mut k => k = .Some(fresh.clone()) }
+    .Some(fresh)
+}
+
+/// How long the address of a host is remembered.
+priv const LOOKUP_NS: u64 = 30_000_000_000
+priv const MAX_HOSTS: u64 = 1_000
+
+/// Answers with addresses that are already known.
+priv layer Known(addresses: Vec<str>): http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if addresses.is_empty() { fail http.FetchError.NoAddress { host: host.clone() } }
+        addresses.clone()
+    }
+}
+
+/// The addresses of the host in `url`. They are remembered, so that a busy tool does not ask for
+/// the same ones on every call, and checked again whenever they are used.
+priv fn look_up(hosts: std.sync.Mutex<Map<str, (Vec<str>, u64)>>, url: str) -> Vec<str> needs { std.sys.Dns, std.sys.Clock } {
+    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return [] }
+    let now = std.sys.Clock.now()
+    if hosts.with({ mut h => h.lookup(parsed.host) }) is .Some(known) {
+        if now < known.1 + LOOKUP_NS { return known.0 }
+    }
+    let answer = provide { http.DnsLookup } { try http.HostLookup.resolve(parsed.host) }
+    let .Some(found) = answer.ok() else { return [] }
+    hosts.with { mut h =>
+        if h.len() >= MAX_HOSTS { h.clear() }
+        let _ = h.insert(parsed.host.clone(), (found.clone(), now))
+    }
+    found
+}
+
+/// Waits in this process, with requests only over `https` and to public addresses.
+pub layer Waits.Memory: Waits needs { std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let shared: Shared = new_shared()
+    defer drop_shared(move shared)
+
+    fn signal(name: str, value: str) -> bool { put_signal(shared.signals, name, value, std.sys.Clock.now()) }
+    fn ticket() -> str { next_ticket(shared.signals) }
+    fn fetch_config() -> http.ClientReactorConfig { FETCH_DEFAULTS }
+    fn prepare(move request: http.ClientRequest) -> http.PreparedOpen fails { http.ClientError } { prepare_with(FETCH_DEFAULTS, shared, move request)? }
+    fn watch(move names: std.sync.Sink<str>, move bell: std.sys.Waker) { add_watcher(shared.signals, Watcher { names: move names, bell: Bell { raw: move bell } }) }
+    fn take(name: str) -> Option<str> { take_signal(shared.signals, name) }
+}
+
+/// `Waits.Memory` with your own rules for requests. Provide it inside `mcp.Local`, in a `provide` of
+/// its own.
+pub layer Waits.With(config: http.ClientReactorConfig): Waits needs { std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let shared: Shared = new_shared()
+    defer drop_shared(move shared)
+
+    fn signal(name: str, value: str) -> bool { put_signal(shared.signals, name, value, std.sys.Clock.now()) }
+    fn ticket() -> str { next_ticket(shared.signals) }
+    fn fetch_config() -> http.ClientReactorConfig { config }
+    fn prepare(move request: http.ClientRequest) -> http.PreparedOpen fails { http.ClientError } { prepare_with(config, shared, move request)? }
+    fn watch(move names: std.sync.Sink<str>, move bell: std.sys.Waker) { add_watcher(shared.signals, Watcher { names: move names, bell: Bell { raw: move bell } }) }
+    fn take(name: str) -> Option<str> { take_signal(shared.signals, name) }
+}
+
+/// Keeps more connections open than `http` does by default, because a busy server reuses them.
+pub const FETCH_DEFAULTS: http.ClientReactorConfig = http.ClientReactorConfig { max_idle_per_host: 256, max_idle_total: 1024 }
+
+priv fn prepare_with(config: http.ClientReactorConfig, shared: Shared, move request: http.ClientRequest) -> http.PreparedOpen
+    needs { std.sys.Dns, std.sys.Clock, std.sys.TlsRoots }
+    fails { http.ClientError }
+{
+    let secure = std.text.ascii_lower_str(request.url).starts_with("https:")
+    let trust: Option<tls.TrustStore> = if secure { trust_roots(shared.roots) } else { .None }
+    // An address nobody may contact is not worth asking for.
+    let addresses: Vec<str> = if secure || config.allow_http { look_up(shared.hosts, request.url) } else { [] }
+    provide { Known(addresses) } { config.resolve_request(move request, move trust)? }
+}

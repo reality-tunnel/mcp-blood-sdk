@@ -52,55 +52,6 @@ priv fn encoded_path(path: str) -> str fails { BadSkill } {
     out
 }
 
-/// Reads every skill below the directory `dir`: each directory that has a `SKILL.md`. A skill inside another is
-/// both a skill of its own and part of the other. Hidden files and symbolic links are left out, so that nothing
-/// is published by accident. Fails at the first skill that is not valid, and names it.
-pub fn SkillBook.load(dir: str) -> SkillBook needs { std.sys.Fs } fails { BadSkill } {
-    let b = SkillBook.new()
-    let found: Vec<str> = []
-    let all: Vec<str> = []
-    walk_files(dir, "", 0, mut all)?
-    for f in all { if f == "SKILL.md" { fail no_skill("$dir is itself a skill. Name the directory that it is in") } }
-    for f in all { if f.ends_with(MANIFEST) { found.push(f[..f.len() - MANIFEST.len()].clone()) } }
-    for path in found {
-        let files: Vec<SkillPage> = []
-        let total: u64 = 0
-        for f in all {
-            if !f.starts_with("$path/") { continue }
-            let data = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, f), MAX_SKILL_BYTES) catch {
-                std.sys.IoError { kind, .. } => fail no_skill("could not read $f: ${kind.message()}"),
-            }
-            total += data.len()
-            if total > MAX_SKILL_BYTES { fail no_skill("the skill $path is larger than $MAX_SKILL_BYTES bytes") }
-            files.push(SkillPage { path: f[path.len() + 1..].clone(), data: data.view_of().to_vec() })
-        }
-        b.add(path, files) catch { BadSkill { reason } => fail no_skill("the skill $path is not valid: $reason") }
-    }
-    b
-}
-
-/// Deeper than any skill needs, and what keeps a strange file system from going on forever.
-priv const MAX_DEPTH: u64 = 32
-priv const MAX_FOUND: u64 = 100_000
-
-priv fn walk_files(dir: str, at: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } fails { BadSkill } {
-    if depth > MAX_DEPTH { fail no_skill("$at is too deep") }
-    let here = if at.is_empty() { dir.clone() } else { std.path.join(dir, at) }
-    let entries = std.sys.Fs.list(here) catch { std.sys.IoError { kind, .. } => fail no_skill("could not read $here: ${kind.message()}") }
-    // The order in which a file system lists its files means nothing, and differs from one to the next.
-    entries.sort_by_key { e => e.name.clone() }
-    for e in entries {
-        if e.hidden || e.name.starts_with(".") { continue }
-        let path = if at.is_empty() { e.name.clone() } else { "$at/${e.name}" }
-        match e.kind {
-            .Dir => walk_files(dir, path, depth + 1, mut out)?,
-            .File => out.push(path),
-            .Symlink | .Other => (),
-        }
-        if out.len() > MAX_FOUND { fail no_skill("$dir has too many files") }
-    }
-}
-
 /// For `Handler.skills`.
 pub fn SkillBook.skills(b: SkillBook) -> Vec<Skill> { b.entries.clone() }
 

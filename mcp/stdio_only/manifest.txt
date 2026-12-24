@@ -1,0 +1,27 @@
+/// `mcp` without a network: Model Context Protocol servers for revision 2026-07-28, over stdio.
+///
+/// The same sources as the whole package, without what reaches the network, starts programs or reads files.
+Package {
+    name: "mcp"
+    version: "0.3.0"
+    deps: [
+        Dep { name: "regex", source: .Blood, caps: [] }
+        Dep { name: "ratelimit", source: .Blood, caps: [] }
+        // For the top of `SKILL.md` files.
+        Dep { name: "yaml", source: .Blood, caps: [] }
+    ]
+    unloaded: [
+        "mcp/client.blood"
+        "mcp/client"
+        "mcp/http.blood"
+        "mcp/http_tests.blood"
+        "mcp/http"
+        "mcp/waits/fetches.blood"
+        "mcp/waits/flights.blood"
+        "mcp/waits/fetches_tests.blood"
+        "mcp/events/post.blood"
+        "mcp/events/post_tests.blood"
+        "mcp/skills/load.blood"
+        "mcp/skills/load_tests.blood"
+    ]
+}

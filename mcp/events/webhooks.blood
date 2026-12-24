@@ -56,46 +56,6 @@ pub layer Webhooks.Off: Webhooks {
     fn post(_url: str, _headers: Vec<(str, str)>, _body: str, _insecure: bool) -> Posted { .Blocked }
 }
 
-/// Sends over HTTPS to any public address, once the endpoint has answered a challenge. The address
-/// is checked when connecting, so a name that later points inside your network is refused.
-pub layer Webhooks.Send: Webhooks
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
-{
-    fn rule(_principal: str, _url: str) -> CallbackRule { CallbackRule { trust: .Verify } }
-
-    fn post(url: str, headers: Vec<(str, str)>, body: str, insecure: bool) -> Posted {
-        let config = http.ClientFetchConfig { allow_http: insecure, allow_private_ips: insecure }
-        provide { http.ClientFetch(config) } { post_with(url, headers, body) }
-    }
-}
-
-priv fn post_with(url: str, headers: Vec<(str, str)>, body: str) -> Posted needs { http.Client } {
-    let limits = http.ClientTimeout { connect_ms: 5_000, headers_ms: 5_000, total_ms: 10_000, idle_ms: 5_000 }
-    let req = http.ClientRequest.post(url).with_json_body(body).with_timeout(limits).with_max_response_bytes(16_384)
-    for h in headers {
-        req = (move req).with_header(h.0, h.1) catch {
-            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. }
-                | http.InvalidHeader.EmptyBearerToken => return .Failed("connection_refused"),
-        }
-    }
-    let r = http.Client.execute(req) catch {
-        e => return match e {
-            .Request { kind, .. } => match kind {
-                .Timeout { .. } => .Failed("timeout"),
-                .Tls { .. } => .Failed("tls_error"),
-                .Insecure | .InvalidUrl { .. } => .Blocked,
-                .Connect { detail } => if detail.contains("private address") { .Blocked } else { .Failed("connection_refused") },
-                _ => .Failed("connection_refused"),
-            },
-            // It answered, but not in HTTP that can be read. That is no refusal, so it does not count as one.
-            .Response { status: 0, .. } => .Failed("connection_refused"),
-            // It answered, with more than anyone needs to read.
-            .Response { status, .. } => .Answer { status, body: "" },
-        },
-    }
-    .Answer { status: r.status, body: std.text.from_utf8_lossy(r.body) }
-}
-
 /// The key inside a Standard Webhooks secret, or nothing if it is not one.
 pub fn webhook_key(secret: str) -> Option<Vec<u8>> {
     if !secret.starts_with("whsec_") { return .None }
@@ -184,19 +144,6 @@ priv fn next_try(d: Delivery) -> Option<u64> needs { Webhooks, std.sys.Clock } {
 
 priv fn callback_failed(reason: str) -> RpcError {
     RpcError { code: CALLBACK_FAILED, message: "The callback endpoint could not be verified", data: "{\"reason\":\"$reason\"}" }
-}
-
-/// Refuses a callback URL that could never be delivered to.
-priv fn check_callback(url: str, rule: CallbackRule) -> str fails { RpcError } {
-    let u = http.parse_url(url) catch { http.BadUrl { .. } => fail RpcError.invalid_params("delivery.url is not a valid URL") }
-    if rule.insecure { return u.host.clone() }
-    if !(u.scheme is .Https) { fail RpcError.invalid_params("delivery.url must use https") }
-    let host = std.text.lower(u.host)
-    let bare: str = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
-    if http.is_private(bare) || host == "localhost" || host.ends_with(".localhost") {
-        fail RpcError.invalid_params("delivery.url must lead to a public address")
-    }
-    host
 }
 
 /// Makes the endpoint prove that it wants this caller's events.

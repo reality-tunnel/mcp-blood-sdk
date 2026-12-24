@@ -1,16 +1,16 @@
-/// Signals in this process, and what fetches need.
+/// Signals in this process.
 namespace mcp
 
 /// How long a signal nobody waits for is kept.
 priv const UNCLAIMED_NS: u64 = 60_000_000_000
 priv const MAX_UNCLAIMED: u64 = 10_000
 
-priv linear struct Watcher { names: std.sync.Sink<str>, bell: std.sys.Waker }
+priv linear struct Watcher { names: std.sync.Sink<str>, bell: Bell }
 
 priv fn close_watcher(move w: Watcher) {
     let Watcher { names, bell } = move w
     std.sync.Sink.release(move names)
-    bell.release()
+    release_bell(move bell)
 }
 
 priv struct Signals {
@@ -50,7 +50,7 @@ priv fn put_signal(m: std.sync.Mutex<Signals>, name: str, value: str, now: u64) 
         let i: u64 = 0
         while i < s.watchers.len_linear() {
             if s.watchers[i].names.send(name.clone()).is_ok() {
-                s.watchers[i].bell.wake()
+                wake_bell(s.watchers[i].bell)
                 i += 1
             } else if move s.watchers.try_remove(i) is .Some(w) { close_watcher(move w) }
         }
@@ -72,102 +72,4 @@ priv fn next_ticket(m: std.sync.Mutex<Signals>) -> str {
         s.tickets
     }
     "ticket-$n"
-}
-
-/// What a `Waits` layer keeps.
-priv struct Shared {
-    signals: std.sync.Mutex<Signals>,
-    /// The system's trust roots, read once.
-    roots: std.sync.Mutex<Option<tls.TrustStore>>,
-    /// Addresses of hosts, and when they were looked up.
-    hosts: std.sync.Mutex<Map<str, (Vec<str>, u64)>>,
-}
-
-priv fn new_shared() -> Shared needs { std.sys.Random } {
-    Shared { signals: new_signals(), roots: std.sync.Mutex.new(Option<tls.TrustStore>.None), hosts: std.sync.Mutex.new(Map.new<str, (Vec<str>, u64)>()) }
-}
-
-priv fn drop_shared(move s: Shared) {
-    let Shared { signals, roots, hosts } = move s
-    drop_signals(move signals)
-    let _ = std.sync.Mutex.into_inner(move roots)
-    let _ = std.sync.Mutex.into_inner(move hosts)
-}
-
-priv fn trust_roots(kept: std.sync.Mutex<Option<tls.TrustStore>>) -> Option<tls.TrustStore> needs { std.sys.TlsRoots } {
-    if kept.with({ mut k => k.clone() }) is .Some(r) { return .Some(r) }
-    // Without roots the request itself fails, and says so.
-    let .Some(fresh) = (try tls.TrustStore.system()).ok() else { return .None }
-    kept.with { mut k => k = .Some(fresh.clone()) }
-    .Some(fresh)
-}
-
-/// How long the address of a host is remembered.
-priv const LOOKUP_NS: u64 = 30_000_000_000
-priv const MAX_HOSTS: u64 = 1_000
-
-/// Answers with addresses that are already known.
-priv layer Known(addresses: Vec<str>): http.HostLookup {
-    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
-        if addresses.is_empty() { fail http.FetchError.NoAddress { host: host.clone() } }
-        addresses.clone()
-    }
-}
-
-/// The addresses of the host in `url`. They are remembered, so that a busy tool does not ask for
-/// the same ones on every call, and checked again whenever they are used.
-priv fn look_up(hosts: std.sync.Mutex<Map<str, (Vec<str>, u64)>>, url: str) -> Vec<str> needs { std.sys.Dns, std.sys.Clock } {
-    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return [] }
-    let now = std.sys.Clock.now()
-    if hosts.with({ mut h => h.lookup(parsed.host) }) is .Some(known) {
-        if now < known.1 + LOOKUP_NS { return known.0 }
-    }
-    let answer = provide { http.DnsLookup } { try http.HostLookup.resolve(parsed.host) }
-    let .Some(found) = answer.ok() else { return [] }
-    hosts.with { mut h =>
-        if h.len() >= MAX_HOSTS { h.clear() }
-        let _ = h.insert(parsed.host.clone(), (found.clone(), now))
-    }
-    found
-}
-
-/// Waits in this process, with requests only over `https` and to public addresses.
-pub layer Waits.Memory: Waits needs { std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let shared: Shared = new_shared()
-    defer drop_shared(move shared)
-
-    fn signal(name: str, value: str) -> bool { put_signal(shared.signals, name, value, std.sys.Clock.now()) }
-    fn ticket() -> str { next_ticket(shared.signals) }
-    fn fetch_config() -> http.ClientReactorConfig { FETCH_DEFAULTS }
-    fn prepare(move request: http.ClientRequest) -> http.PreparedOpen fails { http.ClientError } { prepare_with(FETCH_DEFAULTS, shared, move request)? }
-    fn watch(move names: std.sync.Sink<str>, move bell: std.sys.Waker) { add_watcher(shared.signals, Watcher { names: move names, bell: move bell }) }
-    fn take(name: str) -> Option<str> { take_signal(shared.signals, name) }
-}
-
-/// `Waits.Memory` with your own rules for requests. Provide it inside `mcp.Local`, in a `provide` of
-/// its own.
-pub layer Waits.With(config: http.ClientReactorConfig): Waits needs { std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let shared: Shared = new_shared()
-    defer drop_shared(move shared)
-
-    fn signal(name: str, value: str) -> bool { put_signal(shared.signals, name, value, std.sys.Clock.now()) }
-    fn ticket() -> str { next_ticket(shared.signals) }
-    fn fetch_config() -> http.ClientReactorConfig { config }
-    fn prepare(move request: http.ClientRequest) -> http.PreparedOpen fails { http.ClientError } { prepare_with(config, shared, move request)? }
-    fn watch(move names: std.sync.Sink<str>, move bell: std.sys.Waker) { add_watcher(shared.signals, Watcher { names: move names, bell: move bell }) }
-    fn take(name: str) -> Option<str> { take_signal(shared.signals, name) }
-}
-
-/// Keeps more connections open than `http` does by default, because a busy server reuses them.
-pub const FETCH_DEFAULTS: http.ClientReactorConfig = http.ClientReactorConfig { max_idle_per_host: 256, max_idle_total: 1024 }
-
-priv fn prepare_with(config: http.ClientReactorConfig, shared: Shared, move request: http.ClientRequest) -> http.PreparedOpen
-    needs { std.sys.Dns, std.sys.Clock, std.sys.TlsRoots }
-    fails { http.ClientError }
-{
-    let secure = std.text.ascii_lower_str(request.url).starts_with("https:")
-    let trust: Option<tls.TrustStore> = if secure { trust_roots(shared.roots) } else { .None }
-    // An address nobody may contact is not worth asking for.
-    let addresses: Vec<str> = if secure || config.allow_http { look_up(shared.hosts, request.url) } else { [] }
-    provide { Known(addresses) } { config.resolve_request(move request, move trust)? }
 }
