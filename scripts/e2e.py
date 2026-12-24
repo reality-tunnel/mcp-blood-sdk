@@ -6,6 +6,7 @@ usage: e2e.py path/to/conformance-server [http | stdio]
 
 import asyncio
 import json
+import os
 import signal
 import socket
 import subprocess
@@ -594,7 +595,15 @@ def test_stdio():
 
 def run_http():
     port = free_port()
-    server = subprocess.Popen([SERVER, str(port)], stderr=subprocess.DEVNULL)
+    env = None
+    # These checks open 1,500 connections. Outside Linux, tell the server
+    # its budget explicitly so it can exceed the startup estimate.
+    if os.name == "posix" and sys.platform != "linux":
+        import resource
+        files = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+        budget = 90_000 if files == resource.RLIM_INFINITY else min(files, 90_000)
+        env = dict(os.environ, MCP_FILE_LIMIT=str(budget))
+    server = subprocess.Popen([SERVER, str(port)], stderr=subprocess.DEVNULL, env=env)
     try:
         for _ in range(50):
             try:
