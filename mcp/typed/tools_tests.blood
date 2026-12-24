@@ -144,3 +144,26 @@ test "an added tool takes the place of one with the same name, schema included" 
         }
     }
 }
+
+test "only argument rejection carries the SDK validation reason" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local } {
+        provide { ExtraLive, Extra.Server(Implementation { name: "extra", version: "2" }) } {
+            // Missing property, out of range for the derived reader, then an error inside double.
+            for (args, rejected) in [
+                ("{}", true),
+                (r#"{"n":1e30}"#, true),
+                (r#"{"n":9223372036854775807}"#, false),
+            ] {
+                let reply = call_extra("double", args)
+                let body = std.json.Value.parse(reply[4..])?
+                let .Some(result) = body.get_view("result") else { fail std.NotFound {} }
+                let .Some(tool) = ToolResult.decode(result) else { fail std.NotFound {} }
+                assert tool.is_error && tool.arguments_rejected() == rejected
+                let meta = std.json.Value.parse(tool.meta)?
+                assert meta.get_view("io.modelcontextprotocol/serverInfo") is .Some(_)
+                let reason = text_field(meta, "io.github.reality-tunnel.mcp-blood-sdk/errorReason")
+                assert reason == (if rejected { .Some("invalid_arguments") } else { .None })
+            }
+        }
+    }
+}

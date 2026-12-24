@@ -46,25 +46,13 @@ pub layer EventLog.Backed: EventLog needs { LogJournal, std.sys.Random, std.sys.
     defer drop_ring(move ring)
 
     fn append(event: Event) {
-        ring.with { mut r =>
-            if LogJournal.enabled() {
-                append_record(r, event)
-                r.writers.push(r.epoch.clone())
-            }
-            r.items.push(event.clone())
-            // Dropping half at a time keeps appends cheap.
-            if r.items.len() >= RING_SIZE * 2 {
-                let kept: Vec<Event> = []
-                for i in RING_SIZE..r.items.len() { kept.push(r.items[i].clone()) }
-                r.items = kept
-                if !r.writers.is_empty() {
-                    let writers: Vec<str> = []
-                    for i in RING_SIZE..r.writers.len() { writers.push(r.writers[i].clone()) }
-                    r.writers = writers
-                }
-                r.first += RING_SIZE
-            }
-        }
+        ring.with { mut r => append_to(mut r, event, .None) }
+    }
+
+    fn append_with_checkpoint(event: Event, key: str, value: [u8]) fails { CheckpointUnavailable } {
+        if !LogJournal.enabled() { fail CheckpointUnavailable {} }
+        let c = JournalChange { key: checkpoint_key(key), value: .Some(value.to_vec()) }
+        ring.with { mut r => append_to(mut r, event, .Some(c)) }
     }
 
     fn head() -> str { ring_now(ring) }
@@ -76,21 +64,37 @@ pub layer EventLog.Backed: EventLog needs { LogJournal, std.sys.Random, std.sys.
             let parts = cursor.split(".")
             if parts.len() == 2 {
                 if (try std.num.parse_u64(parts[1])).ok() is .Some(n) {
-                    if r.writers.is_empty() {
-                        if parts[0] == r.epoch { from = .Some(n) }
-                    } else if n < r.first || (n <= end && parts[0] == r.writers[n - r.first]) {
-                        from = .Some(n)
-                    }
+                    if n >= r.first && n <= end && cursor_at(r, n) == cursor { from = .Some(n) }
                 }
             }
-            let start = from ?? end
-            let lost = from is .None || start < r.first || start > end
-            if start < r.first { start = r.first }
-            if start > end { start = end }
-            let stop = std.num.min(end, start + max)
+            // A gap is recoverable from the oldest retained position, even for a
+            // zero-sized probe. Only an explicit head() skips the entire backlog.
+            let start = from ?? r.first
+            let lost = from is .None
+            let stop = start + std.num.min(end - start, max)
             let items: Vec<Logged> = []
             for i in start..stop { items.push(Logged { event: r.items[i - r.first].clone(), cursor: cursor_at(r, i + 1) }) }
             LogPage { items, cursor: cursor_at(r, stop), lost, more: stop < end }
         }
+    }
+}
+
+priv fn append_to(mut r: Ring, event: Event, checkpoint: Option<JournalChange>) needs { LogJournal } {
+    if LogJournal.enabled() {
+        append_record(r, event, checkpoint)
+        r.writers.push(r.epoch.clone())
+    }
+    r.items.push(event.clone())
+    // Dropping half at a time keeps appends cheap.
+    if r.items.len() >= RING_SIZE * 2 {
+        let kept: Vec<Event> = []
+        for i in RING_SIZE..r.items.len() { kept.push(r.items[i].clone()) }
+        r.items = kept
+        if !r.writers.is_empty() {
+            let writers: Vec<str> = []
+            for i in RING_SIZE..r.writers.len() { writers.push(r.writers[i].clone()) }
+            r.writers = writers
+        }
+        r.first += RING_SIZE
     }
 }

@@ -180,6 +180,13 @@ priv fn control_message(body: str, message: str, now: u64) -> Outgoing {
     Outgoing { message: message.clone(), head: body.clone(), before: "", after: "", control: true, attempt: 0, since_ns: 0, due_ns: now, busy: false }
 }
 
+priv fn stamped(event: Event) -> Event needs { std.sys.Random, std.sys.Clock } {
+    let e = event.clone()
+    if e.id.is_empty() { e.id = random_id("evt_") }
+    if e.at is .None { e.at = .Some(std.sys.Clock.wall()) }
+    e
+}
+
 /// Subscriptions of this process's clients. Webhooks do not survive a restart: clients renew them
 /// before they expire, and the first renewal after a restart brings them back.
 pub bundle mcp.Events.Memory = { HookJournal.Off, Events.Backed }
@@ -194,11 +201,13 @@ pub layer Events.Backed: Events needs { HookJournal, EventLog, std.sys.Random, s
     defer drop_wakes(move woken)
 
     fn emit(event: Event) {
-        let e = event.clone()
-        if e.id.is_empty() { e.id = random_id("evt_") }
-        if e.at is .None { e.at = .Some(std.sys.Clock.wall()) }
-        EventLog.append(e)
+        EventLog.append(stamped(event))
         // One wake-up is enough however many events are waiting.
+        let _ = woken.try_send(true)
+    }
+
+    fn emit_with_checkpoint(event: Event, key: str, value: [u8]) fails { CheckpointUnavailable } {
+        EventLog.append_with_checkpoint(stamped(event), key, value)?
         let _ = woken.try_send(true)
     }
 

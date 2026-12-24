@@ -94,6 +94,7 @@ priv fn member(text: str, key: str) -> str {
 
 test "polling replays, pages and reports gaps" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, Local, Feeds } {
+        let oldest = EventLog.head()
         emit_n(0)
         let first = ask_feeds("events/poll", r#""name":"n","cursor":null"#)[0].clone()
         assert member(first, "events") == "[]" && member(first, "truncated") == "false"
@@ -108,7 +109,7 @@ test "polling replays, pages and reports gaps" {
 
         let stale = ask_feeds("events/poll", r#""name":"n","cursor":"elsewhere.5""#)[0].clone()
         assert member(stale, "truncated") == "true" && member(stale, "events") == "[]"
-        assert member(stale, "cursor") == member(rest, "cursor")
+        assert member(stale, "cursor") == oldest && member(stale, "hasMore") == "true"
     }
 }
 

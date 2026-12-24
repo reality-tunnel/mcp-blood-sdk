@@ -12,6 +12,8 @@
 
 ### New
 
+- `Events.emit_with_checkpoint` commits one [application checkpoint](docs/guide.md#saving-state-with-an-event) and its event together. Use `mcp.load_checkpoint` on restart.
+- `ToolResult.arguments_rejected()` recognizes the [metadata](docs/guide.md#tools-by-hand) the SDK sets when validation rejects tool arguments before the implementation runs.
 - `@derive(mcp.Tools)` turns a service into tools. `@derive(mcp.Schema)` generates schemas for structs and enums. Arguments arrive decoded. Test a handler directly with `Context.for_test` and `Context.close`.
 - The [stdio edition](docs/guide.md#without-the-network) needs Clock, Random, Scheduler and Stdio, with no dependency grants. `scripts/permissions.py` checks a server's permissions. The edition has its own manifest and release script.
 - [HTTP servers](docs/guide.md#http) can share a port with a fallback handler, report an assigned port before handling signals and budget open files across callers and outgoing fetches. Existing `serve` and `Server.run` keep their permission requirements.
@@ -20,6 +22,7 @@
 
 ### Reliability and performance
 
+- `EventLog.read` reports a gap and replays from the oldest retained position for unknown cursors, including after restart. On the wire a truncated poll gives a recovery cursor. Applications may see previously processed events again.
 - The client counts task status retry delays against `Waiting.most`. A lost reply no longer lets a retry start after the wait has expired. A final poll or an in-flight request can still return a result.
 - `subscriptions/listen` registers the listener before acknowledging it. Changes that arrive during the acknowledgment are queued and delivered afterward.
 - A newly parked call can no longer take a queued signal from the call already waiting for it on the same transport.

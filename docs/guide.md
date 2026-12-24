@@ -151,6 +151,8 @@ If the tools are only known when the server runs, `Handler.tools` lists them and
 | The request itself was wrong | `fail mcp.RpcError.invalid_params("...")` |
 | I need something from the user first | `.NeedInput(...)`, see [Asking for input](#asking-for-input) |
 
+Both an argument rejection and a handler’s `ToolResult.error` set `isError`. When the SDK rejects a call against the input schema or cannot decode the derived arguments, it sets `result._meta["io.github.reality-tunnel.mcp-blood-sdk/errorReason"]` to `"invalid_arguments"`. A Blood client can check `result.arguments_rejected()`. A missing marker leaves the cause unknown, especially with older servers. A server controls its own metadata, so never rely on this marker alone to decide that retrying is safe.
+
 If a tool has an `output_schema`, a result that does not match it becomes an internal error.
 
 Results can mix kinds of content. Images and audio take raw bytes:
@@ -354,11 +356,34 @@ For webhooks, replace `mcp.Webhooks.Off` with `http.DnsLookup, mcp.Webhooks.Send
 - Completed results, errors and cancellations remain visible to the original caller until the original expiry. A task asking for input keeps its open questions, earlier answers, tool state and original caller scopes. HTTP request headers are discarded. A resumed tool should check current access itself if it can change. A task queued, running or parked on I/O becomes `failed` on restart. Its external effects are unknown. Repeating it is an application decision.
 - Cursors, including a cursor issued before the first event, keep their meaning. The log drops the oldest 4,096 entries on reaching 8,192, just like the memory layer. Gaps still occur when a reader falls behind that far.
 - Webhooks keep their expiry, rotation window, backlog and retry schedule. A POST may have reached its destination just before a crash. The receiver should deduplicate by `webhook-id` before acknowledging. An unacknowledged POST may return with the same id, subject to expiry, termination and the retry policy. Pending messages have already passed subscription authorization. End subscriptions explicitly on revocation. Callback challenge limits survive, while a new subscription or renewal may have to prove its URL again.
-- Open connections, stream subscriptions, listeners and waits belong to one process. Reconnect with the last cursor. Handler state and external side effects are separate from SDK commits. A task that emitted an event can fail after the event committed.
+- Open connections, stream subscriptions, listeners and waits belong to one process. Reconnect with the last cursor. Handler state is saved only when the application checkpoints it. External side effects are separate from SDK commits. A task that emitted an event can fail after the event committed.
+
+### Saving state with an event
+
+When the application state and its event must be saved together, use `mcp.Events.emit_with_checkpoint` with `durable.Store` and `durable.Services`. The event and the new bytes for one key go into one journal transaction. The bytes stay in the store and never become event data. Ordinary `Events.emit` leaves checkpoints alone.
+
+```blood
+fn save_count(n: u64) needs { mcp.Events } fails { mcp.CheckpointUnavailable } {
+    let event = mcp.Event { name: "count.changed", data: "{}" }
+    mcp.Events.emit_with_checkpoint(event, "count", std.bytes.of_str("$n"))?
+}
+```
+
+At startup call `mcp.load_checkpoint("count")` with `mcp.Journal` provided by the same store. It returns `.None` for a missing key or `.Some(bytes)` for the latest value, including an empty value. Reserve the journal prefix `checkpoint/` for the SDK. Use a bounded set of keys. Checkpoints survive event eviction and each key keeps its latest value until replaced.
+
+Serialize application changes under your own lock. Compute the next state, commit it with the event, then publish the change in memory before releasing the lock. The memory log and layers without checkpoint support fail with `CheckpointUnavailable` before emitting. A process crash can lose the caller’s reply even after the pair committed. Check the saved state before retrying. Task completion, external writes and delivery acknowledgments have their own commits.
+
+**The pair is saved together, but not kept together.** On reaching 8,192 events the log drops the oldest 4,096, and the checkpoint stays. This needs no crash, and nothing reports it. If a checkpoint holds a queue and the events are the receipts, a job that waits long enough is still queued when its receipt is gone. Every event counts, from any part of the server, and only the newest 4,096 are certain to be there. So never let state depend on an event that can be evicted:
+
+- Put everything the state needs into the checkpoint itself, and use the event only to tell others.
+- Or keep both records as rows of your own and write them in one `mcp.Journal.commit([…])`. The log never drops those. Delete them yourself when they are done. Give your keys a prefix of your own, such as `myapp/`: the SDK uses `version`, `epoch`, `challenges`, `event/`, `hook/`, `task/` and `checkpoint/` in the same store. An event emitted afterwards is a commit of its own, and a crash in between can lose it.
+- To find out whether an event may be gone, save `mcp.EventLog.head()` from just before it was emitted. `mcp.EventLog.read(cursor, 0).lost` is true once something after that position was evicted.
 
 ### When a receiver falls behind
 
 On a shared Linux test machine, the journal kept up with our webhook recovery check at **140 events per second** (seven event types every 50 ms). At **1,400 events per second** (every 5 ms) it fell behind. A test receiver was offline while events accumulated. Once the log discarded the oldest 4,096 entries, the receiver could no longer replay those events from the SDK. These are two tested rates on one disk. Check your own workload, especially the number of subscriptions and the length of an outage.
+
+To rebuild application state, save the first `mcp.EventLog.head()` before emitting anything. On restart, `mcp.EventLog.read(cursor, limit)` returns retained events in order. Follow each page’s `cursor` while `more` is true. An unknown, evicted or rolled-back cursor sets `lost` and starts at the oldest retained event. With a zero limit the page gives just the recovery position. If `lost` is true, the retained history may be incomplete or contain events already processed. Reconcile before applying it. A missing or null cursor on the wire still starts at the head.
 
 For replayable events, **clients are told about the gap**. A poll with an evicted cursor returns `truncated: true` and a fresh cursor. A subscribed webhook receiver gets a signed `{"type":"gap","cursor":"…"}` delivery, subject to the usual retries and expiry. The SDK cannot bring back evicted data. Reconcile with the source of truth before resuming from the new cursor. `just durable` exercises both signals by keeping a real receiver offline until its cursor is evicted.
 

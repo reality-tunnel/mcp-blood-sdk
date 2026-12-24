@@ -41,8 +41,7 @@ priv fn run_tool(call: Call, options: Options, cx: Context) -> Progress needs { 
         SchemaError { reason } => fail RpcError.internal("Tool $name has an unusable input schema: $reason"),
     }
     if wrong is .Some(why) {
-        let r = ToolResult.error("Invalid arguments for $name: $why")
-        return .Result(result_with("complete", "") { mut o => put_tool_result(mut o, r)? }?)
+        return .Result(tool_answer(tool, ToolResult.invalid_arguments(name, why))?)
     }
     if wants_task && has_extension(cx, TASKS_EXTENSION) {
         if Handler.before_task(cx, name, args)? is .Some(need) { return .Result(ask(call, options, cx, need)?) }

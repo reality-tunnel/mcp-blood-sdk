@@ -7,6 +7,12 @@ writes, syncs, renames and recovery itself. A known exception is `CannotOpen`
 after a power cut leaves a hole in an unconfirmed record. This test does
 not establish that every damaged journal can reopen.
 
+The [checkpoint test](../conformance/crash/checkpoint_tests.blood) compares the
+saved version with the number and order of its events after each restart.
+It first requires that killing a writer between two separate commits can
+leave version 1 with zero events. It then exercises the atomic operation,
+allowing `CannotOpen` only for a simulated power cut.
+
 To see what a client sees after rolling back a cursor, run
 `blood build crash.main -o build/crash` and `build/crash cursors`.
 This simulates 64 power cuts on storage where syncing orders writes but

@@ -74,7 +74,7 @@ pub fn done(r: mcp.ToolResult) -> mcp.ToolReply { .Done(r.clone()) }
 /// In the words of the validator, which has let the arguments through.
 pub fn refused(tool: str, at: str, reason: str) -> mcp.ToolReply {
     let why = mcp.Mismatch { at: at.clone(), reason: reason.clone() }.text()
-    .Done(mcp.ToolResult.error("Invalid arguments for $tool: $why"))
+    .Done(mcp.ToolResult.invalid_arguments(tool, why))
 }
 
 pub fn failed(text: str) -> mcp.ToolReply { .Done(mcp.ToolResult.error(text)) }

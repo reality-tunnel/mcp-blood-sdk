@@ -209,3 +209,101 @@ test "reusing a rolled back position reports a gap and preserves earlier cursors
         }
     }
 }
+
+test "an unknown cursor after restart replays retained events with a gap" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("replay")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("log")?
+        let first: str = ""
+        provide { Store(path), mcp.EventLog.Stored } {
+            first = mcp.EventLog.head()
+            for i in 1..=3 { mcp.EventLog.append(mcp.Event { name: "move", id: "$i", data: "{}" }) }
+        }
+        provide { Store(path), mcp.EventLog.Stored } {
+            let page = mcp.EventLog.read("other.2", 2)
+            assert page.lost && page.more && page.items.len() == 2
+            assert page.items[0].event.id == "1" && page.items[1].event.id == "2"
+            let rest = mcp.EventLog.read(page.cursor, 1)
+            assert !rest.lost && !rest.more && rest.items[0].event.id == "3"
+            assert rest.cursor == mcp.EventLog.head()
+            let gap = mcp.EventLog.read("", 0)
+            assert gap.lost && gap.more && gap.items.is_empty() && gap.cursor == first
+        }
+    }
+}
+
+test "checkpoints replace one application key and leave the emitted event public" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("log")?
+        let first: str = ""
+        let event = mcp.Event { name: "changed", data: "{}" }
+        provide { Store(path), mcp.EventLog.Stored, mcp.Events.Stored } {
+            first = mcp.EventLog.head()
+            assert mcp.load_checkpoint("epoch") is .None
+            mcp.Events.emit_with_checkpoint(event, "epoch", b"private")?
+            mcp.Events.emit_with_checkpoint(event, "epoch/1", b"")?
+            mcp.Events.emit_with_checkpoint(event, "epoch", b"revised")?
+        }
+        provide { Store(path), mcp.EventLog.Stored } {
+            let .Some(value) = mcp.load_checkpoint("epoch") else { fail std.NotFound {} }
+            assert std.bytes.eq(value, "revised")
+            let .Some(empty) = mcp.load_checkpoint("epoch/1") else { fail std.NotFound {} }
+            assert empty.is_empty() && mcp.load_checkpoint("epo") is .None
+            let page = mcp.EventLog.read(first, 4)
+            assert !page.lost && !page.more && page.items.len() == 3
+            for item in page.items {
+                assert item.event.data == "{}" && item.event.meta.is_empty()
+                assert !item.event.id.is_empty() && item.event.at is .Some(_)
+            }
+        }
+    }
+}
+
+test "an unsupported checkpoint emits nothing" {
+    provide { std.sys.Host, mcp.EventLog.Memory, mcp.Events.Memory } {
+        let first = mcp.EventLog.head()
+        let event = mcp.Event { name: "changed", data: "{}" }
+        assert (try mcp.Events.emit_with_checkpoint(event, "key", b"state")) is .Err(_)
+        assert mcp.EventLog.head() == first
+    }
+}
+
+/// Whether the log still has the event with this id.
+priv fn in_log(id: str) -> bool needs { mcp.EventLog } {
+    mcp.EventLog.read("", 8_192).items.any({ item => item.event.id == id })
+}
+
+/// Queue job "first" and leave it open while `others` more jobs come and go, each
+/// saving the queue again with its own receipt. Returns the cursor before "first".
+priv fn first_job_stays_open(others: u64) -> str needs { mcp.EventLog, mcp.Events } fails { mcp.CheckpointUnavailable } {
+    let before = mcp.EventLog.head()
+    mcp.Events.emit_with_checkpoint(mcp.Event { name: "accepted", id: "first", data: "{}" }, "queue", b"first")?
+    for i in 0..others {
+        mcp.Events.emit_with_checkpoint(mcp.Event { name: "accepted", id: "$i", data: "{}" }, "queue", b"first")?
+    }
+    before
+}
+
+test "a checkpoint outlives the event it was saved with, without a crash" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("outlive")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("log")?
+        let before: str = ""
+        provide { Store(path), mcp.EventLog.Stored, mcp.Events.Stored } {
+            before = first_job_stays_open(8_190)?
+            // One event short of eviction, everything is still there.
+            assert in_log("first") && !mcp.EventLog.read(before, 0).lost
+            // An ordinary emit evicts too, and has no way to refuse.
+            mcp.Events.emit(mcp.Event { name: "other", data: "{}" })
+            assert !in_log("first") && mcp.EventLog.read(before, 0).lost
+        }
+        provide { Store(path), mcp.EventLog.Stored } {
+            let .Some(queue) = mcp.load_checkpoint("queue") else { fail std.NotFound {} }
+            assert std.bytes.eq(queue, "first") && !in_log("first") && mcp.EventLog.read(before, 0).lost
+        }
+    }
+}
