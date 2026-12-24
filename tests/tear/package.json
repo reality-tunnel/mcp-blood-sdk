@@ -1,14 +1,25 @@
 {
   "private": true,
   "type": "module",
-  "description": "Model-based tests: random orders of overlapping actions against the real programs. Property tests of the pure functions, through build/probe.",
+  "description": "Model-based tests: random orders of overlapping actions against the real programs. Property tests of the pure functions, through build/probe. `just tear` runs them side by side.",
   "scripts": {
-    "server": "tear test waits-http.tear.ts --runs 25 && tear test waits-stdio.tear.ts --runs 25 && tear test exchange.tear.ts --runs 40 && tear test connections.tear.ts --runs 40",
-    "tasks": "MCP_TASK_TTL_MS=2000 tear test tasks.tear.ts --runs 20 && MCP_TICK_MS=150 tear test events.tear.ts --runs 50 && bun races.ts && bun checks.ts stop",
-    "webhooks": "MCP_TICK_MS=50 tear test webhooks.tear.ts --runs 25 && bun checks.ts backlog && bun checks.ts challenges",
-    "client": "tear test sign-in.tear.ts --runs 200 && SOON_MS=1500 tear test pipe.tear.ts --runs 40 && tear test vault.tear.ts --runs 100",
+    "waits-http": "tear test waits-http.tear.ts --runs 25",
+    "waits-stdio": "tear test waits-stdio.tear.ts --runs 25",
+    "exchange": "tear test exchange.tear.ts --runs 40",
+    "connections": "tear test connections.tear.ts --runs 40",
+    "tasks-model": "MCP_TASK_TTL_MS=2000 tear test tasks.tear.ts --runs 20",
+    "events": "MCP_TICK_MS=150 tear test events.tear.ts --runs 50",
+    "races": "bun races.ts",
+    "stop": "bun checks.ts stop",
+    "webhooks-model": "MCP_TICK_MS=50 tear test webhooks.tear.ts --runs 25",
+    "backlog": "bun checks.ts backlog",
+    "challenges": "bun checks.ts challenges",
+    "sign-in": "tear test sign-in.tear.ts --runs 200",
+    "pipe": "SOON_MS=1500 tear test pipe.tear.ts --runs 40",
+    "vault": "tear test vault.tear.ts --runs 100",
     "properties": "node --test properties.test.ts",
-    "test": "npm run server && npm run tasks && npm run webhooks && npm run client && npm run properties"
+    "tasks": "npm run tasks-model && npm run events && npm run races && npm run stop",
+    "webhooks": "npm run webhooks-model && npm run backlog && npm run challenges"
   },
   "devDependencies": {
     "@anomaly/tear": "0.4.0",
