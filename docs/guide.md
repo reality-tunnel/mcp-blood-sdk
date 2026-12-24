@@ -218,7 +218,7 @@ provide { std.sys.Host, std.tasks.PoolTasks, durable.Store("my-state"), durable.
 
 For webhooks, replace `mcp.Webhooks.Off` with `http.DnsLookup, mcp.Webhooks.Send`, and use an HTTP authentication layer that gives each caller a stable, distinct name. Keep the same authentication policy on restart. Treat unnamed task ids like secrets. Use a separate directory for each server and trust boundary.
 
-### What comes back
+### What comes back after a process restart
 
 - Completed results, errors and cancellations remain visible to the original caller until the original expiry. A task asking for input keeps its open questions, earlier answers, tool state and original caller scopes. HTTP request headers are discarded. A resumed tool should check current access itself if it can change. A task queued, running or parked on I/O becomes `failed` on restart. Its external effects are unknown. Repeating it is an application decision.
 - Cursors, including a cursor issued before the first event, keep their meaning. The log drops the oldest 4,096 entries on reaching 8,192, just like the memory layer. Gaps still occur when a reader falls behind that far.
@@ -229,7 +229,9 @@ For webhooks, replace `mcp.Webhooks.Off` with `http.DnsLookup, mcp.Webhooks.Send
 
 Use a trusted local parent directory. The store creates the last directory with mode `0700` and refuses a symlink or group/other permission bits there. One running process owns it. Keep its whole contents private, including backups, old tables and write-ahead logs. **Data is plaintext**, including current and previous webhook signing secrets, callback URLs, task arguments, answers and results. Deletion and expiry do not securely erase historical bytes. Use encrypted storage where appropriate, restrict backup access, and rotate secrets after exposure. Stop the server before copying the directory. Restoring a backup can replay old messages and restore old grants.
 
-Blood's `kv` provides a checksummed write-ahead log. The server waits for ordered writes before acknowledging a change. This targets process crashes, including SIGKILL. Recent writes can be lost on power failure. Keep the wall clock accurate for deadlines across restarts. The server loads live records into memory at startup and keeps the usual in-memory limits. Budget extra space for log files, especially with slow webhook receivers. A storage read, decode or commit failure during service operation stops the process because the SDK cannot safely proceed with an uncertain commit. Check disk space, permissions and ownership before restarting.
+Blood's `kv` provides a checksummed write-ahead log. The server waits for ordered writes before acknowledging a change. **Recovery covers process crashes, including SIGKILL. Power loss is outside this guarantee.** On macOS an ordered write can still be in the device cache. If the store rolls back after a power cut or a backup restore, a later event can reuse a cursor position. A reader resuming there could silently skip it. Discard saved cursors and reconcile with the source of truth after a rollback. A torn write can also leave the store unable to open. Keep a tested backup.
+
+Keep the wall clock accurate for deadlines across restarts. The server loads live records into memory at startup and keeps the usual in-memory limits. Budget extra space for log files, especially with slow webhook receivers. A storage read, decode or commit failure during service operation stops the process because the SDK cannot safely proceed with an uncertain commit. Check disk space, permissions and ownership before restarting.
 
 ## Pages
 
