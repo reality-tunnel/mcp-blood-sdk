@@ -1,6 +1,7 @@
 // Single checks against the real server that are no model: each prints what it saw and ends with 1
 // if that is wrong. Run: bun checks.ts stop | threads | many | backlog | challenges
 import { execFileSync } from "node:child_process";
+import { readdirSync } from "node:fs";
 import { connect } from "node:net";
 import { control, receiver, secretOf, subscribe } from "./receiver";
 import { post } from "./rpc";
@@ -24,7 +25,7 @@ async function stop(): Promise<boolean> {
 /** Clients that leave in the middle of calls, round after round: threads and descriptors level off. */
 async function threads(): Promise<boolean> {
   const s = await startHttp();
-  const count = () => ({
+  const count = () => process.platform === "linux" ? { descriptors: readdirSync(`/proc/${s.pid}/fd`).length, threads: readdirSync(`/proc/${s.pid}/task`).length } : ({
     descriptors: execFileSync("lsof", ["-a", "-p", String(s.pid), "-d", "0-9999"]).toString().trim().split("\n").length - 1,
     threads: execFileSync("ps", ["-M", "-p", String(s.pid)]).toString().trim().split("\n").length - 1,
   });

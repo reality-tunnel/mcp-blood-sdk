@@ -170,6 +170,24 @@ model name: server tear-packages
 client-model name: client tear-packages
     npm --prefix tests/tear run {{name}}
 
+# What takes too long for every change: ten times the random orders and input, and what only shows after thousands of
+# connections. About 10 minutes. Whatever it finds is a finding, also if the next run is green
+nightly: build tear-packages events-suite
+    just nightly-models
+    RUNS=3000 npm --prefix tests/tear run properties
+    python3 scripts/client_hostile.py {{client}} $(date +%s) 60
+    npm --prefix tests/tear run threads
+    npm --prefix tests/tear run many
+    scripts/durable-mutation.sh
+    scripts/test-events-build.sh
+
+[parallel, private]
+nightly-models: (long-model "waits-http" "250") (long-model "waits-stdio" "250") (long-model "exchange" "400") (long-model "connections" "400") (long-model "tasks" "200" "MCP_TASK_TTL_MS=2000") (long-model "events" "500" "MCP_TICK_MS=150") (long-model "webhooks" "250" "MCP_TICK_MS=50") (long-model "sign-in" "2000") (long-model "pipe" "400" "SOON_MS=1500") (long-model "vault" "1000")
+
+[private]
+long-model name runs env="":
+    cd tests/tear && {{env}} npx tear test {{name}}.tear.ts --runs {{runs}}
+
 # Random input for the functions that read what others wrote
 [parallel]
 properties: probe tear-packages

@@ -14,6 +14,8 @@
     "webhooks-model": "MCP_TICK_MS=50 tear test webhooks.tear.ts --runs 25",
     "backlog": "bun checks.ts backlog",
     "challenges": "bun checks.ts challenges",
+    "threads": "bun checks.ts threads",
+    "many": "bun checks.ts many",
     "sign-in": "tear test sign-in.tear.ts --runs 200",
     "pipe": "SOON_MS=1500 tear test pipe.tear.ts --runs 40",
     "vault": "tear test vault.tear.ts --runs 100",

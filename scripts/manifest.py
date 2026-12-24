@@ -1,9 +1,15 @@
-"""Check the published manifests against their tag and the derived example against the checkout."""
+"""Check the published manifests against their tag and the derived example against the checkout, and send it the guide's
+request."""
 from pathlib import Path
 import re
 import shutil
+from socket import create_connection
 import subprocess
+import sys
 import tempfile
+import time
+
+from servers import free_port
 
 root = Path(__file__).resolve().parents[1]
 readme = (root / "README.md").read_text()
@@ -43,8 +49,22 @@ with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp)
     shutil.copytree(root / "mcp", folder / "mcp")
     shutil.copytree(root / "examples/hello", folder / "hello")
-    (folder / "hello/main.blood").write_text(http + "\n")
+    port = free_port()
+    assert "port: 3000" in http
+    (folder / "hello/main.blood").write_text(http.replace("port: 3000", f"port: {port}") + "\n")
     workspace = re.sub(r"members: \[.*?\]", 'members: ["mcp", "hello"]', (root / "workspace.blood").read_text())
     (folder / "workspace.blood").write_text(workspace)
     subprocess.run(["blood", "pkg", "lock", "--offline"], cwd=tmp, check=True)
-    subprocess.run(["blood", "check"], cwd=tmp, check=True)
+    subprocess.run(["blood", "build", "hello.main", "-o", "served"], cwd=tmp, check=True)
+    with subprocess.Popen([folder / "served"]) as server:
+        try:
+            for _ in range(200):
+                assert server.poll() is None, "the derived server ended"
+                try:
+                    create_connection(("127.0.0.1", port)).close()
+                    break
+                except ConnectionRefusedError:
+                    time.sleep(0.05)
+            subprocess.run([sys.executable, root / "scripts/guide.py", str(port)], check=True)
+        finally:
+            server.terminate()
