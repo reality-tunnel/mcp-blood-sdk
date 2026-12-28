@@ -1,6 +1,6 @@
 # Guide
 
-This guide follows the checkout. The [installation examples](../README.md#install) pin the latest release, v0.4.0. The [changelog](../CHANGELOG.md) has upgrade notes.
+This guide follows the checkout. The [installation examples](../README.md#install) pin the latest release, v0.5.0. The [changelog](../CHANGELOG.md) has upgrade notes.
 
 ## A complete server
 
@@ -626,7 +626,7 @@ From v0.4.0 on, each release has a second tag for this edition:
 ```blood
 Dep {
     name: "mcp"
-    source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "v0.4.0-stdio", path: "mcp" }
+    source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "v0.5.0-stdio", path: "mcp" }
     caps: [.Clock, .Random, .Scheduler, .Stdio]
 }
 ```
