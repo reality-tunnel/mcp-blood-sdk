@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Shows what a server and its dependencies may do, and whether the program fits that.
 
-usage: permissions.py DIR [PROGRAM] [--only Clock,Stdio,...]
+usage: permissions.py DIR [PROGRAM] [--only Clock,Stdio,...] [--nothing PROGRAM]
 
 DIR holds `package.blood`, and `package.lock` from `blood pkg lock`. What the lock says is what the compiler holds each
 package from outside to. The server's own code has no such list: it may use what its `main` provides, so that is shown.
@@ -25,9 +25,10 @@ IMPORTS = {
 }
 KIND = {name: cap for cap, names in IMPORTS.items() for name in names.split()}
 # What Blood's runtime imports for every program, even one that may do nothing. `open` puts `/dev/null` in the place of
-# a standard stream that is closed, and on Linux reads `/proc/self`. On macOS, `kill` tells the program itself that the
-# window may have changed after it was suspended. A use of the same functions by a package is hidden by this.
-RUNTIME = {"open", "kill"} if sys.platform == "darwin" else {"open"}
+# a standard stream that is closed, and on Linux reads `/proc/self`. `kill` tells the program itself that the window may
+# have changed while it was suspended. A use of the same functions by a package is hidden by this. `--nothing` finds out
+# what it is for the Blood at hand.
+RUNTIME = {"open", "kill"}
 # What each layer of the system gives. `Host` is all of them.
 LAYERS = {
     "Net": "Net", "Unix": "Net", "Dns": "Net", "Fs": "Fs", "TlsRoots": "Fs", "Process": "Process", "Signals": "Process",
@@ -104,6 +105,7 @@ def main():
     parser.add_argument("directory", type=pathlib.Path)
     parser.add_argument("program", nargs="?")
     parser.add_argument("--only")
+    parser.add_argument("--nothing", help="a program that does nothing, built with the same Blood")
     args = parser.parse_args()
     if not all((args.directory / name).is_file() for name in ("package.blood", "package.lock")):
         parser.error("pass a package directory with package.blood and package.lock after running blood pkg lock")
@@ -126,11 +128,12 @@ def main():
             wrong.append(f"more than expected is allowed: {show(extra)}")
     if args.program:
         names = imported(args.program)
+        runtime = imported(args.nothing) if args.nothing else RUNTIME
         print("\nThe program imports, from the system:")
         for cap in IMPORTS:
             these = sorted(n for n in names if KIND.get(n) == cap)
-            print(f"  {cap:<8} {' '.join(n + ' (the runtime)' * (n in RUNTIME) for n in these) or 'nothing'}")
-            extra = [n for n in these if n not in RUNTIME]
+            print(f"  {cap:<8} {' '.join(n + ' (the runtime)' * (n in runtime) for n in these) or 'nothing'}")
+            extra = [n for n in these if n not in runtime]
             if extra and cap not in allowed and not c_code:
                 wrong.append(f"nobody may use {cap}, but the program imports {' '.join(extra)}")
         around = sorted(names & {"dlsym", "syscall"})

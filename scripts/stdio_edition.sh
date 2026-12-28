@@ -56,7 +56,12 @@ server() {
   blood check
   blood build quiet.main -o ./quiet
   python3 "$root/tests/stdio/calls.py" ./quiet
-  python3 "$root/scripts/permissions.py" . ./quiet --only Clock,Random,Scheduler,Stdio
+  # What Blood's runtime imports by itself differs between systems and versions, so a program that does nothing says it.
+  mkdir -p "$work/nothing"
+  echo 'Package { name: "nothing" }' > "$work/nothing/package.blood"
+  printf 'namespace nothing\n\npub fn main() {}\n' > "$work/nothing/main.blood"
+  (cd "$work/nothing" && blood build nothing.main -o ./nothing)
+  python3 "$root/scripts/permissions.py" . ./quiet --only Clock,Random,Scheduler,Stdio --nothing "$work/nothing/nothing"
 
   # A handler with enough state once passed blood check and failed native
   # lowering at the webhook fork, even with events and tasks turned off.
