@@ -31,50 +31,123 @@ test "stopping early cancels by id, and the late answer is not mistaken for anot
     }
 }
 
-test "a subscription may be silent for longer than other requests" {
-    provide { std.sys.Host, Offline, App.Quiet } {
-        let c = shell(r#"read a
-            echo '{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":1}}}'
-            sleep 0.6
-            echo '{"jsonrpc":"2.0","id":1,"result":{}}'
-            read b
-            sleep 5"#, 300)?
-        let notes: u64 = 0
-        let feed = try follow(c, "subscriptions/listen", "{}", [], Limits {}) { _name, _v =>
-            notes += 1
-            true
-        }
-        let other = try send(c, "x", "{}", [])
-        Client.close(move c)
-        assert feed.is_ok() && notes == 1
-        assert if other is .Err(e) { e.message().contains("300 ms") } else { false }
+/// Opens request 1 of a client without a program. Somebody else seems to lead, so all that arrives is what a test
+/// routes, and the only time that passes is that of `std.sys.Clock.Test`.
+priv fn opened(c: Client, bell: std.sync.Channel<bool>, feed: bool) {
+    c.pipe.table.with { mut t =>
+        let _ = pipe_enter(mut t, "1", "line\n", feed, bell.sink())
+        t.led = true
     }
 }
 
-priv fn answered(c: Client, running: std.sync.Latch) -> bool needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random } {
+priv fn arrives(c: Client, line: str) { c.pipe.table.with { mut t => pipe_route(mut t, std.json.Value.parse(line) ?? .Null, line.len(), 1_000) } }
+
+priv fn no_program() -> Client { Client.new(Config { info: mcp.Implementation { name: "test", version: "1" } }) }
+
+test "whatever the server says puts off the limit on silence" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Test } {
+        let c = no_program()
+        let bell = std.sync.Channel.new<bool>(1)
+        opened(c, bell, false)
+        arrives(c, progress_of("1"))
+        let notes: u64 = 0
+        let got = try converse(c, "1", "x", bell, Patience { quiet_ms: 20, total_ms: 0 }) { _id, _name, _v =>
+            notes += 1
+            std.sys.Clock.Test.advance(std.time.millis(18))
+            // After the fifth it is silent, and each look at the clock takes 1 ms.
+            if notes < 5 { arrives(c, progress_of("1")) } else { std.sys.Clock.Test.set_step(std.time.millis(1)) }
+            true
+        }
+        let took = std.sys.Clock.Test.reading()
+        Client.close(move c)
+        std.sync.Channel.release(move bell)
+        assert notes == 5
+        assert if got is .Err(e) { e.message().contains("said nothing about x for 20 ms") } else { false }
+        assert took >= (5 * 18 + 20) * MS && took < (5 * 18 + 30) * MS
+    }
+}
+
+test "a server that never stops talking does not put off the limit on the whole" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Test } {
+        let c = no_program()
+        let bell = std.sync.Channel.new<bool>(1)
+        opened(c, bell, false)
+        arrives(c, progress_of("1"))
+        let notes: u64 = 0
+        let got = try converse(c, "1", "x", bell, Patience { quiet_ms: 20, total_ms: 50 }) { _id, _name, _v =>
+            notes += 1
+            std.sys.Clock.Test.advance(std.time.millis(10))
+            // The next is there before anybody waits for it. The end is only so that a mistake does not hang.
+            if notes < 100 { arrives(c, progress_of("1")) } else { std.sys.Clock.Test.set_step(std.time.millis(1)) }
+            true
+        }
+        Client.close(move c)
+        std.sync.Channel.release(move bell)
+        assert notes == 5
+        assert if got is .Err(e) { e.message().contains("took longer than 50 ms for x") } else { false }
+    }
+}
+
+priv fn is_waiting(c: Client) -> bool { c.pipe.table.with({ mut t => t.slots.len_linear() == 1 && t.slots[0].waiting }) }
+
+/// Until the request waits for the next message, or is over.
+priv fn until_waiting(c: Client, ended: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    while !is_waiting(c) && ended.load(.Acquire) == 0 { pause(1) }
+}
+
+test "a subscription may be silent for longer than other requests" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let c = no_program()
+        let bell = std.sync.Channel.new<bool>(1)
+        opened(c, bell, true)
+        arrives(c, "{\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":1}}}")
+        // 1 once it ended well, and 2 if it gave up
+        let ended = std.sync.Atomic.new<u64>(0)
+        let patient = false
+        scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let got = try converse(c, "1", "subscriptions/listen", bell, Patience { quiet_ms: 300, total_ms: 0 }) { _id, _name, _v => true }
+                ended.store(if got is .Ok(_) { 1 } else { 2 }, .Release)
+            }
+            until_waiting(c, ended)
+            std.sys.Clock.Test.advance(std.time.seconds(3600))
+            // It looks at the clock again, and goes back to waiting.
+            c.pipe.table.with { mut t => t.slots[0].waiting = false }
+            let _ = bell.try_send(true)
+            until_waiting(c, ended)
+            patient = ended.load(.Acquire) == 0
+            arrives(c, "{\"id\":1,\"result\":{}}")
+            t.join_ok()
+        }
+        Client.close(move c)
+        std.sync.Channel.release(move bell)
+        assert patient && ended.load(.Acquire) == 1
+    }
+}
+
+/// Whether the request ended because its task was cancelled.
+priv fn gave_up(c: Client, running: std.sync.Latch) -> bool needs { http.Client, App, Browser, Vault, std.sys.Clock, std.sys.Random } {
     let got = try follow(c, "x", "{}", [], Limits {}) { _name, _v =>
         running.count_down()
         true
     }
-    got.is_ok()
+    if got is .Err(e) { e.message().contains("the request was cancelled") } else { false }
 }
 
 test "a cancelled task stops waiting" {
     provide { std.sys.Host, std.tasks.PoolTasks, Offline, App.Quiet } {
         let c = shell(r#"read a
             echo '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1}}'
-            read b
-            sleep 5"#)?
+            read b"#, 60_000)?
         let running = std.sync.Latch.new(1)
-        let began = std.sys.Clock.now()
+        let cancelled = std.sync.Atomic.new<u64>(0)
         scope {
-            let t: std.tasks.Task<bool, std.tasks.NoError> = fork { answered(c, running) }
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { if gave_up(c, running) { cancelled.store(1, .Release) } }
             running.wait()
             t.cancel()
         }
-        let took = std.sys.Clock.now() - began
         Client.close(move c)
-        assert took < 2_000 * MS
+        assert cancelled.load(.Acquire) == 1
     }
 }
 

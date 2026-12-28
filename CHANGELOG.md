@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Needs Blood 0.0.25. Install it with `blood toolchain install 0.0.25`, and run `blood pkg update`.
+- A local server that never stops sending notifications no longer keeps a request going past `Config.total` or `Limits.total`.
 
 ## 0.4.0 (2026-12-24)
 

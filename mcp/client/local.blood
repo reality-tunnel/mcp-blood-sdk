@@ -166,7 +166,7 @@ priv fn post_local(c: Client, method: str, params: str, patience: Patience, each
         std.sync.Channel.release(move bell)
         fail why
     }
-    let got = try c.converse(id, method, bell, patience, each)
+    let got = try converse(c, id, method, bell, patience, each)
     leave_pipe(c.pipe, id, c.config.max_message, if got is .Err(_) { "The client gave up waiting" } else { "The client has what it needs" })
     std.sync.Channel.release(move bell)
     match move got {
@@ -175,7 +175,9 @@ priv fn post_local(c: Client, method: str, params: str, patience: Patience, each
     }
 }
 
-priv fn Client.converse(c: Client, id: str, method: str, bell: std.sync.Channel<bool>, patience: Patience, each: |str, str, std.json.Value| -> bool) -> Reply
+priv fn too_long(method: str, patience: Patience) -> Failure { .Network("the server took longer than ${patience.total_ms} ms for $method") }
+
+priv fn converse(c: Client, id: str, method: str, bell: std.sync.Channel<bool>, patience: Patience, each: |str, str, std.json.Value| -> bool) -> Reply
     needs { std.sys.Clock }
     fails { Failure }
 {
@@ -190,7 +192,7 @@ priv fn Client.converse(c: Client, id: str, method: str, bell: std.sync.Channel<
         let mails = next_mails(c.pipe, id, bell, c.config.max_message, sooner(silent, end))
         if mails.is_empty() {
             if std.tasks.scope_cancelled() { fail .Network("the request was cancelled") }
-            if end != 0 && std.sys.Clock.now() >= end { fail .Network("the server took longer than ${patience.total_ms} ms for $method") }
+            if end != 0 && std.sys.Clock.now() >= end { fail too_long(method, patience) }
             fail .Network("the server said nothing about $method for $quiet ms")
         }
         for m in move mails {
@@ -203,6 +205,8 @@ priv fn Client.converse(c: Client, id: str, method: str, bell: std.sync.Channel<
                 }
             }
         }
+        // A server that never stops talking always has mail here, so waiting alone would not notice.
+        if end != 0 && std.sys.Clock.now() >= end { fail too_long(method, patience) }
         // Until it is acknowledged, other messages buy a subscription no more time.
         if listens && !agreed { continue }
         // Once it runs, it is quiet when nothing changes. If the server is gone, the pipe says so.
