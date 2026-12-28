@@ -55,7 +55,7 @@ def main():
             "a chunk without its line end": b"5\r\nhelloXX0\r\n\r\n",
         }
         for name, tail in cases.items():
-            got = raw(port, chunked + tail, wait=3)
+            got = raw(port, chunked + tail, wait=5)
             check(f"{name} is refused, and the server lives", status_of(got) in (0, 400, 413, 431) and well(), got[:50])
 
         noise = 0

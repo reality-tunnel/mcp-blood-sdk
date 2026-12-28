@@ -100,7 +100,7 @@ const client = host<App, Act, string, Snap>({
         if (at > 0) app.ended[l.slice(0, at)] = (app.ended[l.slice(0, at)] ? app.ended[l.slice(0, at)] + " AGAIN " : "") + l.slice(at + 1);
       }
     });
-    if (!(await until(() => ready, 5000))) throw new Error("the client did not start");
+    if (!(await until(() => ready, 30_000))) throw new Error("the client did not start");
     return app;
   },
   async act(app, a) {
@@ -109,7 +109,7 @@ const client = host<App, Act, string, Snap>({
     if (a.op === "revoke") app.fake.revoke();
     if (a.op === "deny") app.fake.denied = true;
     if (a.op === "allow") app.fake.denied = false;
-    if (a.op === "settle") await until(() => Object.keys(app.ended).length >= app.asked, 5000);
+    if (a.op === "settle") await until(() => Object.keys(app.ended).length >= app.asked, 30_000);
     return "";
   },
   observe: ({ fake, ended, asked, client }) => ({
@@ -117,7 +117,7 @@ const client = host<App, Act, string, Snap>({
   }),
   async close(app) {
     app.client.stdin!.end();
-    const code = await Promise.race([ended(app.client), pause(8000).then(() => "nothing: it hangs")]);
+    const code = await Promise.race([ended(app.client), pause(30_000).then(() => "nothing: it hangs")]);
     app.client.kill("SIGKILL");
     app.fake.server.closeAllConnections();
     app.fake.server.close();

@@ -88,7 +88,7 @@ const server = host<Live, Act, string, Snap>({
       l.sockets[a.conn] = null;
       await pause(8);
     } else if (a.op === "settle") {
-      await until(() => l.sockets.every((c, i) => !c || l.got[i].length >= l.asked[i]), 4000);
+      await until(() => l.sockets.every((c, i) => !c || l.got[i].length >= l.asked[i]), 30_000);
       await pause(30);
     } else {
       for (let i = 0; i < CONNS; i++) { l.sockets[i]?.destroy(); l.sockets[i] = null; }

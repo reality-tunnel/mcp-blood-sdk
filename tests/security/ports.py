@@ -10,12 +10,12 @@ from probe import body_of, post, status_of
 for sig in (signal.SIGINT, signal.SIGTERM):
     with subprocess.Popen([sys.argv[1], "0"], stdout=subprocess.PIPE) as server:
         try:
-            assert select.select([server.stdout], [], [], 5)[0], "no bound port reported"
+            assert select.select([server.stdout], [], [], 60)[0], "no bound port reported"
             port = int(server.stdout.readline())
             assert port > 0
             assert status_of(post(port, body_of(1, "tools/list"), authorization="Bearer alice")) == 200
             server.send_signal(sig)
-            assert server.wait(5) == 0
+            assert server.wait(60) == 0
         finally:
             if server.poll() is None:
                 server.kill()

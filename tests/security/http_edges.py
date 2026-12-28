@@ -64,11 +64,11 @@ def main():
             "a bare line feed": f"Content-Length: {len(data)}\nX: y\r\n\r\n",
         }
         for name, tail in smuggle.items():
-            got = raw(port, head.encode() + tail.encode() + data, wait=3)
+            got = raw(port, head.encode() + tail.encode() + data)
             check(f"{name} is refused", status_of(got) in (400, 411, 413, 501), got[:60])
-        got = raw(port, (head + "Content-Length: 0\r\n" + "X-Pad: a\r\n" * 5000 + "\r\n").encode(), wait=3)
+        got = raw(port, (head + "Content-Length: 0\r\n" + "X-Pad: a\r\n" * 5000 + "\r\n").encode())
         check("too many headers are refused", status_of(got) in (400, 431), got[:60])
-        got = raw(port, (head + "X-Pad: " + "a" * 70000 + "\r\n\r\n").encode(), wait=3)
+        got = raw(port, (head + "X-Pad: " + "a" * 70000 + "\r\n\r\n").encode())
         check("a huge header is refused", status_of(got) in (400, 431), got[:60])
         got = post(port, body, headers={"Mcp-Method": "tools/list\x00"}, authorization=auth)
         check("a NUL in a header is refused", status_of(got) == 400, got[:60])

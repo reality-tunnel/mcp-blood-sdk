@@ -62,7 +62,7 @@ def arrivals(socks, seconds):
 
 def subscribe(port, url, who="mallory"):
     body = body_of(1, "events/subscribe", meta=EVENTS, name="private.note", arguments={}, delivery={"mode": "webhook", "url": url, "secret": SECRET})
-    return json_of(post(port, body, authorization=f"Bearer {who}", wait=15))
+    return json_of(post(port, body, authorization=f"Bearer {who}"))
 
 
 def main():
@@ -100,7 +100,7 @@ def main():
             check(f"refused, and never called: {url}", refused and came == 0, (came, got))
         # What a tool fetches while it waits is often chosen by a model.
         for url in dict.fromkeys(inward):
-            got = json_of(post(server.port, body_of(1, "tools/call", name="fetch", arguments={"urls": [url]}), authorization="Bearer mallory", wait=15))
+            got = json_of(post(server.port, body_of(1, "tools/call", name="fetch", arguments={"urls": [url]}), authorization="Bearer mallory"))
             came = arrivals(socks, 0.3)
             said = got["result"]["content"][0]["text"] if got and "result" in got else ""
             check(f"not fetched: {url}", said.startswith("failed") and came == 0, (came, got))

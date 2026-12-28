@@ -49,7 +49,7 @@ const server = host<App, Act, string, Snap>({
     }
     if (a.op === "drain") {
       const c = app.conns[a.conn];
-      if (c) await until(() => c.got.length >= c.asked.length || c.closed, 10_000);
+      if (c) await until(() => c.got.length >= c.asked.length || c.closed, 30_000);
       await pause(3);
       return "";
     }
@@ -69,7 +69,7 @@ const server = host<App, Act, string, Snap>({
     // Whatever the others do, a new client is served at once.
     const id = `probe${performance.now()}`;
     app.server.ask(call(id, "greet", { name: "p" }));
-    const fine = await until(() => app.server.answers.has(id), 2000);
+    const fine = await until(() => app.server.answers.has(id), 30_000);
     app.server.cancel(id);
     const conns = app.conns.map((c) => c && { asked: [...c.asked], got: [...c.got], texts: { ...c.texts }, progress: { ...c.progress }, closed: c.closed, broken: c.broken });
     return { conns, alive: app.server.alive, fine };

@@ -91,7 +91,8 @@ class Issuer(ThreadingHTTPServer):
     def __init__(self, *keys, **change):
         super().__init__(("127.0.0.1", 0), Handler)
         self.base = f"http://127.0.0.1:{self.server_port}"
-        self.jwks, self.asked, self.down, self.slow = [k.jwk for k in keys], [], False, 0
+        self.jwks, self.asked, self.down, self.free = [k.jwk for k in keys], [], False, threading.Event()
+        self.free.set()
         self.about = {"issuer": self.base, "jwks_uri": self.base + "/keys", **change}
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -109,7 +110,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         s = self.server
         s.asked.append(self.path)
-        time.sleep(s.slow)
+        s.free.wait(60)
         v = {"/.well-known/oauth-authorization-server": s.about, "/keys": {"keys": s.jwks}}.get(self.path)
         data = json.dumps(v).encode()
         self.send_response(503 if s.down else 200 if v else 404)
@@ -214,10 +215,16 @@ def test_tokens():
         check("clients learn where to sign in", doc["resource"] == HERE and doc["authorization_servers"] == [issuer.base] and "notes:write" in doc["scopes_supported"], got)
         check("unknown keys do not make it fetch again and again", issuer.asked.count("/keys") <= 2, issuer.asked)
 
-        short = issuer.token(es, exp=now + (int(time.time()) - now) - 3)
-        first = status_of(ask(port, short))
-        time.sleep(3)
-        check("a token that was good once still ends", first == 200 and status_of(ask(port, short)) == 401, first)
+        # Five seconds of leeway, and however long it takes to ask.
+        for life in (0, 5, 20):
+            short = issuer.token(es, exp=int(time.time()) + life)
+            first = status_of(ask(port, short))
+            if first == 200:
+                break
+        end = time.time() + 60
+        while (then := status_of(ask(port, short))) == 200 and time.time() < end:
+            time.sleep(0.2)
+        check("a token that was good once still ends", first == 200 and then == 401, (first, then))
         check("the server is still running", server.alive())
     finally:
         server.stop()
@@ -249,25 +256,26 @@ def test_made_up_keys():
         good = issuer.token(key)
         first = status_of(ask(server.port, good))
         time.sleep(31)
-        issuer.slow = 3
+        # From here on the keys do not come before the test says so.
+        issuer.free.clear()
         made_up = issuer.token(key, head={"kid": "made up"})
-        took = []
+        done = []
 
         def call(token):
-            start = time.time()
-            status = status_of(ask(server.port, token, scheme="Bearer"))
-            took.append((status, time.time() - start))
+            done.append(status_of(ask(server.port, token, scheme="Bearer")))
 
         threads = [threading.Thread(target=call, args=(made_up,)) for _ in range(30)]
         [t.start() for t in threads]
-        time.sleep(0.5)
-        start = time.time()
+        end = time.time() + 60
+        while len(done) < 29 and time.time() < end:
+            time.sleep(0.01)
         ok = status_of(ask(server.port, issuer.token(key, sub="carol")))
-        waited = time.time() - start
+        early = len(done)
+        issuer.free.set()
         [t.join() for t in threads]
-        slow = sum(1 for _, s in took if s > 1)
-        check("made-up tokens hold up one thread at most", first == 200 and slow <= 1 and ok == 200 and waited < 1, (first, slow, ok, waited))
+        check("made-up tokens hold up one thread at most", first == 200 and early >= 29 and ok == 200, (first, early, ok))
     finally:
+        issuer.free.set()
         server.stop()
 
 

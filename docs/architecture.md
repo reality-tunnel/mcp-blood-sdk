@@ -114,7 +114,7 @@ It is done this way because of what Blood 0.0.21 allows. A package from outside 
 - **See it fail first.** Plant the bug that a new test, model or script is for in a copy.
 - **No fixed ports.** The conformance server and `gate` take port 0 and say which port they got once it is bound: `scripts/servers.py`, `scripts/server.sh`, `Server` in `tests/security/probe.py` and `startHttp` in `tests/tear/server.ts` read it. A program that cannot do that gets a port from `free_port()`, which keeps other tests away from it. This is why several suites can run on one machine.
 - **Wait for what you need, with a limit.** A fixed pause is right only if nothing must happen meanwhile, or if the time is what is tested.
-- **A limit on time must tell a mistake from a busy machine.** Measure often enough and allow for a few slow ones, as `tests/stdio/calls.py` does with its signals. A limit against hanging can be long.
+- **No check may depend on how fast the machine is.** Time limits are tested on `std.sys.Clock.Test`, which only the test moves. That something holds nobody up is shown by holding it open meanwhile, as `Upstream.held` in `scripts/e2e.py` does. If a clock is all there is, the mistake must take many times longer than the limit. A limit against hanging can be long.
 - **Run side by side what waits.** `together()` in `scripts/together.py` runs the parts of a script at the same time and says how long each took. A part needs servers and files of its own.
 - **A failure under load is a finding until it is explained.** One of them was a change notification that the SDK lost.
 

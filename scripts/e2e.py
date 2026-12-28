@@ -2,6 +2,9 @@
 """Checks the transports against a real process: what the conformance suite does not cover.
 
 usage: e2e.py path/to/conformance-server [http | stdio]
+
+No check may depend on how fast the machine is. That something does not hold others up is shown by holding it open for as
+long as the others take (`Upstream.held`), and not by a clock. `PATIENCE` is only against what hangs.
 """
 
 import asyncio
@@ -22,6 +25,7 @@ META = {
     "io.modelcontextprotocol/clientCapabilities": {},
 }
 failures = []
+PATIENCE = 60
 
 
 def check(name, ok, detail=""):
@@ -40,7 +44,7 @@ class Http:
 
     def __init__(self, port):
         self.port = port
-        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=PATIENCE)
         self.buf = b""
 
     def head(self, body, **extra):
@@ -250,14 +254,12 @@ def test_events(port):
 
 def test_tasks(port):
     c = Http(port)
-    _, r = c.ask(message(1, "tools/call", name="slow_compute", arguments={"seconds": 1}, meta=TASKS))
+    _, r = c.ask(message(1, "tools/call", name="slow_compute", arguments={"seconds": 3}, meta=TASKS))
     id = r["result"]["taskId"]
-    for _ in range(40):
-        _, r = c.ask(message(2, "tasks/get", taskId=id, meta=TASKS), **{"Mcp-Name": id})
-        if "statusMessage" in r["result"]:
-            break
-        time.sleep(0.02)
-    check("progress becomes the task's status message", " of 20" in r["result"].get("statusMessage", ""), r)
+    look = lambda: c.ask(message(2, "tasks/get", taskId=id, meta=TASKS), **{"Mcp-Name": id})[1]
+    until(lambda: "statusMessage" in look()["result"])
+    r = look()
+    check("progress becomes the task's status message", " of 60" in r["result"].get("statusMessage", ""), r)
     w = Http(port)
     w.send(message("t", "subscriptions/listen", notifications={"taskIds": [id, "unknown"]}, meta=TASKS))
     w.response()
@@ -274,26 +276,29 @@ def test_tasks(port):
 def test_cancel(port):
     watcher, _ = listen(port, "w", resourceSubscriptions=["test://cancelled"])
     c = Http(port)
-    c.send(message(1, "tools/call", name="test_wait_for_cancel", arguments={}))
-    time.sleep(0.2)
-    start = time.time()
+    c.send(message(1, "tools/call", name="test_wait_for_cancel", arguments={}, meta={"progressToken": "p"}))
+    # It says so when it runs. Only a tool that was cancelled tells the watcher.
+    c.response()
+    c.event()
     c.close()
     r = watcher.event()
-    check("a disconnect cancels the running tool", r["params"]["uri"] == "test://cancelled" and time.time() - start < 1, r)
+    check("a disconnect cancels the running tool", r["params"]["uri"] == "test://cancelled", r)
     watcher.close()
 
 
 class Upstream:
-    """A slow service for tools to call. `/PATH?ms=N` answers after N ms. Counts clients that hang up."""
+    """A slow service for tools to call. `/PATH?ms=N` answers after N ms, and `/held...` after `release`. Counts clients
+    that hang up."""
 
     def __init__(self):
         self.port = 0
-        self.calls = self.hangups = self.connections = 0
+        self.calls = self.hangups = self.connections = self.waiting = 0
         started = threading.Event()
         threading.Thread(target=lambda: asyncio.run(self.serve(started)), daemon=True).start()
         started.wait()
 
     async def serve(self, started):
+        self.loop, self.gate = asyncio.get_running_loop(), asyncio.Event()
         server = await asyncio.start_server(self.client, "127.0.0.1", 0, backlog=2048)
         self.port = server.sockets[0].getsockname()[1]
         started.set()
@@ -307,7 +312,14 @@ class Upstream:
                 path = head.split()[1].decode()
                 ms = int(path.split("ms=")[1]) if "ms=" in path else 0
                 gone = asyncio.create_task(reader.read(1))
-                await asyncio.wait([gone], timeout=ms / 1000)
+                if path.startswith("/held"):
+                    freed = asyncio.create_task(self.gate.wait())
+                    self.waiting += 1
+                    await asyncio.wait([gone, freed], return_when=asyncio.FIRST_COMPLETED)
+                    self.waiting -= 1
+                    freed.cancel()
+                else:
+                    await asyncio.wait([gone], timeout=ms / 1000)
                 if gone.done():
                     self.hangups += 1
                     break
@@ -327,11 +339,28 @@ class Upstream:
     def url(self, path, ms=0):
         return f"http://127.0.0.1:{self.port}/{path}?ms={ms}"
 
+    def held(self, count):
+        """Whether so many requests are being held at the same time."""
+        return until(lambda: self.waiting >= count)
+
+    def release(self):
+        """Answers all that are held. Those that come afterwards are held again."""
+        async def pulse():
+            self.gate.set()
+            self.gate = asyncio.Event()
+        asyncio.run_coroutine_threadsafe(pulse(), self.loop).result()
+
     def saw_hangup(self, before):
-        end = time.time() + 1.5
-        while self.hangups == before and time.time() < end:
-            time.sleep(0.02)
-        return self.hangups > before
+        return until(lambda: self.hangups > before)
+
+
+def until(ok):
+    end = time.monotonic() + PATIENCE
+    while not ok():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.01)
+    return True
 
 
 def wait_for(id, meta={}, **arguments):
@@ -347,12 +376,12 @@ def test_waits(port):
     c = Http(port)
     start = time.time()
     _, r = c.ask(wait_for(1, ms=100))
-    check("a handler can sleep without a thread", text(r) == "slept" and 0.1 <= time.time() - start < 0.4, (r, time.time() - start))
+    check("a handler can sleep without a thread", text(r) == "slept" and time.time() - start >= 0.1, (r, time.time() - start))
     _, r = c.ask(wait_for(2, ms=20, urls=[up.url("a", 50), up.url("missing"), up.url("b")]))
     check("results come in the order they were asked for", text(r) == "slept\n200 /a\n404 /missing\n200 /b", r)
     _, r = c.ask(wait_for(3))
     check("waiting for nothing answers at once", text(r) == "", r)
-    _, r = c.ask(wait_for(4, urls=[up.url("late", 3000), up.url("a")], timeout=200))
+    _, r = c.ask(wait_for(4, urls=[up.url("held-late"), up.url("a")], timeout=3000))
     check("a timeout keeps what did arrive", text(r) == "failed: Timed out\n200 /a", r)
     # Nobody listens on the first. A socket that is bound and does not listen would not do: macOS lets callers hang.
     _, r = c.ask(wait_for(5, urls=[f"http://127.0.0.1:{free_port()}/", "nonsense", up.url("huge")]))
@@ -368,11 +397,14 @@ def test_waits(port):
 
     c.send(message(9, "tools/call", name="wait_twice", arguments={"ms": 100}, meta={"progressToken": "p"}))
     _, headers, _ = c.response()
-    first, start = c.event(), time.time()
-    second, early = c.event(), time.time() - start
-    third, end = c.event(), c.event()
+    first, second, third, end = c.event(), c.event(), c.event(), c.event()
     good = [first["params"]["progress"], second["params"]["progress"], third.get("id"), end] == [1, 2, 9, None]
-    check("a tool can wait twice and report progress between", good and text(third) == "two" and early < 0.25, (first, second, third, early))
+    check("a tool can wait twice and report progress between", good and text(third) == "two", (first, second, third))
+    slow = Http(port)
+    slow.send(message(9, "tools/call", name="wait_twice", arguments={"ms": 10 * PATIENCE * 1000}, meta={"progressToken": "p"}))
+    slow.response()
+    check("progress is sent while the tool still waits", slow.event()["params"]["progress"] == 1)
+    slow.close()
     check("the connection survives a wait", c.ask(message(10, "tools/list"))[1]["id"] == 10)
 
     def signal_tool(id, name, value):
@@ -406,40 +438,57 @@ def test_waits(port):
     other.close()
 
     before = up.hangups
-    w.send(wait_for(3, urls=[up.url("abandoned", 5000)]))
-    time.sleep(0.2)
+    w.send(wait_for(3, urls=[up.url("held-abandoned")]))
+    up.held(1)
     w.close()
     check("a disconnect gives up the request behind it", up.saw_hangup(before))
 
-    start = time.time()
-    _, r = c.ask(wait_for(13, meta=TASKS, urls=[up.url("t", 300)]))
+    # The caller has its task although what the task waits for does not come before `release`.
+    _, r = c.ask(wait_for(13, meta=TASKS, urls=[up.url("held-task")]))
     id = r["result"]["taskId"]
-    quick = time.time() - start
-    time.sleep(0.6)
-    _, r = c.ask(message(14, "tasks/get", taskId=id, meta=TASKS), **{"Mcp-Name": id})
-    check("a task can wait", quick < 0.2 and r["result"]["status"] == "completed" and text(r["result"]) == "200 /t", r)
+    look = lambda: c.ask(message(14, "tasks/get", taskId=id, meta=TASKS), **{"Mcp-Name": id})[1]["result"]
+    held = up.held(1) and look()["status"] == "working"
+    up.release()
+    until(lambda: look()["status"] != "working")
+    r = look()
+    check("a task can wait", held and r["status"] == "completed" and text(r) == "200 /held-task", (held, r))
     before = up.hangups
-    _, r = c.ask(wait_for(15, meta=TASKS, urls=[up.url("t", 5000)]))
+    _, r = c.ask(wait_for(15, meta=TASKS, urls=[up.url("held-task")]))
     id = r["result"]["taskId"]
-    time.sleep(0.2)
+    up.held(1)
     c.ask(message(16, "tasks/cancel", taskId=id, meta=TASKS), **{"Mcp-Name": id})
     check("cancelling a task gives up its request", up.saw_hangup(before))
 
     crowd = [Http(port) for _ in range(1000)]
-    start = time.time()
     for i, k in enumerate(crowd):
-        k.send(wait_for(i, ms=1000) if i % 2 else wait_for(i, urls=[up.url(str(i), 1000)]))
-    sent = time.time() - start
+        k.send(wait_for(i, ms=1000) if i % 2 else wait_for(i, urls=[up.url(f"held-{i}")]))
+    # More than there are threads, and none of them can end yet.
+    together = up.held(500)
+    check("calls that wait hold nobody up", together and c.ask(message(17, "tools/list"))[1]["id"] == 17, up.waiting)
+    up.release()
     ok = 0
     for i, k in enumerate(crowd):
         r = json.loads(k.response()[2])
-        ok += r["id"] == i and text(r) == ("slept" if i % 2 else f"200 /{i}")
-    took = time.time() - start
-    check("1000 calls wait at once", ok == 1000 and took < sent + 2.5, (ok, sent, took))
+        ok += r["id"] == i and text(r) == ("slept" if i % 2 else f"200 /held-{i}")
+    check("1000 calls wait at once", ok == 1000 and together, (ok, together))
     again = sum(k.ask(message(i, "tools/list"))[1]["id"] == i for i, k in enumerate(crowd))
     check("their connections go on", again == 1000, again)
     for k in crowd:
         k.close()
+
+
+def is_closed(sock):
+    """Whether the server has said something or hung up. Not with `select`, which takes no descriptor above 1024."""
+    sock.setblocking(False)
+    try:
+        sock.recv(1, socket.MSG_PEEK)
+        return True
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+    finally:
+        sock.settimeout(PATIENCE)
 
 
 def test_crowd(port):
@@ -452,9 +501,10 @@ def test_crowd(port):
     for c in crowd[:600]:
         c.sock.sendall(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-")
     c = Http(port)
-    start = time.time()
     status = c.ask(message(1, "tools/list"))[0]
-    check("stalled requests hold nobody up", status == 200 and time.time() - start < 0.5, time.time() - start)
+    # The server still waits for the rest of them. If it had to give them up first, they would be closed.
+    given_up = sum(is_closed(k.sock) for k in crowd[:600])
+    check("stalled requests hold nobody up", status == 200 and given_up == 0, given_up)
     c.close()
     for c in crowd[600:1100]:
         c.send(message(7, "tools/call", name="test_tool_with_progress", arguments={}, meta={"progressToken": 1}))
@@ -490,21 +540,25 @@ def test_load(port):
 def test_shutdown(server, port, streams, beats):
     # New ones, because the server closes a connection that has been idle for a minute.
     soon, never = Http(port), Http(port)
-    soon.send(wait_for(1, ms=700))
-    never.send(wait_for(2, ms=60_000, timeout=90_000))
-    time.sleep(0.2)
+    up, stuck = Upstream(), Upstream()
+    soon.send(wait_for(1, urls=[up.url("held-soon")]))
+    never.send(wait_for(2, urls=[stuck.url("held-never")], timeout=90_000))
+    check("both wait", up.held(1) and stuck.held(1))
     server.send_signal(signal.SIGTERM)
+    # A subscription that ends says that the server is stopping. It then has two seconds.
+    first = streams[0].event()
+    up.release()
     for s in beats:
         while (e := s.event()) and "result" not in e:
             pass
         check("shutdown ends event streams with a result", e and e["result"]["resultType"] == "complete" and s.event() is None, e)
-    endings = [[s.event(), s.event(), s.event()] for s in streams]
+    endings = [[first if i == 0 else s.event(), s.event(), s.event()] for i, s in enumerate(streams)]
     good = all(e[0]["method"] == "notifications/cancelled" and e[1]["result"]["resultType"] == "complete" and e[2] is None for e in endings)
     check("shutdown ends subscriptions gracefully", good, endings[:1])
-    check("shutdown lets short waits finish", text(json.loads(soon.response()[2])) == "slept")
+    check("shutdown lets short waits finish", text(json.loads(soon.response()[2])) == "200 /held-soon")
     check("shutdown ends long waits", text(json.loads(never.response()[2])) == "failed: The server is stopping")
     try:
-        check("shutdown exits cleanly", server.wait(timeout=5) == 0, server.returncode)
+        check("shutdown exits cleanly", server.wait(timeout=PATIENCE) == 0, server.returncode)
     except subprocess.TimeoutExpired:
         check("shutdown exits cleanly", False, "still running")
         server.kill()
@@ -513,7 +567,7 @@ def test_shutdown(server, port, streams, beats):
 def test_stdio():
     p = subprocess.Popen([SERVER, "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     # Only against a server that hangs. A busy machine may take several times as long as usual.
-    watchdog = threading.Timer(60, p.kill)
+    watchdog = threading.Timer(3 * PATIENCE, p.kill)
     watchdog.start()
 
     def send(*messages):
@@ -575,20 +629,26 @@ def test_stdio():
     check("stdio: 300 requests at once", len(ids) == 300, len(ids))
 
     up = Upstream()
-    send(wait_for("w1", ms=200), wait_for("w2", urls=[up.url("x", 50)]), message("w3", "tools/list"))
-    got = [read() for _ in range(3)]
-    check("stdio: waits hold nobody up", [m["id"] for m in got] == ["w3", "w2", "w1"] and text(got[1]) == "200 /x", got)
+    send(wait_for("w1", signal="w1"), wait_for("w2", urls=[up.url("held-x")]), message("w3", "tools/list"))
+    got = [read()]
+    up.held(1)
+    up.release()
+    got.append(read())
+    send(message("ring", "tools/call", name="send_signal", arguments={"signal": "w1", "value": "x"}))
+    got += [m for m in (read(), read()) if m["id"] != "ring"]
+    check("stdio: waits hold nobody up", [m["id"] for m in got] == ["w3", "w2", "w1"] and text(got[1]) == "200 /held-x", got)
     send(wait_for("w1", ms=1))
     check("stdio: the id of an answered wait can be used again", text(read()) == "slept")
     before = up.hangups
-    send(wait_for("w4", urls=[up.url("y", 5000)]))
-    time.sleep(0.2)
+    send(wait_for("w4", urls=[up.url("held-y")]))
+    up.held(1)
     send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "w4"}})
     check("stdio: cancelling gives up the request", up.saw_hangup(before))
-    send(*[wait_for(f"m{i}", ms=300) for i in range(500)])
-    start = time.time()
+    send(*[wait_for(f"m{i}", urls=[up.url(f"held-{i}")]) for i in range(500)])
+    together = up.held(500)
+    up.release()
     ids = {read()["id"] for _ in range(500)}
-    check("stdio: 500 waits at once", len(ids) == 500 and time.time() - start < 1.5, (len(ids), time.time() - start))
+    check("stdio: 500 waits at once", len(ids) == 500 and together, (len(ids), together))
     send(message("last", "subscriptions/listen", notifications={"toolsListChanged": True}))
     read()
     send(wait_for("slow", ms=500))
@@ -597,7 +657,7 @@ def test_stdio():
     rest = [json.loads(l) for l in p.stdout]
     check("stdio: end of input waits for running calls", any(m.get("id") == "slow" and text(m) == "slept" for m in rest), rest)
     check("stdio: end of input ends subscriptions", rest[-1].get("id") == "last", rest)
-    check("stdio: end of input exits cleanly", p.wait(timeout=5) == 0, p.returncode)
+    check("stdio: end of input exits cleanly", p.wait(timeout=PATIENCE) == 0, p.returncode)
     watchdog.cancel()
 
 

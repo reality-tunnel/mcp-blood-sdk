@@ -146,8 +146,11 @@ fn local(c: mcp.client.Client, scenario: str)
         "local/calls" => many_calls(c),
         "local/drive" => drive_local(c),
         "local/list" => say("tools ${c.list_tools()?.len()}"),
-        // Two failures and a success, so that late answers have a chance to do harm.
-        "local/retry" => for _i in 0..3 { report(try c.call_tool("t", object("{}"))) },
+        // Two failures and a success, so that late answers have a chance to do harm. `QUIET_MS` is for the failures.
+        "local/retry" => {
+            for _i in 0..2 { report(try c.call_tool("t", object("{}"))) }
+            report(try c.call_tool("t", object("{}"), mcp.client.Limits { quiet: .Some(std.time.seconds(20)) }))
+        }
         "local/restart" => {
             report(try c.call_tool("t", object("{}")))
             report(try c.call_tool("t", object("{}")))

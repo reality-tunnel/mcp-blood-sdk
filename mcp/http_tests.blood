@@ -37,7 +37,7 @@ test "cancelling the task that serves stops the server" {
                 done.store(true, .Release)
             }
             // From out here, because pauses in a cancelled scope end at once.
-            for _i in 0..500 {
+            for _i in 0..6_000 {
                 ended = done.load(.Acquire)
                 if ended { break }
                 pause(10)

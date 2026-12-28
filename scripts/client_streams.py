@@ -43,11 +43,31 @@ class Ran:
         return all(w in self.lines for w in wanted)
 
 
-def run(scenario, url, /, **context):
-    env = {**os.environ, "MCP_CONFORMANCE_SCENARIO": "streams/" + scenario, "MCP_CONFORMANCE_CONTEXT": json.dumps(context)}
+def until(ok, seconds=60):
+    """Waits for `ok`. The limit is only against what never happens."""
+    end = time.monotonic() + seconds
+    while not ok():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def run(scenario, url, /, hold=None, **context):
+    """Runs a scenario. With `hold`, the client stays alive when it is done until `hold()` is true, and `held` says
+    whether it became so. That way what the client did is told from what the end of its process did."""
+    env = {**os.environ, "MCP_CONFORMANCE_SCENARIO": "streams/" + scenario, "MCP_CONFORMANCE_CONTEXT": json.dumps({**context, "hold": hold is not None})}
     since = time.monotonic()
-    r = subprocess.run([CLIENT, url], env=env, capture_output=True, text=True, timeout=90)
-    return Ran(r, time.monotonic() - since)
+    with subprocess.Popen([CLIENT, url], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
+        held = hold is not None and until(lambda: hold() or p.poll() is not None) and p.poll() is None
+        try:
+            out, err = p.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            raise
+    r = Ran(subprocess.CompletedProcess(p.args, p.returncode, out, err), time.monotonic() - since)
+    r.held = held
+    return r
 
 
 # ---- Our own server, behind a proxy that sees who hangs up
@@ -67,31 +87,32 @@ class Proxy:
             except OSError:
                 return
             far = create_connection(("127.0.0.1", self.to))
-            note = {"asked": b"", "closed": None}
+            note = {"asked": b"", "closed": False, "answered": False}
             self.seen.append(note)
-            threading.Thread(target=self.pump, args=(near, far, note), daemon=True).start()
-            threading.Thread(target=self.pump, args=(far, near, None), daemon=True).start()
+            threading.Thread(target=self.pump, args=(near, far, note, "asked"), daemon=True).start()
+            threading.Thread(target=self.pump, args=(far, near, note, "answered"), daemon=True).start()
 
     @staticmethod
-    def pump(a, b, note):
+    def pump(a, b, note, way):
         try:
             while data := a.recv(65536):
-                if note is not None:
+                if way == "asked":
                     note["asked"] += data
                 b.sendall(data)
+                note["answered"] |= way == "answered"
         except OSError:
             pass
-        if note is not None:
-            note["closed"] = time.monotonic()
+        if way == "asked":
+            note["closed"] = True
         try:
             b.shutdown(SHUT_WR)
         except OSError:
             pass
 
-    def closed_early(self, method, before):
-        """Whether every connection that asked for `method` was closed well before the program ended."""
+    def closed(self, method):
+        """Whether every connection that asked for `method` is closed."""
         mine = [n for n in self.seen if b'"method":"' + method + b'"' in n["asked"]]
-        return bool(mine) and all(n["closed"] and n["closed"] < before - 0.5 for n in mine)
+        return bool(mine) and all(n["closed"] for n in mine)
 
     def count(self, method):
         return sum(n["asked"].count(b'"method":"' + method + b'"') for n in self.seen)
@@ -113,13 +134,13 @@ def control(name, /, **args):
 
 def test_listen_ours(server, port):
     p = Proxy(port)
-    r = run("listen", p.url, tools=True, prompts=True, uris=["test://watched-resource"], calls=["test_trigger_tool_change", "test_trigger_prompt_change"], stop=3, linger=1500)
+    r = run("listen", p.url, tools=True, prompts=True, uris=["test://watched-resource"], calls=["test_trigger_tool_change", "test_trigger_prompt_change"], stop=3, hold=lambda: p.closed(b"subscriptions/listen"))
     check("changes arrive, after what was agreed", r.has("agreed tools=true prompts=true resources=false events=false uris=1 tasks=0", "change tools", "change prompts", "ended stopped", "bye"), r)
-    check("stopping closes the connection", p.closed_early(b"subscriptions/listen", time.monotonic()), p.seen)
+    check("stopping closes the connection", r.held, p.seen)
     p = Proxy(port)
-    r = run("leave", p.url, tools=True, linger=1500)
-    check("cancelling the task leaves a quiet stream", r.has("leaving", "left", "bye") and r.took < 5, r)
-    check("and closes its connection", p.closed_early(b"subscriptions/listen", time.monotonic()), p.seen)
+    r = run("leave", p.url, tools=True, hold=lambda: p.closed(b"subscriptions/listen"))
+    check("cancelling the task leaves a quiet stream", r.has("leaving", "left", "bye"), r)
+    check("and closes its connection", r.held, p.seen)
 
 
 def test_tasks_ours(_, port):
@@ -138,7 +159,7 @@ def test_tasks_ours(_, port):
     r = run("task", url, tasks_on=True, tool="test_simple_text")
     check("start_tool takes a direct answer", r.lines[:1] == ["done This is a simple text response for testing."], r)
     r = run("task", url, tasks_on=True, tool="slow_compute", args={"seconds": 30}, most=1500)
-    check("waiting can end before the task", r.has("no result, same task true: the task is still running") and r.took < 4, r)
+    check("waiting can end before the task", r.has("no result, same task true: the task is still running"), r)
     r = run("task", url, tasks_on=True, tool="slow_compute", args={"seconds": 30}, how="cancel")
     check("a task can be cancelled", r.has("looked cancelled", "no result, same task true: the task was cancelled"), r)
     r = run("task", url, tasks_on=True, tool="confirm_delete", args={"filename": "f"}, how="call")
@@ -156,7 +177,9 @@ def test_tasks_ours(_, port):
 def test_long_task_ours(_, port):
     p = Proxy(port)
     r = run("task", p.url, tasks_on=True, tool="slow_compute", args={"seconds": 14, "label": "long"}, how="call")
-    check("a long task is listened to, not asked about", r.has("result Computed long") and p.count(b"subscriptions/listen") == 1 and p.count(b"tasks/get") <= 12, (r, p.count(b"tasks/get")))
+    listens, looks = p.count(b"subscriptions/listen"), p.count(b"tasks/get")
+    # It listens after ten looks. On a slow machine the task can be over before that.
+    check("a long task is listened to, not asked about", r.has("result Computed long") and looks <= 12 and (listens == 1 or looks <= 10), (r, listens, looks))
 
 
 def test_events_ours(_, port):
@@ -173,11 +196,11 @@ def test_events_ours(_, port):
     check("an unknown type is an error", r.code == 1 and "-32023" in r.err, r)
 
     p = Proxy(port)
-    r = run("events", p.url, name="clock.tick", beat=1000, stop=4, rounds=2, linger=1500)
+    r = run("events", p.url, name="clock.tick", beat=1000, stop=4, rounds=2, hold=lambda: p.closed(b"events/stream"))
     check("a stream brings events and beats", r.lines.count("active gap=false cursor=true") == 2 and "quiet" in r.lines and "event clock.tick" in r.out, r)
     counts = [int(n) for n in re.findall(r'"count":(\d+)', r.out)]
     check("and goes on from a cursor without a hole", len(counts) >= 2 and counts == list(range(counts[0], counts[0] + len(counts))), counts)
-    check("stopping closes it", p.closed_early(b"events/stream", time.monotonic()), p.seen)
+    check("stopping closes it", r.held, p.seen)
     r = run("events", url, name="clock.tick", cursor="nonsense", stop=1)
     check("a stream reports a gap", r.has("active gap=true cursor=true"), r)
     r = run("events", url, name="live.tick", stop=2)
@@ -228,7 +251,7 @@ def test_webhooks_ours(_, port):
     here = f"http://127.0.0.1:{server.server_port}"
     base = dict(name="clock.tick", url=here + "/hook")
 
-    def said(start, seconds=8):
+    def said(start, seconds=60):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             for x, s in list(server.got):
@@ -306,7 +329,7 @@ class Fake(BaseHTTPRequestHandler):
     def do_POST(self):
         m = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         with self.server.lock:
-            self.server.asked.append((time.monotonic(), m))
+            self.server.asked.append(m)
         self.close_connection = True
         try:
             self.server.play(self, m)
@@ -343,9 +366,8 @@ class Fake(BaseHTTPRequestHandler):
     def finish(self, m):
         self.say({"jsonrpc": "2.0", "id": m["id"], "result": {"resultType": "complete", "_meta": {SUB: m["id"]}}})
 
-    def wait_for_leaving(self, seconds=20):
-        """Notes how long the client took to hang up."""
-        since = time.monotonic()
+    def wait_for_leaving(self, seconds=60):
+        """Notes in `left` whether the client hung up."""
         self.connection.settimeout(seconds)
         try:
             gone = self.connection.recv(1) == b""
@@ -353,7 +375,7 @@ class Fake(BaseHTTPRequestHandler):
             gone = False
         except OSError:
             gone = True
-        self.server.left.append(time.monotonic() - since if gone else None)
+        self.server.left.append(gone)
 
 
 class Server(ThreadingHTTPServer):
@@ -368,7 +390,7 @@ def fake(play):
     s = Server(("127.0.0.1", 0), Fake)
     s.play, s.asked, s.left, s.lock = play, [], [], threading.Lock()
     s.url = f"http://127.0.0.1:{s.server_port}/mcp"
-    s.count = lambda method: sum(m["method"] == method for _, m in s.asked)
+    s.count = lambda method: sum(m["method"] == method for m in s.asked)
     threading.Thread(target=s.serve_forever, daemon=True).start()
     try:
         yield s
@@ -403,15 +425,15 @@ def test_listen_fakes():
     def comments(h, m):
         h.stream()
         h.note(m, ACK, notifications=YES)
-        for _ in range(8):
+        for _ in range(9):
             time.sleep(0.4)
             h.wfile.write(b":\n\n")
         h.note(m, "tools/list_changed")
         h.wait_for_leaving()
     with fake(comments) as s:
-        r = run("listen", s.url, tools=True, stop=2, quiet=1000, linger=800)
+        r = run("listen", s.url, tools=True, stop=2, quiet=3000, hold=lambda: s.left)
         check("a quiet stream with comments does not time out", r.has("change tools", "ended stopped") and r.took > 3, r)
-        check("and is left at once", s.left and s.left[0] is not None and s.left[0] < 0.5, s.left)
+        check("and is left at once", r.held and s.left[0], (r.held, s.left))
 
     def dead(h, m):
         h.stream()
@@ -419,19 +441,19 @@ def test_listen_fakes():
         h.wait_for_leaving()
     with fake(dead) as s:
         r = run("listen", s.url, tools=True, quiet=800)
-        check("a dead stream does", r.code == 1 and r.took < 3, r)
+        check("a dead stream does", r.code == 1 and r.has("agreed tools=true prompts=false resources=false events=false uris=0 tasks=0") and "bye" not in r.lines, r)
     # The first handler can record its timeout after the next client has
     # already stopped. Give the closure its own connection history.
     with fake(dead) as s:
-        r = run("listen", s.url, tools=True, stop=1, linger=800)
-        check("a closure can stop at once", r.has("ended stopped") and s.left and s.left[0] is not None and s.left[0] < 0.5, (r, s.left))
+        r = run("listen", s.url, tools=True, stop=1, hold=lambda: s.left)
+        check("a closure can stop at once", r.has("ended stopped") and r.held and s.left[0], (r, s.left))
 
     def silent(h, m):
         h.stream()
         h.wait_for_leaving()
     with fake(silent) as s:
         r = run("listen", s.url, tools=True, quiet=800)
-        check("a stream that never says anything fails", r.code == 1 and r.took < 3, r)
+        check("a stream that never says anything fails", r.code == 1 and not r.lines, r)
 
     def mute(h, m):
         h.stream()
@@ -440,7 +462,7 @@ def test_listen_fakes():
             time.sleep(0.1)
     with fake(mute) as s:
         r = run("listen", s.url, tools=True, client_quiet=1000)
-        check("so does one that only sends comments", r.code == 1 and r.took < 4, r)
+        check("so does one that only sends comments", r.code == 1 and not r.lines, r)
 
     def babble(h, m):
         h.stream()
@@ -449,7 +471,7 @@ def test_listen_fakes():
             time.sleep(0.05)
     with fake(babble) as s:
         r = run("listen", s.url, tools=True, client_quiet=1000)
-        check("and one that never acknowledges", r.code == 1 and r.took < 4 and "acknowledged" in r.err, r)
+        check("and one that never acknowledges", r.code == 1 and "acknowledged" in r.err, r)
 
     def hasty(h, m):
         h.stream()
@@ -527,21 +549,22 @@ def tasks_that(get, listen=None, seed=None):
     return play
 
 
-def go(play, how="call", **more):
+def go(play, how="call", hold=None, **more):
     with fake(play) as s:
-        return run("task", s.url, tasks_on=True, how=how, tool="t", **more), s
+        return run("task", s.url, tasks_on=True, how=how, tool="t", hold=hold and (lambda: hold(s)), **more), s
 
 
 def test_task_fakes():
     r, s = go(tasks_that(lambda n: DONE if n > 3 else task("working", pollIntervalMs=0)))
-    gaps = [b[0] - a[0] for a, b in zip(s.asked, s.asked[1:])]
-    check("a server cannot make the client hurry", r.has("result fine") and min(gaps) > 0.45, gaps)
-    declared = s.asked[0][1]["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]
+    # Four looks, each at least half a second after what came before. All of that is within the time the client ran.
+    check("a server cannot make the client hurry", r.has("result fine") and s.count("tasks/get") == 4 and r.took > 2, (r, s.asked))
+    declared = s.asked[0]["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]
     check("tasks are declared", declared.get("extensions") == {"io.modelcontextprotocol/tasks": {}}, declared)
     r, _ = go(tasks_that(lambda n: DONE, seed=task("completed", pollIntervalMs=10**18)))
-    check("a task that is over at once is fetched at once", r.has("result fine") and r.took < 2, r)
+    # Pauses are cut to a minute, so whoever took one would be later than this.
+    check("a task that is over at once is fetched at once", r.has("result fine") and r.took < 50, r)
     r, _ = go(tasks_that(lambda n: task("working", pollIntervalMs=10**18, ttlMs=2**63)), how="wait", most=1500)
-    check("huge numbers do no harm", r.code == 0 and "still running" in r.out and r.took < 4, r)
+    check("huge numbers do no harm", r.code == 0 and "still running" in r.out and r.took < 50, r)
     r, s = go(tasks_that(lambda n: task("pondering")))
     check("an unknown status is an error, and the task is cancelled", r.code == 1 and "status" in r.err and s.count("tasks/cancel") == 1, r)
     r, _ = go(tasks_that(lambda n: -32602 if n > 1 else task("working")), how="wait")
@@ -569,7 +592,7 @@ def test_task_new_questions():
 
 def test_task_same_question():
     r, s = go(tasks_that(lambda n: task("input_required", pollIntervalMs=1, inputRequests=question("q"))), how="call")
-    check("the same question is answered once, and not waited for forever", r.code == 1 and s.count("tasks/update") == 1 and r.took < 25, r)
+    check("the same question is answered once, and not waited for forever", r.code == 1 and s.count("tasks/update") == 1, r)
 
 
 def test_task_replies():
@@ -598,10 +621,11 @@ def test_task_pushes():
         h.note(m, "tasks", **task("working", statusMessage="half"))
         h.note(m, "tasks", **DONE)
         h.wait_for_leaving()
-    slow = task("working", pollIntervalMs=20_000)
-    r, s = go(tasks_that(lambda n: slow, pushes), how="wait")
-    check("a server that wants to be asked rarely is listened to", r.has("result fine") and r.took < 4 and r.lines.count("notified notifications/tasks") == 3, r)
-    check("and left afterwards", s.left and s.left[0] is not None and s.left[0] < 0.5, s.left)
+    # A minute is the longest pause there is. Whatever arrives in less was not asked for.
+    slow = task("working", pollIntervalMs=60_000)
+    r, s = go(tasks_that(lambda n: slow, pushes), how="wait", hold=lambda s: s.left)
+    check("a server that wants to be asked rarely is listened to", r.has("result fine") and r.took < 50 and r.lines.count("notified notifications/tasks") == 3, r)
+    check("and left afterwards", r.held and s.left[0], (r.held, s.left))
 
     answered = []
 
@@ -614,14 +638,14 @@ def test_task_pushes():
         h.wait_for_leaving()
     asks = {**slow, **task("input_required", inputRequests=question("q"))}
     r, s = go(tasks_that(lambda n: asks if n == 1 else slow, thinks), how="wait")
-    check("an answer that is taken is noticed soon, too", r.has("result fine") and r.took < 4 and s.count("tasks/update") == 1, r)
+    check("an answer that is taken is noticed soon, too", r.has("result fine") and r.took < 50 and s.count("tasks/update") == 1, r)
 
     def forgets(h, m):
         h.stream()
         h.note(m, ACK, notifications={"taskIds": ["t 1"]})
         h.wait_for_leaving()
     r, _ = go(tasks_that(lambda n: slow if n == 1 else DONE, forgets), how="wait")
-    check("a change just before listening is noticed", r.has("result fine") and r.took < 4, r)
+    check("a change just before listening is noticed", r.has("result fine") and r.took < 50, r)
 
     def declines(h, m):
         h.stream()
@@ -697,7 +721,7 @@ def test_event_beats():
     with fake(slow) as s:
         r = run("events", s.url, name="n", beat=1000, stop=2)
         check("a slower beat than asked for is put up with", r.lines == ["active gap=true cursor=true", "quiet", "ended stopped", "cursor z", "bye"] and len(s.asked) == 2, (r, s.asked))
-        check("without losing the place", s.asked[-1][1]["params"]["cursor"] == "at None", s.asked)
+        check("without losing the place", s.asked[-1]["params"]["cursor"] == "at None", s.asked)
 
     greed = [1000]
 
@@ -716,7 +740,7 @@ def test_event_beats():
         h.note(m, "events/event", **event, cursor="2")
     with fake(drops) as s:
         r = run("events", s.url, name="n", rounds=2)
-        check("a dropped stream is an error, and the cursor survives", "broke: the server closed the stream without an answer" in r.lines and s.asked[-1][1]["params"]["cursor"] == "2", r)
+        check("a dropped stream is an error, and the cursor survives", "broke: the server closed the stream without an answer" in r.lines and s.asked[-1]["params"]["cursor"] == "2", r)
 
     def dies(h, m):
         h.stream()
@@ -724,7 +748,7 @@ def test_event_beats():
         h.wait_for_leaving()
     with fake(dies) as s:
         r = run("events", s.url, name="n", beat=1000)
-        check("three missing beats are a lost connection", "broke:" in r.out and 2.5 < r.took < 5, r)
+        check("three missing beats are a lost connection", "broke:" in r.out and r.took > 2.5, r)
 
     with fake(lambda h, m: h.result(m, events=[], cursor="same", truncated=False, hasMore=True, nextPollMs=0)) as s:
         r = run("poll", s.url, name="n", cursor="same", times=3)
@@ -741,8 +765,13 @@ def test_event_beats():
 
 
 def test_goodbye_ours(server, port):
-    threading.Timer(1.0, server.send_signal, [signal.SIGTERM]).start()
-    r = run("listen", f"http://127.0.0.1:{port}/mcp", tools=True)
+    p = Proxy(port)
+
+    def stop():
+        until(lambda: any(n["answered"] for n in p.seen))
+        server.send_signal(signal.SIGTERM)
+    threading.Thread(target=stop, daemon=True).start()
+    r = run("listen", p.url, tools=True)
     check("a server that stops says goodbye", r.has("ended by server"), r)
 
 

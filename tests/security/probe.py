@@ -28,7 +28,7 @@ class Server:
 
     def __init__(self, binary, extra=()):
         self.proc = subprocess.Popen([binary, "0", *extra], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        said = self.proc.stdout.readline() if select.select([self.proc.stdout], [], [], 10)[0] else b""
+        said = self.proc.stdout.readline() if select.select([self.proc.stdout], [], [], 60)[0] else b""
         if not re.fullmatch(rb"[1-9]\d*\n", said):
             raise RuntimeError(f"the server did not start: {self.stop()}")
         self.port = int(said)
@@ -59,7 +59,7 @@ def body_of(id, method, **params):
     return {"jsonrpc": "2.0", "id": id, "method": method, "params": {**params, "_meta": meta}}
 
 
-def raw(port, data, wait=5.0, limit=1 << 20):
+def raw(port, data, wait=30.0, limit=1 << 20):
     """Sends bytes on a new connection and returns what comes back until close or timeout."""
     out = b""
     with socket.create_connection(("127.0.0.1", port), timeout=wait) as s:
@@ -85,7 +85,7 @@ def raw(port, data, wait=5.0, limit=1 << 20):
     return out
 
 
-def post(port, body, headers=None, raw_body=None, wait=5.0, path="/mcp", authorization=None):
+def post(port, body, headers=None, raw_body=None, wait=30.0, path="/mcp", authorization=None):
     data = raw_body if raw_body is not None else json.dumps(body).encode()
     lines = {
         "Host": f"127.0.0.1:{port}",

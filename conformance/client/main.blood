@@ -136,7 +136,7 @@ fn start_and_run(move config: mcp.client.Config, scenario: str, argv: Vec<str>)
     needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
     fails { mcp.client.Failure }
 {
-    let c = mcp.client.Client.start(move config, mcp.client.Program { argv: argv.clone(), env: [("EXTRA", "yes")], grace: std.time.millis(500) })?
+    let c = mcp.client.Client.start(move config, mcp.client.Program { argv: argv.clone(), env: [("EXTRA", "yes")], grace: mcp.span_from_ms(std.num.parse_u64(std.os.env("GRACE_MS") ?? "") ?? 500) })?
     let ended = if scenario.starts_with("streams/") { try streams(c, scenario, object(std.os.env("MCP_CONFORMANCE_CONTEXT") ?? "")) } else { try local(c, scenario) }
     mcp.client.Client.close(move c)
     ended?

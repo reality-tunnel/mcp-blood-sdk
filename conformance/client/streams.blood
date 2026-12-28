@@ -36,7 +36,7 @@ fn streams(c: mcp.client.Client, scenario: str, x: std.json.Value)
     fails { mcp.client.Failure }
 {
     match scenario {
-        "streams/listen" => listen(c, x)?,
+        "streams/listen" => listen(c, x, std.sync.Latch.new(1))?,
         "streams/leave" => leave(c, x),
         "streams/task" => task(c, x)?,
         "streams/poll" => poll(c, x)?,
@@ -45,12 +45,15 @@ fn streams(c: mcp.client.Client, scenario: str, x: std.json.Value)
         "streams/receive" => receive(x),
         _ => fail mcp.client.Failure.Invalid("no such scenario"),
     }
-    // A connection that is closed only because this program ends must not look right.
-    std.time.sleep(std.time.millis(count(x, "linger", 0).to_i64()))
+    // A connection that is closed only because this program ends must not look right. So the test says when to end.
+    if on(x, "hold") {
+        let rest = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut rest) ?? 0) > 0 { rest.clear() }
+    }
     say("bye")
 }
 
-fn listen(c: mcp.client.Client, x: std.json.Value)
+fn listen(c: mcp.client.Client, x: std.json.Value, agreed: std.sync.Latch)
     needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { mcp.client.Failure }
 {
@@ -66,6 +69,7 @@ fn listen(c: mcp.client.Client, x: std.json.Value)
                 say("agreed tools=${f.tools} prompts=${f.prompts} resources=${f.resources} events=${f.events} uris=${f.uris.len()} tasks=${f.tasks.len()}")
                 // Using the client from in here is what the documentation tells people to do.
                 for name in strings(x, "calls") { let _ = try c.call_tool(name, object("{}")) }
+                agreed.count_down()
             }
             .Tools => say("change tools"),
             .Prompts => say("change prompts"),
@@ -84,9 +88,10 @@ fn listen(c: mcp.client.Client, x: std.json.Value)
 fn leave(c: mcp.client.Client, x: std.json.Value)
     needs { http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 {
+    let agreed = std.sync.Latch.new(1)
     scope {
-        let t = fork { try listen(c, x) }
-        std.tasks.sleep(std.time.millis(700)) ?? ()
+        let t = fork { try listen(c, x, agreed) }
+        agreed.wait()
         say("leaving")
         t.cancel()
     }

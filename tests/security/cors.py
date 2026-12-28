@@ -77,7 +77,7 @@ def main():
         got = post(port, body_of(1, "tools/list"), headers={}, authorization="Bearer alice")
         check("programs need no origin", status_of(got) == 200 and not allowed(got) and ("vary", "Origin") in headers_of(got), got[:300])
         two = f"OPTIONS /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nOrigin: {GOOD}\r\nOrigin: https://evil.example\r\nAccess-Control-Request-Method: POST\r\n\r\n"
-        got = raw(port, two.encode())
+        got = raw(port, two.encode(), wait=5)
         check("a second origin gets nothing", "https://evil.example" not in allowed(got), got)
         check("the server is still running", server.alive())
     finally:

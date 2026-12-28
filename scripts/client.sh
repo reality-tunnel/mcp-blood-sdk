@@ -8,6 +8,9 @@ set -eu
 client=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 results=${2:-build/client-results}
 version=0.2.0
+# The path is quoted, because it may have spaces in it
+here=$(cd "$(dirname "$0")" && pwd)
+export NODE_OPTIONS="--require \"$here/loopback.cjs\" ${NODE_OPTIONS:-}"
 
 rm -rf "$results"
 mkdir -p "$results"

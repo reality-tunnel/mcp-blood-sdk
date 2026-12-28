@@ -260,6 +260,7 @@ layer Everything: mcp.Handler needs { mcp.Hub, mcp.Events, mcp.EventLog, mcp.Wai
                 ask([form("answer", "Please answer", "answer")])
             }
             "test_wait_for_cancel" => {
+                cx.progress(1.0)
                 for _i in 0u64..200 {
                     if cx.cancelled() {
                         mcp.Hub.publish(.ResourceUpdated("test://cancelled"))

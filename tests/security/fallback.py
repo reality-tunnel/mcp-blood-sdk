@@ -10,7 +10,7 @@ from probe import Server, body_of, json_of, post, status_of
 def check_routes(server):
     port = server.port
     auth = {"Authorization": "Bearer alice"}
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
 
     def ask(method, path, status, body=None, headers=auth):
         conn.request(method, path, body, headers)

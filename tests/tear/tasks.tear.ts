@@ -23,7 +23,7 @@ type Act =
 interface Look { sent: number; got: number; status: string; text: string; keys: string[] }
 interface Ack { op: "answer" | "cancel"; key: string; sent: number; got: number; ok: boolean; why: string }
 interface Task { kind: Kind; made: number; id: string; looks: Look[]; acks: Ack[]; heard: string[][]; refused: string }
-interface App { server: Awaited<ReturnType<typeof startHttp>>; tasks: (Task | undefined)[]; streams: Stream[][] }
+interface App { server: Awaited<ReturnType<typeof startHttp>>; tasks: (Task | undefined)[]; streams: Stream[][]; /** How much is under way, other than settling. */ acting: number }
 interface Snap { tasks: (Task | undefined)[]; now: (Look | undefined)[]; alive: boolean }
 interface State { made: Kind[]; quiet: boolean; round: number }
 
@@ -55,7 +55,7 @@ const get = async (app: App, t: Task) => look(performance.now(), await post(app.
 const answer = async (app: App, t: Task, key: string) => {
   // An update before the first question succeeds but its unknown keys are ignored.
   // Observe the question first. Later updates may still race, repeat or follow a cancellation.
-  const deadline = performance.now() + SETTLE;
+  const deadline = performance.now() + 30_000;
   while (t.looks.every((l) => l.status === "working")) {
     const state = await get(app, t);
     t.looks.push(state);
@@ -69,37 +69,55 @@ const answer = async (app: App, t: Task, key: string) => {
   t.acks.push({ op: "answer", key, sent, got: performance.now(), ok: !r.error, why: JSON.stringify(r.error ?? "") });
 };
 
+async function act(app: App, a: Exclude<Act, { op: "settle" }>): Promise<string> {
+  const { port } = app.server;
+  if (a.op === "create") {
+    const call = start(a.kind, a.task);
+    const sent = performance.now();
+    const r = await post(port, "tools/call", call, call.name);
+    const t: Task = { kind: a.kind, made: sent, id: r.result?.taskId ?? "", looks: [], acks: [], heard: [], refused: r.result?.taskId ? "" : JSON.stringify(r) };
+    if (t.id) t.looks.push({ sent, got: performance.now(), status: r.result.status, text: "", keys: [] });
+    app.tasks[a.task] = t;
+    // Tasks that ask are listened to from the start, the way `Client.wait_task` may.
+    if (t.id && KEYS[a.kind].length > 0) (app.streams[a.task] ??= []).push(open(port, "subscriptions/listen", { notifications: { taskIds: [t.id] } }));
+    return "";
+  }
+  if (a.op === "rush") {
+    // Everything that can be answered is, at the same moment, while others look on.
+    await Promise.all(app.tasks.flatMap((t) => (t?.id ? [...KEYS[t.kind].map((key) => answer(app, t, key)), get(app, t).then((l) => t.looks.push(l))] : [])));
+    return "";
+  }
+  const t = app.tasks[a.task];
+  // Its creation may be under way in this same round.
+  if (!t?.id) return "";
+  if (a.op === "get") t.looks.push(await get(app, t));
+  if (a.op === "listen") (app.streams[a.task] ??= []).push(open(port, "subscriptions/listen", { notifications: { taskIds: [t.id] } }));
+  if (a.op === "answer") await answer(app, t, a.key);
+  if (a.op === "cancel") {
+    const sent = performance.now();
+    const r = await post(port, "tasks/cancel", { taskId: t.id }, t.id);
+    t.acks.push({ op: "cancel", key: "", sent, got: performance.now(), ok: !r.error, why: JSON.stringify(r.error ?? "") });
+  }
+  return "";
+}
+
 const server = host<App, Act, string, Snap>({
-  async open() { return { server: await startHttp(), tasks: [], streams: [] }; },
+  async open() { return { server: await startHttp(), tasks: [], streams: [], acting: 0 }; },
   async act(app, a) {
-    if (a.op === "settle") { await pause(SETTLE); return ""; }
-    const { port } = app.server;
-    if (a.op === "create") {
-      const call = start(a.kind, a.task);
-      const sent = performance.now();
-      const r = await post(port, "tools/call", call, call.name);
-      const t: Task = { kind: a.kind, made: sent, id: r.result?.taskId ?? "", looks: [], acks: [], heard: [], refused: r.result?.taskId ? "" : JSON.stringify(r) };
-      if (t.id) t.looks.push({ sent, got: performance.now(), status: r.result.status, text: "", keys: [] });
-      app.tasks[a.task] = t;
-      // Tasks that ask are listened to from the start, the way `Client.wait_task` may.
-      if (t.id && KEYS[a.kind].length > 0) (app.streams[a.task] ??= []).push(open(port, "subscriptions/listen", { notifications: { taskIds: [t.id] } }));
-      return "";
+    if (a.op !== "settle") {
+      app.acting++;
+      try { return await act(app, a); } finally { app.acting--; }
     }
-    if (a.op === "rush") {
-      // Everything that can be answered is, at the same moment, while others look on.
-      await Promise.all(app.tasks.flatMap((t) => (t?.id ? [...KEYS[t.kind].map((key) => answer(app, t, key)), get(app, t).then((l) => t.looks.push(l))] : [])));
-      return "";
-    }
-    const t = app.tasks[a.task];
-    // Its creation may be under way in this same round.
-    if (!t?.id) return "";
-    if (a.op === "get") t.looks.push(await get(app, t));
-    if (a.op === "listen") (app.streams[a.task] ??= []).push(open(port, "subscriptions/listen", { notifications: { taskIds: [t.id] } }));
-    if (a.op === "answer") await answer(app, t, a.key);
-    if (a.op === "cancel") {
-      const sent = performance.now();
-      const r = await post(port, "tasks/cancel", { taskId: t.id }, t.id);
-      t.acks.push({ op: "cancel", key: "", sent, got: performance.now(), ok: !r.error, why: JSON.stringify(r.error ?? "") });
+    await pause(SETTLE);
+    // On a busy machine that is not enough, also for what else this round does. Nothing works for ever here, and every listener hears how it ended.
+    const busy = async (t: Task | undefined, i: number) => {
+      if (!t?.id) return false;
+      const { status } = await get(app, t);
+      const heard = (s: { got: any[] }) => s.got.filter((m) => m.method === "notifications/tasks").at(-1)?.params.status;
+      return status === "working" || (status !== MISSING && (app.streams[i] ?? []).some((s) => heard(s) !== status));
+    };
+    for (const end = performance.now() + 30_000; performance.now() < end; await pause(20)) {
+      if (app.acting === 0 && !(await Promise.all(app.tasks.map(busy))).some(Boolean)) break;
     }
     return "";
   },

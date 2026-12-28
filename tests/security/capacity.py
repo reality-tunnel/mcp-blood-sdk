@@ -40,7 +40,7 @@ def check_fetches(port):
             def fetch(count):
                 urls = [f"http://127.0.0.1:{httpd.server_port}/"] * count
                 call = body_of(1, "tools/call", name="fetch", arguments={"urls": urls})
-                reply = json_of(post(port, call, authorization="Bearer alice", wait=8))
+                reply = json_of(post(port, call, authorization="Bearer alice"))
                 return reply["result"]["content"][0]["text"].splitlines()
 
             # A single Wait can open many sockets. It must fail the excess fetches
@@ -60,16 +60,22 @@ def check(binary, mode):
             [binary, "0", mode, str(LIMIT)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, preexec_fn=limit_files))
         stack.callback(server.terminate)
-        assert select.select([server.stdout], [], [], 10)[0], "no bound port"
+        assert select.select([server.stdout], [], [], 60)[0], "no bound port"
         port = int(server.stdout.readline())
 
         def connect():
-            c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-            stack.callback(c.close)
-            c.request("GET", "/mcp")
-            r = c.getresponse()
-            r.read()
-            return c, r.status, r.getheader("Retry-After")
+            for _ in range(100):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+                stack.callback(c.close)
+                try:
+                    c.request("GET", "/mcp")
+                    r = c.getresponse()
+                    r.read()
+                    return c, r.status, r.getheader("Retry-After")
+                except (ConnectionResetError, BrokenPipeError):
+                    # A full server answers before it has read the request, and hangs up. That can overtake the answer.
+                    c.close()
+            raise AssertionError("no answer in 100 tries")
 
         held = []
         for _ in range(LIMIT + 1):
@@ -87,7 +93,7 @@ def check(binary, mode):
             assert len(held) <= LIMIT // 2, len(held)
         for c in held:
             c.close()
-        for _ in range(40):
+        for _ in range(1200):
             c, status, _ = connect()
             c.close()
             if status == 405:
@@ -97,7 +103,7 @@ def check(binary, mode):
         if mode != "--unbudgeted":
             check_fetches(port)
         server.terminate()
-        assert server.wait(5) == 0
+        assert server.wait(60) == 0
         log = server.stderr.read()
         assert "open files" in log and "max_connections" in log, log
         print(f"ok   {mode} held {len(held)}, then HTTP 503, Retry-After 1, then recovered")

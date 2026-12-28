@@ -16,8 +16,8 @@ async function stop(): Promise<boolean> {
   await pause(100);
   const from = performance.now();
   process.kill(s.pid, "SIGTERM");
-  const ended = await until(() => !s.alive, 5000);
-  console.log(ended ? `stop: ended ${Math.round(performance.now() - from)} ms after SIGTERM` : "stop: still running 5 s after SIGTERM, the handler was never told");
+  const ended = await until(() => !s.alive, 30_000);
+  console.log(ended ? `stop: ended ${Math.round(performance.now() - from)} ms after SIGTERM` : "stop: still running 30 s after SIGTERM, the handler was never told");
   await s.stop();
   return ended;
 }
@@ -68,7 +68,7 @@ async function many(): Promise<boolean> {
   }
   await pause(500);
   s.ask(call("last", "test_simple_text", {}));
-  const answered = await until(() => s.answers.has("last"), 3000);
+  const answered = await until(() => s.answers.has("last"), 30_000);
   console.log(`many: 10400 connections, ${refused} refused with 503, a call afterwards ${answered ? "was answered" : "got no answer"}`);
   const code = await s.stop();
   return answered && refused === 0 && code === 0;
@@ -77,7 +77,6 @@ async function many(): Promise<boolean> {
 /** An endpoint that is down while 100 messages and more pile up for it. Once it is back it gets every event, once. */
 async function backlog(): Promise<boolean> {
   process.env.MCP_TICK_MS = process.env.MCP_BACKLOG_TICK_MS ?? "5";
-  const slower = Number(process.env.MCP_TICK_MS) > 5;
   const s = await startHttp();
   let down = true;
   const taken: number[] = [];
@@ -93,16 +92,14 @@ async function backlog(): Promise<boolean> {
   await control(s.port, "allow_callback_origin", { origin: ends.base });
   await control(s.port, "webhook_retry", { op: "configure", url: `${ends.base}/b`, maxAttempts: 1000, maxElapsedMs: 60_000, retryGapMs: 200 });
   await subscribe(s.port, `${ends.base}/b`, secretOf(1));
-  // Keep the in-memory stress run at 5 ms and its original observation windows.
-  // The slower journal fixture must fill the same outbox within the retry window.
+  // However long it takes, the outbox has to be full, and then to move on by so much. For at least as long as below, so
+  // that the endpoint is down and up for a while on a quick machine too.
   await pause(3000);
-  if (slower) await until(() => held.size >= 100, 15_000);
+  await until(() => held.size >= 100, 30_000);
   down = false;
   const first = Math.min(...held);
   await pause(4000);
-  if (slower) {
-    await until(() => taken.length > 400 && Math.max(...taken) - first > 400, 25_000);
-  }
+  await until(() => taken.length > 400 && Math.max(...taken) - first > 400 && [...held].every((n) => taken.includes(n)), 30_000);
   const seen = new Set(taken);
   const last = Math.max(...taken);
   // The newest may still be on their way.
@@ -119,18 +116,20 @@ async function challenges(): Promise<boolean> {
   const s = await startHttp();
   const ends = await receiver(() => {}, () => false);
   await control(s.port, "allow_callback_origin", { origin: ends.base });
-  const all = Array.from({ length: 80 }, (_, i) => subscribe(s.port, `${ends.base}/c${i}`, secretOf(i), null, 20_000));
+  const all = Array.from({ length: 80 }, (_, i) => subscribe(s.port, `${ends.base}/c${i}`, secretOf(i), null, 60_000));
+  let ended = 0;
+  for (const one of all) void one.then((r) => { if (r.error?.message.includes("could not be verified")) ended++; });
   await pause(300);
-  const from = performance.now();
   const other = await post(s.port, "tools/call", { name: "test_simple_text", arguments: {} }, "test_simple_text");
-  const took = performance.now() - from;
+  // It was answered while they were still held up, and not after they had failed.
+  const before = ended;
   const how = (await Promise.all(all)).map((r) => r.error?.message ?? "accepted");
   const refused = how.filter((m) => m.startsWith("Too many callback checks")).length;
   const failed = how.filter((m) => m.includes("could not be verified")).length;
-  console.log(`challenges: of 80 stalled, ${failed} failed in ${Math.round(performance.now() - from)} ms and ${refused} were refused; another call meanwhile took ${Math.round(took)} ms`);
+  console.log(`challenges: of 80 stalled, ${failed} failed and ${refused} were refused; ${before} had failed when another call was answered`);
   ends.close();
   const code = await s.stop();
-  return code === 0 && !!other.result && took < 500 && refused === 20 && failed === 60;
+  return code === 0 && !!other.result && before === 0 && refused === 20 && failed === 60;
 }
 
 const which = process.argv[2];

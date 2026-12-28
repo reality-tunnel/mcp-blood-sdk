@@ -86,7 +86,9 @@ def main():
 
         _, asked = call(port, "alice", "tools/call", name="ask", arguments={})
         asking = asked["result"]["taskId"]
-        time.sleep(0.4)
+        end = time.time() + 60
+        while call(port, "alice", "tasks/get", taskId=asking)[1]["result"]["status"] == "working" and time.time() < end:
+            time.sleep(0.02)
         _, got = call(port, "bob", "tasks/update", taskId=asking, inputResponses={"pin": {"action": "accept", "content": {"by": "bob"}}})
         _, after = call(port, "alice", "tasks/get", taskId=asking)
         check("bob cannot answer alice's question", "error" in got and after["result"]["status"] == "input_required", (got, after))

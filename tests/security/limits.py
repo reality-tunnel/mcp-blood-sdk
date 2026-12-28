@@ -40,8 +40,9 @@ def seconds_for(port, keys):
 
 
 def state_cost(port):
-    small, _ = seconds_for(port, 12_500)
-    large, status = seconds_for(port, 50_000)
+    # The quickest of several, because a busy machine only ever adds time.
+    small = min(seconds_for(port, 12_500)[0] for _ in range(5))
+    large, status = min(seconds_for(port, 50_000) for _ in range(5))
     # Four times the keys: about 4.5 times the work if sorted once, 16 times if every key is searched for.
     check("a made-up requestState costs time in proportion to the request", status == 400 and (large < 0.3 or large < small * 8), (small, large))
 
@@ -50,7 +51,7 @@ def credentials_first(server):
     """Without credentials a body is read, because many clients look for an answer only then, but not kept."""
     before = server.rss_mb()
     head = f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{server.port}\r\nContent-Type: application/json\r\nContent-Length: 4194304\r\n\r\n".encode()
-    all_ = [socket.create_connection(("127.0.0.1", server.port), timeout=5) for _ in range(40)]
+    all_ = [socket.create_connection(("127.0.0.1", server.port), timeout=60) for _ in range(40)]
     for s in all_:
         s.sendall(head + b"x" * 4_000_000)
     time.sleep(0.5)
@@ -64,14 +65,14 @@ def credentials_first(server):
 
 
 def task_room(server):
-    conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=30)
+    conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=60)
     # Together just under what one caller's unfinished tasks may take.
     pad = "x" * 1_900_000
     sizes = []
     for _ in range(4):
         replies = [call(conn, "mallory", "tools/call", name="secret", arguments={"pad": pad}) for _ in range(30)]
         ids = [r["result"]["taskId"] for r in replies if "result" in r]
-        end = time.time() + 10
+        end = time.time() + 60
         while time.time() < end and call(conn, "mallory", "tasks/get", taskId=ids[-1])["result"]["status"] == "working":
             time.sleep(0.1)
         for i in ids:

@@ -8,7 +8,6 @@ import json
 import os
 import subprocess
 import sys
-import time
 from concurrent.futures import ThreadPoolExecutor
 
 CLIENT, SERVER = sys.argv[1:3]
@@ -36,9 +35,7 @@ def check(name, ok, detail=""):
 
 def run(scenario, server=(SERVER, "--stdio"), **context):
     env = {**os.environ, "MCP_CONFORMANCE_SCENARIO": "streams/" + scenario, "MCP_CONFORMANCE_CONTEXT": json.dumps(context)}
-    start = time.time()
-    r = subprocess.run([CLIENT, "--", *server], env=env, capture_output=True, text=True, timeout=60)
-    r.took = time.time() - start
+    r = subprocess.run([CLIENT, "--", *server], env=env, capture_output=True, text=True, timeout=120)
     r.lines = r.stdout.splitlines()
     return r
 
@@ -48,7 +45,7 @@ def control(tool, **args):
 
 
 def told(r):
-    return (r.lines, r.stderr[-400:], round(r.took, 1))
+    return (r.lines, r.stderr[-400:])
 
 
 with ThreadPoolExecutor(8) as pool:
@@ -68,7 +65,7 @@ check("calls made from inside a subscription do not block it", r.returncode == 0
 r = short.result()
 check("a task's result arrives", "result Computed x" in r.lines, told(r))
 r = long.result()
-check("a long task is watched by subscription", "result Computed long" in r.lines and r.took < 17, told(r))
+check("a long task is watched by subscription", "result Computed long" in r.lines and "notified notifications/tasks" in r.lines, told(r))
 r = asks.result()
 check("a task's questions are answered", "result Both answered" in r.lines, told(r))
 r = cancel.result()

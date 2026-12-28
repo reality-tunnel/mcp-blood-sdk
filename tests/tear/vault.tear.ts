@@ -167,7 +167,7 @@ function shelf(app: App): Record<string, string> {
 /// The program in `slot`, started if it is not running. Two calls of one round get the same one.
 function program(app: App, slot: number): Promise<Program> {
   const was = app.programs[slot];
-  if (was && !was.killed) return until(() => was.ready, 5000).then(() => was);
+  if (was && !was.killed) return until(() => was.ready, 30_000).then(() => was);
   return start(app, slot);
 }
 
@@ -193,7 +193,7 @@ async function start(app: App, slot: number): Promise<Program> {
   });
   p.stdin!.on("error", () => {});
   p.once("exit", (code, signal) => { if (!me.killed) app.problems.push(`program ${slot} ended by itself with ${code ?? signal}`); });
-  if (!(await until(() => me.ready, 5000))) throw new Error("a client did not start");
+  if (!(await until(() => me.ready, 30_000))) throw new Error("a client did not start");
   return me;
 }
 
@@ -208,7 +208,7 @@ const clients = host<App, Act, string, Snap>({
     for (let slot = 0; slot < SERVERS.length; slot++) {
       const me = await program(app, slot);
       me.p.stdin!.write(`first${slot}\n`);
-      if (!(await until(() => app.ended[`first${slot}`] !== undefined, 5000))) throw new Error("the first call did not end");
+      if (!(await until(() => app.ended[`first${slot}`] !== undefined, 30_000))) throw new Error("the first call did not end");
     }
     return app;
   },
@@ -243,7 +243,7 @@ const clients = host<App, Act, string, Snap>({
       // The server may still be reading what the program sent last.
       if (busy) { await pause(10); fake.tripped.clear(); fake.loose = true; fake.wants = true; }
     } else {
-      await until(() => app.starting === 0 && app.programs.every((x) => !x || x.killed || x.pending.size === 0), 8000);
+      await until(() => app.starting === 0 && app.programs.every((x) => !x || x.killed || x.pending.size === 0), 30_000);
       await pause(20);
     }
     return "";
@@ -264,7 +264,7 @@ const clients = host<App, Act, string, Snap>({
     clearInterval(app.watch);
     const live = app.programs.filter((x): x is Program => !!x && !x.killed);
     for (const x of live) { x.killed = true; x.p.stdin!.end(); }
-    const codes = await Promise.all(live.map((x) => Promise.race([ended(x.p), pause(8000).then(() => "nothing: it hangs")])));
+    const codes = await Promise.all(live.map((x) => Promise.race([ended(x.p), pause(30_000).then(() => "nothing: it hangs")])));
     for (const x of app.programs) x?.p.kill("SIGKILL");
     for (const f of app.fakes) { f.server.closeAllConnections(); f.server.close(); }
     rmSync(app.dir, { recursive: true, force: true });

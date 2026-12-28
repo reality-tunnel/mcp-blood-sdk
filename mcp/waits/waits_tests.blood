@@ -36,6 +36,21 @@ test "a transport can name a wait before it starts but cannot take a live key" {
     Parking.close(move p)
 }
 
+test "a signal wakes the driver" {
+    provide { std.sys.Host, Waits.Memory } {
+        let p = Parking.new()
+        let .Some(fetches) = move open_fetches(p) else { Parking.close(move p); assert false; return }
+        assert Waits.signal("a", "1")
+        let began = std.sys.Clock.now()
+        // Nobody else will wake it, so without the bell this takes the whole minute.
+        await_fetches(mut fetches, 60_000_000_000)
+        let took = std.sys.Clock.now() - began
+        close_fetches(move fetches)
+        Parking.close(move p)
+        assert took < 30_000_000_000
+    }
+}
+
 test "a queued signal belongs to the call already waiting for it" {
     provide { std.sys.Host, Waits.Memory } {
         let p = Parking.new()

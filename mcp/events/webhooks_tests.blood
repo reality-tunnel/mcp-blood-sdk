@@ -190,7 +190,7 @@ priv layer Door.Once: Door {
             let _ = go.recv_timeout(300_000_000)
         }
     }
-    fn reached() -> bool { there.recv_timeout(5_000_000_000) is .Ok(_) }
+    fn reached() -> bool { there.recv_timeout(60_000_000_000) is .Ok(_) }
     fn open() { let _ = go.try_send(true) }
 }
 
