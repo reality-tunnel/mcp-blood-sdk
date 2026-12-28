@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Needs Blood 0.0.25. Install it with `blood toolchain install 0.0.25`, and run `blood pkg update`.
+
 ## 0.4.0 (2026-12-24)
 
 ### Before upgrading from v0.3.0

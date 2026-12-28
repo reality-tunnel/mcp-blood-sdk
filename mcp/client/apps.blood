@@ -28,8 +28,7 @@ pub fn Client.page(c: Client, uri: str) -> Page
     // Servers may say what a page needs in the list instead.
     let listed: Vec<mcp.Resource> = match (try c.list_resources()) {
         .Ok(all) => all,
-        .Err(.Rpc(_)) => [],
-        .Err(e) => fail e,
+        .Err(e) => if e is .Rpc(_) { [] } else { fail e },
     }
     for r in listed {
         if r.uri == uri { if r.ui is .Some(ui) { return Page { html, ui: ui.clone() } } }

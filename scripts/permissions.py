@@ -24,8 +24,10 @@ IMPORTS = {
     "Fs": "open openat open64 openat64 creat fopen opendir fdopendir unlink unlinkat rename renameat renamex_np mkdir mkdirat rmdir symlink link truncate chmod chown",
 }
 KIND = {name: cap for cap, names in IMPORTS.items() for name in names.split()}
-# What Blood's runtime imports for every program, even one that may do nothing. On Linux it reads `/proc/self`.
-RUNTIME = {"open"} if sys.platform.startswith("linux") else set()
+# What Blood's runtime imports for every program, even one that may do nothing. `open` puts `/dev/null` in the place of
+# a standard stream that is closed, and on Linux reads `/proc/self`. On macOS, `kill` tells the program itself that the
+# window may have changed after it was suspended. A use of the same functions by a package is hidden by this.
+RUNTIME = {"open", "kill"} if sys.platform == "darwin" else {"open"}
 # What each layer of the system gives. `Host` is all of them.
 LAYERS = {
     "Net": "Net", "Unix": "Net", "Dns": "Net", "Fs": "Fs", "TlsRoots": "Fs", "Process": "Process", "Signals": "Process",

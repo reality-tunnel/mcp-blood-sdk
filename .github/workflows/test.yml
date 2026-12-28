@@ -20,7 +20,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
-      BLOOD_VERSION: 0.0.21
+      BLOOD_VERSION: 0.0.25
       PYTHONUNBUFFERED: 1
     steps:
       - uses: actions/checkout@v5

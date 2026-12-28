@@ -1,5 +1,6 @@
 """Check the published manifests against their tag and the derived example against the checkout, and send it the guide's
 request."""
+import os
 from pathlib import Path
 import re
 import shutil
@@ -14,6 +15,10 @@ from servers import free_port
 root = Path(__file__).resolve().parents[1]
 readme = (root / "README.md").read_text()
 packages = re.findall(r"```blood\n(Package \{.*?\n\})\n```", readme, re.S)
+# A release stays with the Blood it was made for, which can be older than the one for this checkout. Blood fetches it
+# if it is missing.
+released_with = re.search(r"pin \*\*v[0-9.]+\*\* and use Blood ([0-9.]+[0-9])", readme).group(1)
+RELEASED = os.environ | {"BLOOD_TOOLCHAIN": released_with, "BLOOD_TOOLCHAIN_AUTO": "1"}
 
 
 def check(entry, source):
@@ -23,8 +28,8 @@ def check(entry, source):
         (Path(tmp) / "main.blood").write_text(source)
         local = manifest.replace("https://github.com/reality-tunnel/mcp-blood-sdk", root.as_uri())
         (Path(tmp) / "package.blood").write_text(local + "\n")
-        subprocess.run(["blood", "pkg", "lock"], cwd=tmp, check=True)
-        subprocess.run(["blood", "check"], cwd=tmp, check=True)
+        subprocess.run(["blood", "pkg", "lock"], cwd=tmp, env=RELEASED, check=True)
+        subprocess.run(["blood", "check"], cwd=tmp, env=RELEASED, check=True)
 
 
 # The normal build compiles this complete stdio server. Both guides should

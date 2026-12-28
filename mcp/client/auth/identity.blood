@@ -46,7 +46,7 @@ priv fn identify(c: Client, o: OAuth, a: Authority) -> Identity needs { http.Cli
         fail refuse("registration failed with status $status: ${mcp.text_field(v, "error_description") ?? mcp.text_field(v, "error") ?? "no reason given"}")
     }
     let .Some(id) = mcp.text_field(v, "client_id") else { fail refuse("registration returned no client id") }
-    let who = Identity { issuer: a.issuer.clone(), id, secret: mcp.text_field(v, "client_secret") ?? "", method: mcp.text_field(v, "token_endpoint_auth_method") ?? method }
+    let who = Identity { issuer: a.issuer.clone(), id, secret: mcp.text_field(v, "client_secret") ?? "", method: mcp.text_field(v, "token_endpoint_auth_method") ?? method.clone() }
     // It has the last word, but only among what was on offer.
     if !(who.method == "none" || who.method == "client_secret_basic" || who.method == "client_secret_post") { who.method = method }
     if who.method != "none" && who.secret.is_empty() { who.method = "none" }
