@@ -39,11 +39,11 @@ The [guide](docs/guide.md) covers both transports. Start with [hello](examples/h
 
 ## Install
 
-The standalone manifests below pin **v0.5.0** and use Blood 0.0.25. That release does not compile with Blood 0.0.28, which the code on `main` needs. Coming from v0.4.0? Update Blood first, as the [changelog](CHANGELOG.md) says. Coming from v0.3.0? Read the [upgrade notes](CHANGELOG.md#before-upgrading-from-v030) first, especially the stricter checks on client results and generated schemas.
+The standalone manifests below pin **v0.6.0** and use Blood 0.0.28. Coming from v0.5.0? Update Blood first, and follow the [changelog](CHANGELOG.md): grants name their source now, and some programs have to provide a TLS layer. Coming from v0.3.0? Read the [upgrade notes](CHANGELOG.md#before-upgrading-from-v030) first, especially the stricter checks on client results and generated schemas.
 
 ### Standalone server
 
-Copy [the v0.5.0 hello server](https://github.com/reality-tunnel/mcp-blood-sdk/blob/v0.5.0/examples/hello/main.blood) to `main.blood` in a new directory. Save this as `package.blood` beside it.
+Copy [the v0.6.0 hello server](https://github.com/reality-tunnel/mcp-blood-sdk/blob/v0.6.0/examples/hello/main.blood) to `main.blood` in a new directory. Save this as `package.blood` beside it.
 
 ```blood
 Package {
@@ -52,24 +52,24 @@ Package {
     deps: [
         Dep {
             name: "mcp"
-            source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "v0.5.0", path: "mcp" }
+            source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "v0.6.0", path: "mcp" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
     grants: [
-        Grant { via: ["mcp", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["mcp", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["mcp", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["mcp", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["mcp", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["mcp", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["mcp", "http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["mcp", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 ```
 
-Run `blood pkg lock` and `blood build hello.main -o hello`. For a server without the network, the [stdio edition](docs/guide.md#without-the-network) at tag `v0.5.0-stdio` needs four permissions and no grants. The manifests on this page use the full package.
+Run `blood pkg lock` and `blood build hello.main -o hello`. For a server without the network, the [stdio edition](docs/guide.md#without-the-network) at tag `v0.6.0-stdio` needs four permissions and no grants. The manifests on this page use the full package.
 
 ### Standalone client
 
-Copy [the v0.5.0 tools client](https://github.com/reality-tunnel/mcp-blood-sdk/blob/v0.5.0/examples/tools/main.blood) into a new directory as `main.blood`. Save this beside it as `package.blood` and run `blood pkg lock`, then `blood build tools.main -o tools`.
+Copy [the v0.6.0 tools client](https://github.com/reality-tunnel/mcp-blood-sdk/blob/v0.6.0/examples/tools/main.blood) into a new directory as `main.blood`. Save this beside it as `package.blood` and run `blood pkg lock`, then `blood build tools.main -o tools`.
 
 ```blood
 Package {
@@ -79,25 +79,25 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep {
             name: "mcp"
-            source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "v0.5.0", path: "mcp" }
+            source: .Git { url: "https://github.com/reality-tunnel/mcp-blood-sdk", tag: "v0.6.0", path: "mcp" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 ```
 
-The client uses `http` directly. Its permissions belong on the `Dep`, and grants for its dependencies start at `["http", ...]`. The same applies to servers that import `http` themselves.
+The client uses `http` and `tls` directly. Their permissions belong on the `Dep`, and grants for its dependencies start at `["http", ...]`. The same applies to servers that import `http` themselves.
 
 ## Limits
 
 - Connections are cheap: `Config.max_connections` defaults to 10,000. So are slow tools that return [`.Wait`](docs/guide.md#waiting-without-a-thread) while they sleep or call another service. A handler that blocks is not: it holds a thread, and a process can run about 210 of those at once. The rest wait in line.
 - HTTP is unencrypted and binds IPv4 only. Put a TLS proxy in front of anything that is not local.
-- On `main`, requests that a server or client makes go through a TLS layer that [you can choose](docs/guide.md#tls), such as AWS-LC. The default is Blood's own.
+- Requests that a server or client makes go through a TLS layer that [you can choose](docs/guide.md#tls), such as AWS-LC. The default is Blood's own.
 - `mcp.Local` keeps tasks, events and subscriptions in one process, where they do not survive a restart. The optional [durable package](docs/guide.md#durable-storage) keeps them on disk for a single server.
 - A client gets the pages of MCP Apps and the rules for showing them, but showing them is up to your program.
 
