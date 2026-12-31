@@ -1,10 +1,10 @@
-# Contributing
+# Working on it
 
 You need Blood 0.0.28, `just`, `jq`, Node.js, Bun and Python 3.
 
 ```sh
 just unit    # after each change: types, ownership and the unit tests
-just test    # everything, before a pull request. CI runs the same, and `just memory`
+just test    # everything. CI runs the same, and `just memory`
 just tear    # random orders of overlapping actions, with https://github.com/anomalyco/tear
 ```
 
@@ -22,10 +22,4 @@ Several checkouts can run `just test` at the same time. In one checkout, only on
 [How the SDK is built](docs/architecture.md) explains the parts of `mcp/`, the threads, the tests, and the rules that are easy to break.
 Code follows the [style guide of Blood](https://github.com/anomalyco/blood/blob/HEAD/docs/blood-style.md): one idea per file, types that rule out nonsense, and comments that say why. `just lint` must have no warnings.
 
-A behavior change needs a test. If the specification requires the behavior, the pull request should quote the sentence.
-
-[How it is tested](docs/architecture.md#how-it-is-tested) says what to keep in mind when you write one.
-
-## Issues
-
-Each issue gets one type (`bug`, `enhancement`, `question`), one status (`needs confirmation`, `needs repro`, `ready for work`, `good first issue`, `help wanted`), and, once it is actionable, a priority from `P0` to `P3`. `P0` means a severe vulnerability, or that connecting, exchanging messages, tools, resources or prompts do not work at all.
+[How it is tested](docs/architecture.md#how-it-is-tested) says what to keep in mind when you write a test.

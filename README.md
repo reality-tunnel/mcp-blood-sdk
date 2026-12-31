@@ -110,4 +110,4 @@ In the [published benchmark](bench/README.md) on a Linux VM with 8 AMD EPYC core
 
 ## Project
 
-[Contributing](CONTRIBUTING.md) · [How it is built](docs/architecture.md) · [Versioning and dependency policy](docs/policies.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [Apache-2.0](LICENSE)
+[Working on it](CONTRIBUTING.md) · [How it is built](docs/architecture.md) · [Changelog](CHANGELOG.md) · [Apache-2.0](LICENSE)
