@@ -2,6 +2,8 @@
 
 # MCP Blood SDK
 
+[![BloodPkg](https://bloodpkg.org/badge/reality-tunnel/mcp-blood-sdk.svg)](https://bloodpkg.org/pkg/reality-tunnel/mcp-blood-sdk/)
+
 A [Model Context Protocol](https://modelcontextprotocol.io) SDK written in [Blood](https://blood-lang.org).
 
 It implements protocol revision `2026-07-28`: servers and [clients](docs/guide.md#client) over Streamable HTTP and stdio, with the [Tasks](https://github.com/modelcontextprotocol/ext-tasks) and [Events](https://github.com/modelcontextprotocol/ext-events) extensions on both sides, tools with [pages](docs/guide.md#pages) ([MCP Apps](https://github.com/modelcontextprotocol/ext-apps)), [skills](docs/guide.md#skills), and OAuth. It passes every required server and client scenario of the [official conformance suite](https://github.com/modelcontextprotocol/conformance) 0.2.0 for that revision, and the [proposed Events scenarios](https://github.com/modelcontextprotocol/conformance/pull/521). See the [roadmap](ROADMAP.md).
