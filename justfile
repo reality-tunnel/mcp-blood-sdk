@@ -48,8 +48,13 @@ sanitizers: packages
 [parallel]
 previous: (compile "scripts/previous.sh") (compile "python3 scripts/manifest.py") (compile "scripts/refused.sh")
 
+# Before the two checks that need it, because Git cannot fetch one tag twice at once
 [private]
-compile command: packages
+released:
+    scripts/released.sh
+
+[private]
+compile command: packages released
     nice -n 10 {{command}}
 
 # A server without the network, built as people outside would, and what the compiler has to refuse

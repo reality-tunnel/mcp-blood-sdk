@@ -40,7 +40,7 @@ for page in ("README.md", "docs/guide.md"):
     assert f"```blood\n{hello}\n```" in (root / page).read_text(), f"{page} needs the complete hello example"
 
 # The programs as they were released, because the examples of this checkout can need more.
-tag = re.search(r'tag: "(v[0-9.]+)"', readme).group(1)
+tag = subprocess.check_output(["scripts/released.sh"], cwd=root, text=True).strip()
 for name in ("hello", "tools"):
     source = f"examples/{name}/main.blood"
     assert f"/blob/{tag}/{source}" in readme, f"README needs a link to {source} of {tag}"
