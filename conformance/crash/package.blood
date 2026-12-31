@@ -7,5 +7,6 @@ Package {
         Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "crashcheck", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

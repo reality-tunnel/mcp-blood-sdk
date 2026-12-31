@@ -155,7 +155,7 @@ refusals() {
     tests/stdio/server/main.blood > "$dir/main.blood"
   sed "s|@SDK@|file://$repos/release|" tests/stdio/server/package.blood.in > "$dir/package.blood"
   if (cd "$dir" && blood pkg lock && blood check) > "$dir/log.txt" 2>&1; then fail "a tool used the network" "$dir/log.txt"
-  elif grep -q 'add .needs { std.sys.Net }' "$dir/log.txt"; then echo "ok   refused: tool"
+  elif grep -q 'needs .std.sys.Net., which the enclosing definition does not hold' "$dir/log.txt"; then echo "ok   refused: tool"
   else fail "the tool was refused, but for another reason" "$dir/log.txt"; fi
   [ ! -f "$work/failed" ]
 }

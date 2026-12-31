@@ -74,11 +74,11 @@ pub fn main() -> u8 {
         if args[0] == "--" { return provide { mcp.client.Offline, Eager(evidence(std.json.Value.Null), std.os.env("TRACEPARENT") ?? "") } { start(scenario, args[1..].to_vec()) } }
         let context = object(std.os.env("MCP_CONFORMANCE_CONTEXT") ?? "")
         if scenario == "auth/shared" {
-            return provide { http.Client.Reactor(mcp.client.reach(url)) } { provide { Eager(evidence(context), std.os.env("TRACEPARENT") ?? ""), Robot, mcp.client.Vault.File(std.os.env("SIGN_IN_VAULT") ?? "") } {
+            return provide { tls.Unaudited, http.Client.Reactor(mcp.client.reach(url)) } { provide { Eager(evidence(context), std.os.env("TRACEPARENT") ?? ""), Robot, mcp.client.Vault.File(std.os.env("SIGN_IN_VAULT") ?? "") } {
                 shared(url, sign_in_for(scenario, context, url))
             } }
         }
-        provide { http.Client.Reactor(mcp.client.reach(url)) } { provide { Eager(evidence(context), std.os.env("TRACEPARENT") ?? ""), Robot, mcp.client.Vault.Forget } {
+        provide { tls.Unaudited, http.Client.Reactor(mcp.client.reach(url)) } { provide { Eager(evidence(context), std.os.env("TRACEPARENT") ?? ""), Robot, mcp.client.Vault.Forget } {
             if scenario == "own/sign-in" { return sign_in_for_real(url) }
             let sign_in: mcp.client.SignIn = if scenario.starts_with("auth/") { sign_in_for(scenario, context, url) } else { .None }
             let config = mcp.client.Config {

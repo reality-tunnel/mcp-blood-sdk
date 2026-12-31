@@ -1,5 +1,5 @@
 /// Tools that wait without a thread, for `scripts/e2e.py`.
-namespace conformance.server
+namespace conformance.fixture
 
 const WAIT_ARGS: str = r#"{"type":"object","properties":{
   "ms": {"type": "integer"}, "urls": {"type": "array", "items": {"type": "string"}},

@@ -1,13 +1,16 @@
 /// Sending webhooks over the network, and which addresses they may go to.
 namespace mcp
 
+/// Everything the SDK keeps in this process, without webhooks. Blood's own TLS is for requests that tools wait for.
+pub bundle Local = { Services, Webhooks.Off, tls.Unaudited }
+
 /// `Local`, sending webhooks to any endpoint that proves it wants them.
-pub bundle LocalWithWebhooks = { Hub.Memory, TaskStore.Memory, EventLog.Memory, Events.Memory, Waits.Memory, http.DnsLookup, Webhooks.Send }
+pub bundle LocalWithWebhooks = { Services, http.DnsLookup, Webhooks.Send, tls.Unaudited }
 
 /// Sends over HTTPS to any public address, once the endpoint has answered a challenge. The address
 /// is checked when connecting, so a name that later points inside your network is refused.
 pub layer Webhooks.Send: Webhooks
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
 {
     fn rule(_principal: str, _url: str) -> CallbackRule { CallbackRule { trust: .Verify } }
 

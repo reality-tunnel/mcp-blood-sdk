@@ -111,7 +111,7 @@ pub fn main() -> u8 {
 
 /// Existing server wrappers can run without access to the filesystem or standard error.
 fn start_http(move config: mcp.http.Config)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, mcp.http.Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, mcp.http.Auth, mcp.Wires, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     mcp.http.serve(move config)?

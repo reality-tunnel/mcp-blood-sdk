@@ -26,7 +26,7 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
 }
 ```
 
-From the repository root, build it with Blood 0.0.25 and send one request. Look for `42` in the first text block.
+From the repository root, build it with Blood 0.0.28 and send one request. Look for `42` in the first text block.
 
 ```sh
 blood pkg fetch
@@ -331,7 +331,7 @@ Not implemented, and optional in the extension: subscriptions that never expire,
 
 ## Durable storage
 
-The optional [`durable`](../durable/package.blood) package stores tasks, events and webhook subscriptions in a directory. The [restart example](../examples/restart/main.blood) uses a derived tool, a typed form and a health check on one HTTP port. Run it from the checkout with Blood 0.0.25.
+The optional [`durable`](../durable/package.blood) package stores tasks, events and webhook subscriptions in a directory. The [restart example](../examples/restart/main.blood) uses a derived tool, a typed form and a health check on one HTTP port. Run it from the checkout with Blood 0.0.28.
 
 ```sh
 mkdir -p build
@@ -344,7 +344,7 @@ The script starts the server on a free port, checks `GET /health`, calls `ask` a
 Add `durable` next to `mcp` in your dependencies. This workspace uses [these declarations](../examples/restart/package.blood). When fetching from Git, use the same revision of the SDK for both, with path `durable` for the second, and grant `[.Fs]` via `["durable", "kv"]`. Replace `mcp.Local` with these three providers and handle `durable.OpenError` at startup.
 
 ```blood
-provide { std.sys.Host, std.tasks.PoolTasks, durable.Store("my-state"), durable.Services, mcp.Webhooks.Off, MyHandler } {
+provide { std.sys.Host, std.tasks.PoolTasks, durable.Store("my-state"), durable.Services, mcp.Webhooks.Off, tls.Unaudited, MyHandler } {
     mcp.stdio.serve(mcp.stdio.Config {})?
 }
 ```
@@ -531,6 +531,18 @@ curl -sS http://127.0.0.1:3000/mcp \
 
 With this HTTP server configured in Codex CLI 0.179.0, start it with `codex --enable mcp_2026_07_28`. Otherwise that version sends the older `initialize` request, which this SDK does not implement.
 
+### TLS
+
+Outgoing HTTPS goes through whichever `tls.Tls` layer `main` provides. That covers tools that wait for a request, webhooks and the client. `mcp.Local` brings `tls.Unaudited`, Blood's own. To use another, start from `mcp.Services`, which is `mcp.Local` without webhooks and TLS. This server uses AWS-LC:
+
+```blood
+provide { std.sys.Host, std.tasks.PoolTasks, mcp.Services, mcp.Webhooks.Off, tls.awslc.Sys, tls.awslc.Live, MyHandler } {
+    mcp.stdio.serve(mcp.stdio.Config {})?
+}
+```
+
+It needs `Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }`. Blood's bindings to AWS-LC are unaudited too. The signatures of access tokens still use Blood's own code.
+
 ### Other HTTP paths
 
 To serve a page, health check or webhook on the same port, provide a `mcp.http.Fallback` layer alongside your handler and call `mcp.http.serve_with(config)`. Add `http` as a direct dependency as in the [client manifest](../README.md#standalone-client).
@@ -586,7 +598,7 @@ let rules = mcp.http.TokenRules {
     issuer: "https://auth.example.com",
     scopes: ["notes"],                           // what everybody needs
 }
-provide { http.DnsLookup } { provide { http.Client.Reactor(mcp.client.reach(rules.issuer)) } {
+provide { http.DnsLookup } { provide { tls.Unaudited, http.Client.Reactor(mcp.client.reach(rules.issuer)) } {
     provide { Notes, mcp.http.Auth.Tokens(rules) } { mcp.http.serve(config)? }
 } }
 ```
@@ -664,7 +676,7 @@ A program can use only one of the two editions, and so do its dependencies.
 `mcp.client` talks to MCP servers over HTTP, and to [programs on this machine](#local-servers). [`examples/tools`](../examples/tools/main.blood) is a whole program. The heart of it:
 
 ```blood
-provide { http.Client.Reactor(mcp.client.reach(url)), mcp.client.App.Quiet, mcp.client.Browser.None, mcp.client.Vault.Forget } {
+provide { tls.Unaudited, http.Client.Reactor(mcp.client.reach(url)), mcp.client.App.Quiet, mcp.client.Browser.None, mcp.client.Vault.Forget } {
     let c = mcp.client.Client.new(mcp.client.Config { url, info: mcp.Implementation { name: "my-app", version: "1.0.0" } })
     for t in c.list_tools()? { ... }
     let r = c.call_tool("add", args)?
@@ -901,7 +913,7 @@ sign_in: .OAuth(mcp.client.OAuth { redirect_uri: "http://localhost:3118/callback
 You provide two layers, next to your `App`:
 
 ```blood
-provide { http.Client.Reactor(mcp.client.reach(url)), MyApp, mcp.client.Browser.System, mcp.client.Vault.File("$home/.local/state/my-app/secrets.json") } { ... }
+provide { tls.Unaudited, http.Client.Reactor(mcp.client.reach(url)), MyApp, mcp.client.Browser.System, mcp.client.Vault.File("$home/.local/state/my-app/secrets.json") } { ... }
 ```
 
 `Browser.System` opens the user's default browser on macOS and Linux, and catches the redirect on this machine.

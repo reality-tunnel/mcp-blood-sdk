@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+Breaking:
+
+- Needs Blood 0.0.28. Install it with `blood toolchain install 0.0.28`. Every `Grant` in your manifest now needs `source: .Blood`. Then run `blood pkg update`.
+- Blood's HTTP client no longer brings its own TLS. Programs that provide `http.Client.Reactor`, `mcp.Webhooks.Send` or `durable.Services` also provide a TLS layer. `tls.Unaudited` is the one they used until now. It needs `Dep { name: "tls", source: .Blood, caps: [.Fs] }`.
+- Servers with `mcp.Local` or `mcp.LocalWithWebhooks` need no change. Both bring `tls.Unaudited`.
+- A function of your own that serves, and so names what it needs, now needs `mcp.Wires` instead of `std.sys.Net` and `std.sys.Poll`.
+
+New:
+
+- `mcp.Services` is `mcp.Local` without webhooks and TLS, for a server that [brings its own TLS](docs/guide.md#tls), such as AWS-LC.
+
 ## 0.5.0 (2026-12-27)
 
 Breaking:

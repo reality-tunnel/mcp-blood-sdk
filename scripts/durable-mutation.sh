@@ -5,7 +5,7 @@ set -eu
 tree=$(mktemp -d "$PWD/build/mutant.XXXXXXXX")
 trap 'rm -rf "$tree"' EXIT
 cp -R mcp durable conformance package.lock "$tree/"
-sed 's|members: .*|members: ["mcp", "durable", "conformance/server", "conformance/restart"]|' workspace.blood >"$tree/workspace.blood"
+sed 's|members: .*|members: ["mcp", "durable", "conformance/fixture", "conformance/restart"]|' workspace.blood >"$tree/workspace.blood"
 file="$tree/mcp/events/memory.blood"
 sed '/fn deliver(/,/fn tick()/ { /save_hook(r.hooks\[i\])/d; }' "$file" >"$tree/mutant"
 cmp -s "$file" "$tree/mutant" && exit 1

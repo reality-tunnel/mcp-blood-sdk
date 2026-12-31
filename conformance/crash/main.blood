@@ -26,7 +26,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
         "net" => {
             provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, mcp.Local, Dice.Seeded(arg_u64(1, 0), arg_u64(2, 20)), Runs.Counted } {
                 provide { Net.Flaky, Counting, mcp.http.Auth.Open } {
-                    provide { http.Client.Reactor(mcp.client.reach("http://127.0.0.1/")), mcp.client.App.Quiet, mcp.client.Browser.None, mcp.client.Vault.Forget } {
+                    provide { tls.Unaudited, http.Client.Reactor(mcp.client.reach("http://127.0.0.1/")), mcp.client.App.Quiet, mcp.client.Browser.None, mcp.client.Vault.Forget } {
                         match std.sys.Env.arg(3) ?? "" {
                             "retry" => provide { SendAgain } { over_flaky_net(300, 0, false).text() },
                             "forget" => over_flaky_net(0, 300, true).text(),

@@ -100,7 +100,7 @@ pub layer Counting: mcp.Handler needs { Runs } {
 }
 
 priv fn serve(port: std.sync.Atomic<u64>, stop: mcp.http.Stop)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, mcp.http.Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, mcp.http.Auth, mcp.Wires, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let .Ok(server) = try mcp.http.Server.bind(mcp.http.Config { port: 0 }) else { return }
     port.store(server.port().to_u64(), .Release)
@@ -200,7 +200,7 @@ pub fn NetReport.is_fine(r: NetReport) -> bool {
 
 pub fn over_flaky_net(calls: u64, events: u64, forget: bool) -> NetReport
     needs {
-        mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, mcp.http.Auth, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, mcp.http.Auth, mcp.Wires, std.sys.Clock,
         std.sys.Random, std.sys.Process, std.tasks.Tasks, http.Client, mcp.client.App, mcp.client.Browser, mcp.client.Vault, Runs, Dice,
     }
 {

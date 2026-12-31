@@ -43,7 +43,7 @@ layer Health: mcp.http.Fallback {
 }
 
 pub fn main() -> u8 fails { durable.OpenError, std.sys.IoError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, durable.Store("decisions.db"), durable.Services, mcp.Webhooks.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks, durable.Store("decisions.db"), durable.Services, mcp.Webhooks.Off, tls.Unaudited } {
         let port = std.num.parse_u64(std.sys.Env.arg(0) ?? "3000") ?? 65_536
         if port > 65_535 { return 2 }
         provide { mcp.http.Auth.Open, Decisions, Questions.Added, Health } {

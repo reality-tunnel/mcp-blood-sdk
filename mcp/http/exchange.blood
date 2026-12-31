@@ -18,7 +18,7 @@ priv fn after(keep: bool) -> After { if keep { .Next } else { .Close } }
 
 /// Answers `req`.
 priv fn respond(shop: Shop, mut c: Conn, req: Request, config: Config) -> After
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, mcp.Wires, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError }
 {
     let keep = req.head.keep_alive
@@ -126,7 +126,7 @@ priv fn drop_running(shop: Shop, key: u64) -> Option<std.sync.Shared<std.sync.At
 }
 
 priv fn run_call(shop: Shop, mut c: Conn, call: mcp.Call, chunked: bool, keep: bool, move cors: str, config: Config) -> After
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, mcp.Wires, std.sys.Clock, std.sys.Random }
 {
     let frames: std.sync.Channel<mcp.Frame> = std.sync.Channel.new<mcp.Frame>(QUEUE)
     let sink = frames.sink()

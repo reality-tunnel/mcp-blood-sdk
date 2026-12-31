@@ -1,5 +1,5 @@
 /// Event fixtures, and the controls the Events suite uses to provoke what no client can ask for.
-namespace conformance.server
+namespace conformance.fixture
 
 struct Override { url: str, attempts: u64, window: std.time.Duration, gap: std.time.Duration }
 struct Abandoned { url: str, message: str, attempts: u64, reason: str }

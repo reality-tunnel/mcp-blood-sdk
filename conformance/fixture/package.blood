@@ -1,0 +1,8 @@
+/// What the MCP conformance suite and our own tests call, for the servers that keep it in memory or on disk.
+Package {
+    name: "conformance-fixture"
+    deps: [
+        Dep { name: "mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

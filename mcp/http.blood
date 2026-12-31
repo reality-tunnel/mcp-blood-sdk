@@ -143,7 +143,7 @@ pub fn Server.close(move s: Server) needs { std.sys.Net } {
 /// watcher ends the process at once. If you need such threads, call `std.sys.Signals.open([.Int, .Term])`
 /// before the first of them, and close that watcher after `serve`.
 pub fn serve(move config: Config)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, mcp.Wires, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let server = Server.bind(move config)?
@@ -152,7 +152,7 @@ pub fn serve(move config: Config)
 
 /// Like `serve`, with the Linux file limit from procfs and warnings on standard error.
 pub fn serve_on_host(move config: Config)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Fs, std.sys.Stdio, mcp.Wires, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     provide { Fallback.None } { serve_with(Config.for_host(move config))? }
@@ -160,7 +160,7 @@ pub fn serve_on_host(move config: Config)
 
 /// Serves MCP and gives other paths to the Fallback layer. Stops on the same signals as `serve`.
 pub fn serve_with(move config: Config)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Stdio, mcp.Wires, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let server = Server.bind(move config)?
@@ -169,7 +169,7 @@ pub fn serve_with(move config: Config)
 
 /// Like `serve`, after binding and inspecting `server.port()`. The same Linux signal precautions apply.
 pub fn Server.run_on_signals(move server: Server)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Stdio, mcp.Wires, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     provide { Fallback.None } { Server.run_on_signals_with(move server)? }
@@ -177,14 +177,14 @@ pub fn Server.run_on_signals(move server: Server)
 
 /// Like `run_on_signals`, with a Fallback for other paths.
 pub fn Server.run_on_signals_with(move server: Server)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Stdio, mcp.Wires, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     provide { Diagnostics.Stderr } { until_signal(move server)? }
 }
 
 priv fn until_signal(move server: Server)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, Diagnostics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, Diagnostics, mcp.Wires, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let signals = std.sys.Signals.open([.Int, .Term]) catch {
@@ -229,7 +229,7 @@ priv layer Interrupt.Signals(signals: view std.sys.SignalWatcher): Interrupt nee
 
 /// Serves until `stop` is requested or the task it runs in is cancelled, then ends open streams and waits for running requests.
 pub fn Server.run(move s: Server, move stop: Stop)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, mcp.Wires, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     provide { Fallback.None, Interrupt.Never, Diagnostics.Quiet } { serve_until(move s, move stop)? }
@@ -237,7 +237,7 @@ pub fn Server.run(move s: Server, move stop: Stop)
 
 /// Like `run`, with a Fallback for other paths.
 pub fn Server.run_with(move s: Server, move stop: Stop)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, std.sys.Stdio, mcp.Wires, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     provide { Interrupt.Never, Diagnostics.Stderr } { serve_until(move s, move stop)? }
@@ -272,7 +272,7 @@ priv fn accept_all(shop: Shop, listener: std.os.Fd, limit: u64, mut reserve: Res
 }
 
 priv fn serve_until(move s: Server, move stop: Stop)
-    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, Diagnostics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Interrupt }
+    needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, Diagnostics, mcp.Wires, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Interrupt }
     fails { std.sys.IoError }
 {
     let Server { listener, config, .. } = move s

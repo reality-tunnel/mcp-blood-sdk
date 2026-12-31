@@ -39,10 +39,12 @@ hello = hello[hello.index("namespace hello"):].rstrip()
 for page in ("README.md", "docs/guide.md"):
     assert f"```blood\n{hello}\n```" in (root / page).read_text(), f"{page} needs the complete hello example"
 
-check("tools.main", (root / "examples/tools/main.blood").read_text())
+# The programs as they were released, because the examples of this checkout can need more.
 tag = re.search(r'tag: "(v[0-9.]+)"', readme).group(1)
-assert f"/blob/{tag}/examples/hello/main.blood" in readme
-check("hello.main", subprocess.check_output(["git", "show", f"{tag}:examples/hello/main.blood"], cwd=root, text=True))
+for name in ("hello", "tools"):
+    source = f"examples/{name}/main.blood"
+    assert f"/blob/{tag}/{source}" in readme, f"README needs a link to {source} of {tag}"
+    check(f"{name}.main", subprocess.check_output(["git", "show", f"{tag}:{source}"], cwd=root, text=True))
 
 # The derived server is built from this checkout. The normal build checks stdio.
 auth, call = re.search(r"`(mcp\.http\.Auth\.\w+)`.*?`(mcp\.http\.[^`]+)`", readme).groups()

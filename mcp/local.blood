@@ -1,8 +1,9 @@
 /// What a server keeps in its own process, and the threads that run beside its requests.
 namespace mcp
 
-/// Everything the SDK keeps in this process, without webhooks.
-pub bundle Local = { Hub.Memory, TaskStore.Memory, EventLog.Memory, Events.Memory, Waits.Memory, Webhooks.Off }
+/// Everything the SDK keeps in this process. Add a `Webhooks` layer, and a TLS layer of your choice such as
+/// `tls.awslc.Live`. `Local` has both.
+pub bundle Services = { Hub.Memory, TaskStore.Memory, EventLog.Memory, Events.Memory, Waits.Memory }
 
 /// A request that stays open after `answer` returns.
 @derive(Copy)

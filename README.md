@@ -11,7 +11,7 @@ It implements protocol revision `2026-07-28`: servers and [clients](docs/guide.m
 
 ## A server
 
-This is the hello example from this checkout. With Blood 0.0.25, run `blood pkg fetch` and `blood run hello.main` from the repository root. The server reads MCP messages on standard input. To use the published SDK in a separate project, see [Install](#install).
+This is the hello example from this checkout. With Blood 0.0.28, run `blood pkg fetch` and `blood run hello.main` from the repository root. The server reads MCP messages on standard input. To use the published SDK in a separate project, see [Install](#install).
 
 ```blood
 namespace hello
@@ -39,7 +39,7 @@ The [guide](docs/guide.md) covers both transports. Start with [hello](examples/h
 
 ## Install
 
-The standalone manifests below pin **v0.5.0** and use Blood 0.0.25. Coming from v0.4.0? Update Blood first, as the [changelog](CHANGELOG.md) says. Coming from v0.3.0? Read the [upgrade notes](CHANGELOG.md#before-upgrading-from-v030) first, especially the stricter checks on client results and generated schemas.
+The standalone manifests below pin **v0.5.0** and use Blood 0.0.25. That release does not compile with Blood 0.0.28, which the code on `main` needs. Coming from v0.4.0? Update Blood first, as the [changelog](CHANGELOG.md) says. Coming from v0.3.0? Read the [upgrade notes](CHANGELOG.md#before-upgrading-from-v030) first, especially the stricter checks on client results and generated schemas.
 
 ### Standalone server
 
@@ -69,7 +69,7 @@ Run `blood pkg lock` and `blood build hello.main -o hello`. For a server without
 
 ### Standalone client
 
-Copy [the tools client](examples/tools/main.blood) into a new directory as `main.blood`. Save this beside it as `package.blood` and run `blood pkg lock`, then `blood build tools.main -o tools`.
+Copy [the v0.5.0 tools client](https://github.com/reality-tunnel/mcp-blood-sdk/blob/v0.5.0/examples/tools/main.blood) into a new directory as `main.blood`. Save this beside it as `package.blood` and run `blood pkg lock`, then `blood build tools.main -o tools`.
 
 ```blood
 Package {
@@ -97,6 +97,7 @@ The client uses `http` directly. Its permissions belong on the `Dep`, and grants
 
 - Connections are cheap: `Config.max_connections` defaults to 10,000. So are slow tools that return [`.Wait`](docs/guide.md#waiting-without-a-thread) while they sleep or call another service. A handler that blocks is not: it holds a thread, and a process can run about 210 of those at once. The rest wait in line.
 - HTTP is unencrypted and binds IPv4 only. Put a TLS proxy in front of anything that is not local.
+- On `main`, requests that a server or client makes go through a TLS layer that [you can choose](docs/guide.md#tls), such as AWS-LC. The default is Blood's own.
 - `mcp.Local` keeps tasks, events and subscriptions in one process, where they do not survive a restart. The optional [durable package](docs/guide.md#durable-storage) keeps them on disk for a single server.
 - A client gets the pages of MCP Apps and the rules for showing them, but showing them is up to your program.
 

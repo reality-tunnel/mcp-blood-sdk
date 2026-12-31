@@ -2,8 +2,8 @@
 /// the edition for stdio, which has `stdio_only/waits.blood` instead.
 namespace mcp
 
-/// What waiting needs from the system.
-pub bundle Wires = { std.sys.Net, std.sys.Poll }
+/// What waiting needs from the system, and the TLS for the requests it makes.
+pub bundle Wires = { std.sys.Net, std.sys.Poll, tls.Tls }
 
 /// Wakes a thread that sits in a `Poll`.
 priv linear struct Bell { raw: std.sys.Waker }
@@ -100,8 +100,7 @@ priv fn begin_fetch(mut f: Fetches, move trip: Trip, key: u64, errand: u64, now:
         http.PreparedOpen.zeroize(move open)
         return .Err("No file handles left for another fetch")
     }
-    let ticket = f.core.submit_open(move open, now)
-    if ticket.gen == 0 { return .Err("The request could not be started") }
+    let ticket = f.core.submit_open(move open, now) catch { e => return .Err(e.describe()) }
     let slot = ticket.slot.to_u64()
     put_flight(mut f, Flight { ticket, key, errand, limit, status: 0, headers: http.ClientHeaders.new(), data: std.bytes.Bytes.new(), body: .None })
     .Ok(slot)
@@ -124,7 +123,7 @@ priv fn put_flight(mut f: Fetches, move it: Flight) needs { Wires, std.sys.Clock
 priv fn stop_flight(mut core: http.ClientReactorCore, move it: Flight) needs { Wires, std.sys.Clock, std.sys.Random } {
     let Flight { ticket, body, .. } = move it
     let now = std.sys.Clock.now()
-    if move body is .Some(b) { let _ = core.submit_close(move b, true, now) } else { let _ = core.submit_cancel(ticket, now) }
+    if move body is .Some(b) { let _ = try core.submit_close(move b, .Abort, now) } else { let _ = core.submit_cancel(ticket, now) }
 }
 
 /// Takes the flight a completion belongs to, unless it was given up meanwhile.
@@ -146,7 +145,7 @@ priv fn ended_fetches(mut f: Fetches, now: u64) -> Vec<Ended> needs { Wires, std
                     it.status = status
                     it.headers = headers
                     read_on(mut f, mut out, move it, move body, now)
-                } else { let _ = f.core.submit_close(move body, true, now) }
+                } else { let _ = try f.core.submit_close(move body, .Abort, now) }
             }
             .ReadDone { slot, gen, chunk } => {
                 if move take_flight(mut f, slot, gen) is .Some(it) { take_chunk(mut f, mut out, move it, chunk, now) }
@@ -168,8 +167,8 @@ priv fn fail_flight(mut f: Fetches, mut out: Vec<Ended>, move it: Flight, why: s
 priv const FETCH_CHUNK: u64 = 65_536
 
 priv fn read_on(mut f: Fetches, mut out: Vec<Ended>, move it: Flight, move body: http.BodyHandle, now: u64) needs { Wires, std.sys.Clock, std.sys.Random } {
-    let started = f.core.submit_read(body, FETCH_CHUNK, now).is_ok()
-    if move std.mem.replace(mut it.body, .Some(move body)) is .Some(old) { let _ = f.core.submit_close(move old, true, now) }
+    let started = (try f.core.submit_read(body, FETCH_CHUNK, now)).is_ok()
+    if move std.mem.replace(mut it.body, .Some(move body)) is .Some(old) { let _ = try f.core.submit_close(move old, .Abort, now) }
     if started { put_flight(mut f, move it) } else { fail_flight(mut f, mut out, move it, "The response could not be read") }
 }
 
@@ -179,9 +178,9 @@ priv fn take_chunk(mut f: Fetches, mut out: Vec<Ended>, move it: Flight, chunk: 
     let .Some(body) = move std.mem.replace(mut it.body, .None) else { return fail_flight(mut f, mut out, move it, "The response could not be read") }
     if !chunk.done { return read_on(mut f, mut out, move it, move body, now) }
     // Closing an ended body returns its connection to the pool.
-    let _ = f.core.submit_close(move body, false, now)
+    let _ = try f.core.submit_close(move body, .Graceful, now)
     let got = Fetched { status: it.status, headers: it.headers.clone(), body: it.data.view_of().to_vec() }
     out.push(Ended { key: it.key, errand: it.errand, how: .Fetched(got) })
     let Flight { body: none, .. } = move it
-    if move none is .Some(b) { let _ = f.core.submit_close(move b, true, now) }
+    if move none is .Some(b) { let _ = try f.core.submit_close(move b, .Abort, now) }
 }

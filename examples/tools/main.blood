@@ -20,7 +20,7 @@ pub fn main() -> u8 {
         } else {
             if args.len() != 1 && args.len() != 3 { return usage() }
             let secrets = "${std.os.env("HOME") ?? "."}/.local/state/mcp-tools/secrets.json"
-            provide { http.DnsLookup } { provide { http.Client.Reactor(mcp.client.reach(args[0])), Warnings, mcp.client.Browser.System, mcp.client.Vault.File(secrets) } {
+            provide { http.DnsLookup } { provide { tls.Unaudited, http.Client.Reactor(mcp.client.reach(args[0])), Warnings, mcp.client.Browser.System, mcp.client.Vault.File(secrets) } {
                 try connect(args[0], args[1..].to_vec())
             } }
         }

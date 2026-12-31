@@ -37,7 +37,7 @@ test "a transport can name a wait before it starts but cannot take a live key" {
 }
 
 test "a signal wakes the driver" {
-    provide { std.sys.Host, Waits.Memory } {
+    provide { std.sys.Host, Local } {
         let p = Parking.new()
         let .Some(fetches) = move open_fetches(p) else { Parking.close(move p); assert false; return }
         assert Waits.signal("a", "1")
@@ -52,7 +52,7 @@ test "a signal wakes the driver" {
 }
 
 test "a queued signal belongs to the call already waiting for it" {
-    provide { std.sys.Host, Waits.Memory } {
+    provide { std.sys.Host, Local } {
         let p = Parking.new()
         let .Some(fetches) = move open_fetches(p) else { Parking.close(move p); assert false; return }
         let lot = Lot {
