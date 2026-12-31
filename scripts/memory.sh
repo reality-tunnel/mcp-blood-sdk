@@ -4,12 +4,20 @@ set -eu
 dir=build/memory
 rm -rf "$dir"
 mkdir -p "$dir"
-blood build conformance.server.main --asan -o "$dir/server"
-blood build conformance.client.main --asan -o "$dir/client"
-blood build gate.main --asan -o "$dir/gate"
-blood build tools.main --asan -o "$dir/tools"
-blood build library.main --asan -o "$dir/library"
-blood build dice.main --asan -o "$dir/dice"
+# Two at a time, each with a store of its own, because two Blood commands in one store interrupt each other.
+# usage: build STORE PROGRAM ...
+build() {
+  store=$1
+  shift
+  for program; do
+    name=${program##*.}
+    blood --db "build/store-$store" build "$program.main" --asan -o "$dir/$name" || return 1
+  done
+}
+build memory-one conformance.server gate library &
+first=$!
+build memory-two conformance.client tools dice || { wait "$first" || true; exit 1; }
+wait "$first"
 
 # Without this, released memory is used again at once, which hides mistakes.
 export BLOOD_RT_NOCACHE=1

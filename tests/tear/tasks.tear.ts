@@ -191,7 +191,8 @@ export default test<Act, State, { server: typeof server }>({
       }
       if (TTL > 0 && age > TTL + 150) assert(seen.status === MISSING, "forgotten-on-time", `task ${i}: ${seen.status} after ${Math.round(age)} ms`);
       if (!w.state.quiet || seen.status === MISSING) return;
-      w.collect(seen.status);
+      // Not the bare status: "failed 3 trials" reads like a failed test
+      w.collect(`task-${seen.status}`);
       const answered = KEYS[t.kind].every((key) => t.acks.some((k) => k.ok && k.key === key));
       const cancelled = t.acks.some((k) => k.op === "cancel");
       if (!cancelled && (answered || KEYS[t.kind].length === 0)) assert(seen.status === (t.kind === "crash" ? "failed" : "completed"), "finishes", `task ${i} (${t.kind}): ${seen.status}`);
