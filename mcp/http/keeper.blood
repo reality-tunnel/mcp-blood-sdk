@@ -231,28 +231,26 @@ priv fn look_after(shop: Shop, now: u64, config: Config, mut scratch: std.bytes.
         let some = Vec.new_linear<Running>()
         for i in 0..all.len_linear() {
             if now > all[i].since_ns + PATIENCE_NS {
-                some.push_linear(Running { key: all[i].key, since_ns: 0, fd: all[i].fd, x: std.sync.Shared.share(all[i].x), gone: std.sync.Shared.share(all[i].gone) })
+                some.push_linear(Running { key: all[i].key, since_ns: 0, x: std.sync.Shared.share(all[i].x), gone: std.sync.Shared.share(all[i].gone) })
             }
         }
         some
     }
     for r in move old {
-        // The worker cannot close the descriptor while this holds a share of the exchange.
-        let fd = std.os.from_raw(r.fd)
-        let left = std.sync.Shared.with_mutex(r.x) { mut x =>
-            if x.lost { false } else {
-                let there = if x.early.len() < READ_CHUNK { still_there(fd, mut scratch) } else { true }
-                if there && scratch.len() > 0 && x.early.len() < READ_CHUNK { x.early.push_bytes(scratch) }
+        // The worker cannot have its connection back while this holds a share of the line.
+        let left = std.sync.Shared.with_mutex(r.x) { mut line =>
+            if line.x.lost { false } else {
+                let there = if line.x.early.len() < READ_CHUNK { still_there(line.conn.fd, mut scratch) } else { true }
+                if there && scratch.len() > 0 && line.x.early.len() < READ_CHUNK { line.x.early.push_bytes(scratch) }
                 scratch.clear()
-                let fine = there && (move_along(fd, mut x, now, config) || x.last)
+                let fine = there && (move_along(line.conn.fd, mut line.x, now, config) || line.x.last)
                 if !fine {
-                    x.lost = true
-                    x.frames.close()
+                    line.x.lost = true
+                    line.x.frames.close()
                 }
                 !fine
             }
         }
-        let _ = std.os.into_raw(move fd)
         if left { std.sync.Shared.with(r.gone, { g => g.store(true, .Release) }) }
         close_running(move r)
     }

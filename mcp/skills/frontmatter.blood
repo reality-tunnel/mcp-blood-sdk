@@ -21,7 +21,7 @@ priv const YAML_LIMITS: yaml.Options = yaml.Options {
 }
 
 priv fn yaml_to_json(text: str) -> str fails { BadSkill } {
-    let doc = yaml.parse_with(text, YAML_LIMITS) catch { yaml.Error { .. } => fail no_skill("the frontmatter of its SKILL.md is not YAML") }
+    let doc = yaml.Doc.parse(text, YAML_LIMITS) catch { yaml.Error { .. } => fail no_skill("the frontmatter of its SKILL.md is not YAML") }
     let .Some(top) = first_node(doc) else { fail no_skill("the frontmatter of its SKILL.md is empty") }
     if !(doc.kind(top) is .Map) { fail no_skill("the frontmatter of its SKILL.md is not a list of fields") }
     let w = std.json.Writer.new()

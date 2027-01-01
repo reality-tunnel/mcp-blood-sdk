@@ -1,6 +1,6 @@
 # Working on it
 
-You need Blood 0.0.28, `just`, `jq`, Node.js, Bun and Python 3.
+You need Blood 0.0.30, `just`, `jq`, Node.js, Bun and Python 3.
 
 ```sh
 just unit    # after each change: types, ownership and the unit tests

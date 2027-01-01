@@ -14,7 +14,7 @@ It implements protocol revision `2026-07-28`: servers and [clients](docs/guide.m
 
 ## A server
 
-This is the hello example from this checkout. With Blood 0.0.28, run `blood pkg fetch` and `blood run hello.main` from the repository root. The server reads MCP messages on standard input. To use the published SDK in a separate project, see [Install](#install).
+This is the hello example from this checkout. With Blood 0.0.30, run `blood pkg fetch` and `blood run hello.main` from the repository root. The server reads MCP messages on standard input. To use the published SDK in a separate project, see [Install](#install).
 
 ```blood
 namespace hello

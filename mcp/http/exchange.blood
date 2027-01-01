@@ -16,30 +16,55 @@ priv linear enum After {
 
 priv fn after(keep: bool) -> After { if keep { .Next } else { .Close } }
 
+/// A connection after a request, and what becomes of it.
+priv linear struct Turn {
+    conn: Conn,
+    what: After,
+}
+
+/// What a request asks for, once it has been read.
+priv linear enum Errand {
+    /// It has had its answer.
+    Done(After),
+    /// A handler has to run.
+    Call { call: mcp.Call, cors: str },
+}
+
 /// Answers `req`.
-priv fn respond(shop: Shop, mut c: Conn, req: Request, config: Config) -> After
+priv fn respond(shop: Shop, move c: Conn, req: Request, config: Config) -> Turn
     needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, Auth, Fallback, mcp.Wires, std.sys.Clock, std.sys.Random }
+{
+    let errand = receive(c, req, config) catch { std.sys.IoError { .. } => Errand.Done(After.Close) }
+    match move errand {
+        .Done(what) => Turn { conn: move c, what: move what },
+        .Call { call, cors } => run_call(shop, move c, call, req.head.minor >= 1, req.head.keep_alive, move cors, config),
+    }
+}
+
+/// Answers `req` unless that takes a handler.
+priv fn receive(c: Conn, req: Request, config: Config) -> Errand
+    needs { Auth, Fallback, std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError }
 {
     let keep = req.head.keep_alive
     let cors = cors_lines(req, config)
     let route = verdict_on(req, config) catch {
-        r => return after(send_reply(c.fd, Reply { status: r.status, body: r.body.clone(), extra: "${r.extra}$cors" }, keep, config)?),
+        r => return .Done(after(send_reply(c.fd, Reply { status: r.status, body: r.body.clone(), extra: "${r.extra}$cors" }, keep, config)?)),
     }
     let who = match route {
         .Mcp(caller) => caller,
-        .Other(caller) => return fallback(c.fd, req, caller, cors, config)?,
+        .Other(caller) => return .Done(fallback(c.fd, req, caller, cors, config)?),
     }
     match (try mcp.parse_message(req.body)) {
         .Err(bad) => {
             let r = Reply { status: 400, body: mcp.encode_error(bad.id, bad.error), extra: cors }
-            after(send_reply(c.fd, r, keep, config)?)
+            .Done(after(send_reply(c.fd, r, keep, config)?))
         }
         // This revision has no client notifications over HTTP, so there is nothing to act on.
-        .Ok(.Notification { .. }) => after(send_reply(c.fd, Reply { status: 202, extra: cors }, keep, config)?),
+        .Ok(.Notification { .. }) => .Done(after(send_reply(c.fd, Reply { status: 202, extra: cors }, keep, config)?)),
         .Ok(.Request { id, method, params }) => {
             let call = mcp.Call { id, method, params, principal: who.name.clone(), scopes: who.scopes.clone(), headers: .Some(mcp_headers(req)) }
-            run_call(shop, mut c, call, req.head.minor >= 1, keep, move cors, config)
+            .Call { call, cors: move cors }
         }
     }
 }
@@ -89,13 +114,17 @@ priv linear struct Exchange {
     lost: bool,
 }
 
+/// An exchange together with its connection, which the worker lends out while the handler runs.
+priv linear struct Line {
+    conn: Conn,
+    x: Exchange,
+}
+
 /// A request that a worker is busy with.
 priv linear struct Running {
     key: u64,
     since_ns: u64,
-    /// The worker's descriptor. It removes this entry before closing it.
-    fd: i32,
-    x: std.sync.Shared<std.sync.Mutex<Exchange>>,
+    x: std.sync.Shared<std.sync.Mutex<Line>>,
     gone: std.sync.Shared<std.sync.Atomic<bool>>,
 }
 
@@ -104,9 +133,20 @@ priv fn close_exchange(move x: Exchange) {
     std.sync.Channel.release(move frames)
 }
 
+/// Lets go of a share of a line. The worker waits in `own_line` until its share is the only one, so this is
+/// never the last, and the connection is never given up here.
+priv fn let_go(move x: std.sync.Shared<std.sync.Mutex<Line>>) {
+    std.sync.Shared.release_mutex_with(move x) { move l =>
+        let Line { conn, x: e } = move l
+        let Conn { fd, .. } = move conn
+        let _ = std.os.into_raw(move fd)
+        close_exchange(move e)
+    }
+}
+
 priv fn close_running(move r: Running) {
     let Running { x, gone, .. } = move r
-    std.sync.Shared.release_mutex_with(move x) { move e => close_exchange(move e) }
+    let_go(move x)
     std.sync.Shared.release_atomic(move gone)
 }
 
@@ -121,11 +161,11 @@ priv fn drop_running(shop: Shop, key: u64) -> Option<std.sync.Shared<std.sync.At
     }
     let .Some(r) = move mine else { return .None }
     let Running { x, gone, .. } = move r
-    std.sync.Shared.release_mutex_with(move x) { move e => close_exchange(move e) }
+    let_go(move x)
     .Some(move gone)
 }
 
-priv fn run_call(shop: Shop, mut c: Conn, call: mcp.Call, chunked: bool, keep: bool, move cors: str, config: Config) -> After
+priv fn run_call(shop: Shop, move conn: Conn, call: mcp.Call, chunked: bool, keep: bool, move cors: str, config: Config) -> Turn
     needs { mcp.Handler, mcp.Hub, mcp.TaskStore, mcp.EventLog, mcp.Events, mcp.Webhooks, mcp.Waits, mcp.Wires, std.sys.Clock, std.sys.Random }
 {
     let frames: std.sync.Channel<mcp.Frame> = std.sync.Channel.new<mcp.Frame>(QUEUE)
@@ -135,16 +175,16 @@ priv fn run_call(shop: Shop, mut c: Conn, call: mcp.Call, chunked: bool, keep: b
     let spare = frames.sink()
     let gone = std.sync.Shared.new_atomic<bool>(false)
     let now = std.sys.Clock.now()
-    let x = std.sync.Shared.new_mutex(Exchange {
+    let fresh = Exchange {
         frames: move frames, chunked, keep, cors, metadata: shop.metadata.clone(), streaming: false, out: std.bytes.Bytes.new(), sent: 0, last: false,
         moved_ns: now, early: std.bytes.Bytes.new(), lost: false,
-    })
+    }
+    let x = std.sync.Shared.new_mutex(Line { conn: move conn, x: move fresh })
     let key = shop.next_key.fetch_add(1, .Relaxed)
-    let raw = c.fd.borrow().raw_fd()
-    shop.running.with { mut all => all.push_linear(Running { key, since_ns: now, fd: raw, x: std.sync.Shared.share(x), gone: std.sync.Shared.share(gone) }) }
+    shop.running.with { mut all => all.push_linear(Running { key, since_ns: now, x: std.sync.Shared.share(x), gone: std.sync.Shared.share(gone) }) }
     let end = mcp.answer(call, config.options, shop.parking, move sink, move gone)
     let flag = drop_running(shop, key)
-    let e = own_exchange(move x)
+    let Line { conn: c, x: e } = own_line(move x)
     std.sync.Sink.release(move spare)
     if e.early.len() > 0 {
         c.rx.push_bytes(e.early)
@@ -152,7 +192,7 @@ priv fn run_call(shop: Shop, mut c: Conn, call: mcp.Call, chunked: bool, keep: b
     }
     if move flag is .Some(g) {
         if end is .Held(h) {
-            if !e.lost { return .Leave { x: move e, held: h, gone: move g } }
+            if !e.lost { return Turn { conn: move c, what: .Leave { x: move e, held: h, gone: move g } } }
             h.release(shop.parking)
         }
         std.sync.Shared.release_atomic(move g)
@@ -162,18 +202,15 @@ priv fn run_call(shop: Shop, mut c: Conn, call: mcp.Call, chunked: bool, keep: b
     }
     let again = can_go_on(e)
     close_exchange(move e)
-    match ok {
-        .Ok(_) => after(again),
-        .Err(_) => .Close,
-    }
+    Turn { conn: move c, what: after(ok.is_ok() && again) }
 }
 
 /// Waits for the keeper to let go of `x`, which takes it no longer than one write.
-priv fn own_exchange(move x: std.sync.Shared<std.sync.Mutex<Exchange>>) -> Exchange needs { std.sys.Clock } {
+priv fn own_line(move x: std.sync.Shared<std.sync.Mutex<Line>>) -> Line needs { std.sys.Clock } {
     let mine = move x
     loop {
         match move std.sync.Shared.try_unwrap_mutex(move mine) {
-            .Ok(e) => return move e,
+            .Ok(l) => return move l,
             .Err(back) => {
                 mine = move back
                 std.time.sleep(std.time.nanos(50_000))

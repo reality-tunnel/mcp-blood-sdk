@@ -105,7 +105,7 @@ priv fn admit_token(rules: TokenRules, keys: std.sync.Mutex<KeyRing>, turn: std.
     if !SIGNED_WITH.contains(head.alg) || !is_access_type(head.typ) { fail unsigned(rules, "invalid_token") }
     let fits = keys_for(rules, keys, turn, head) catch { NoKeys { .. } => fail Denied { status: 503 } }
     let policy = jwt.Validation {
-        allowed_algorithms: jwt.AlgorithmSet.empty(), now: now_s, leeway: (mcp.span_ms(rules.leeway) / 1_000), require_sub: true, issuer: .Some(rules.issuer.clone()), require_iss: true, require_aud: true,
+        allowed_algorithms: jwt.AlgorithmSet.empty(), now: now_s, leeway: (mcp.span_ms(rules.leeway) / 1_000), require_sub: true, issuer: .Some(rules.issuer.clone()), require_iss: true, audience: .RequireNonEmpty,
     }
     let good = jwt.verify_with(token, SIGNED_WITH, policy, 1_024) { h, signed, sig =>
         let ok = false

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Breaking:
+
+- Needs Blood 0.0.30. Install it with `blood toolchain install 0.0.30`, and run `blood pkg update`.
+
 ## 0.6.0 (2026-12-30)
 
 Breaking:

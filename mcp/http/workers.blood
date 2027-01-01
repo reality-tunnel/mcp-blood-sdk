@@ -172,7 +172,8 @@ priv fn serve_conn(shop: Shop, config: Config, stop: Stop, mut poll: std.sys.Pol
                 break .Some(.Waiting(move c))
             }
             .Whole(req) => {
-                let what = respond(shop, mut c, req, config) catch { std.sys.IoError { .. } => After.Close }
+                let Turn { conn, what } = respond(shop, move c, req, config)
+                c = move conn
                 match move what {
                     .Next => {
                         c.since_ns = std.sys.Clock.now()

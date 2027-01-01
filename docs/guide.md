@@ -26,7 +26,7 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
 }
 ```
 
-From the repository root, build it with Blood 0.0.28 and send one request. Look for `42` in the first text block.
+From the repository root, build it with Blood 0.0.30 and send one request. Look for `42` in the first text block.
 
 ```sh
 blood pkg fetch
@@ -331,7 +331,7 @@ Not implemented, and optional in the extension: subscriptions that never expire,
 
 ## Durable storage
 
-The optional [`durable`](../durable/package.blood) package stores tasks, events and webhook subscriptions in a directory. The [restart example](../examples/restart/main.blood) uses a derived tool, a typed form and a health check on one HTTP port. Run it from the checkout with Blood 0.0.28.
+The optional [`durable`](../durable/package.blood) package stores tasks, events and webhook subscriptions in a directory. The [restart example](../examples/restart/main.blood) uses a derived tool, a typed form and a health check on one HTTP port. Run it from the checkout with Blood 0.0.30.
 
 ```sh
 mkdir -p build
